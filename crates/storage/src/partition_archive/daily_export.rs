@@ -307,16 +307,25 @@ pub fn export_window_open(info: SessionDayInfo, secs: u32) -> bool {
 }
 
 /// The session-extended IST second a session day `date`'s export window opens
-/// under Choice B (Wave 47, RT3-C3): [`mcx_export_open_session_secs`] on a
-/// regular trading day (`23:36` summer / `00:01 D+1` winter), a Muhurat
-/// session's end plus 6 minutes, or the later of the two on a date with both.
-/// `None` on a day with no session. Pure, O(1).
+/// under Choice B (Wave 47, RT3-C3; Wave 51 weekend `FullDay` parity):
+/// [`mcx_export_open_session_secs`] on a regular weekday trading day (`23:36`
+/// summer / `00:01 D+1` winter), [`EXPORT_OPEN_SECS_IST`] (`15:50`) on a
+/// weekend `FullDay` trading day (e.g. Union Budget Saturday, when US
+/// COMEX/NYMEX is closed and MCX runs no evening session), a Muhurat session's
+/// end plus 6 minutes, or the later of the two on a date with both. `None` on
+/// a day with no session. Pure, O(1).
 #[must_use]
 pub fn export_open_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
     let muhurat = info
         .muhurat_end_secs
         .map(|end| end.saturating_add(MUHURAT_END_GRACE_SECS));
-    let trading = info.trading.then(|| mcx_export_open_session_secs(date));
+    let trading = info.trading.then(|| {
+        if tickvault_common::market_hours::has_mcx_evening_session_on(date, true, false, false) {
+            mcx_export_open_session_secs(date)
+        } else {
+            EXPORT_OPEN_SECS_IST
+        }
+    });
     match (trading, muhurat) {
         (None, None) => None,
         (Some(t), None) => Some(t),
@@ -434,15 +443,21 @@ pub fn archiver_sort_end_secs(info: SessionDayInfo) -> Option<u32> {
 }
 
 /// Date-aware Choice B counterpart of [`archiver_sort_end_secs`] (Wave 47,
-/// RT3-C3): on a trading day, extends the archiver's no-sort window through
+/// RT3-C3; Wave 51 weekend `FullDay` parity): on a regular weekday trading day,
+/// extends the archiver's no-sort window through
 /// `mcx_persist_end_secs_of_day_ist(date)` (`23:34` summer / `23:59` winter
-/// IST) so heavy `ORDER BY` sorts never compete with live MCX evening capture.
-/// Pure, O(1).
+/// IST) so heavy `ORDER BY` sorts never compete with live MCX evening capture;
+/// on a weekend `FullDay` (e.g. Union Budget Saturday, when MCX runs no evening
+/// session), keeps `TICK_PERSIST_END_SECS_OF_DAY_IST` (`15:45` IST). Pure, O(1).
 #[must_use]
 pub fn archiver_sort_end_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
-    let trading = info
-        .trading
-        .then(|| tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let trading = info.trading.then(|| {
+        if tickvault_common::market_hours::has_mcx_evening_session_on(date, true, false, false) {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+        } else {
+            tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+        }
+    });
     trading.max(info.muhurat_end_secs)
 }
 
@@ -533,6 +548,10 @@ const SECS_PER_HOUR: u32 = 3_600;
 /// - On `now_date == day + 1` (including `Dec 31 -> Jan 1`) while
 ///   `now_secs < ARRIVAL_SETTLE_SECS`: `day` `23:00:00` so the `{D}T23`
 ///   partition finishes its 120-second arrival settle window before closing.
+///   On a weekend `FullDay` (e.g. Budget Saturday, whose own
+///   [`arrival_close_secs_on`] is `16:02 IST` and whose last active hour is
+///   `T15 < T23`), returning `day 23:00:00` at `D+1 00:00:30` still leaves
+///   `T15` closed while safely settling any stray `T23` receipt.
 /// - Once past that settle grace (or `now_date > day + 1`): `None` (every
 ///   hour of `day` has settled; receipt time is never earlier).
 /// - When `now_date < day`: `day` `00:00:00` (every hour open). Pure, O(1).
@@ -574,13 +593,23 @@ pub fn arrival_close_secs(info: SessionDayInfo) -> Option<u32> {
 
 /// Session-extended IST second from which all arrival-time hours holding
 /// session rows on `date` have ended and settled under Choice B (Wave 47,
-/// RT3-C3): [`mcx_arrival_close_session_secs`] (`86_520` = `00:02 D+1` IST) on
-/// regular trading days (covering `T23` for both summer `23:34` and winter
-/// `23:59`), or the Muhurat close hour + [`ARRIVAL_SETTLE_SECS`] on a
+/// RT3-C3; Wave 51 weekend `FullDay` parity): [`mcx_arrival_close_session_secs`]
+/// (`86_520` = `00:02 D+1` IST) on regular weekday trading days (covering `T23`
+/// for both summer `23:34` and winter `23:59`), `16:02 IST` (`57_720`) on a
+/// weekend `FullDay` (e.g. Union Budget Saturday, so `T15` settles before the
+/// `16:45` stop), or the Muhurat close hour + [`ARRIVAL_SETTLE_SECS`] on a
 /// Muhurat-only weekend. `None` on a day with no session. Pure, O(1).
 #[must_use]
-pub fn arrival_close_secs_on(_date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
-    let trading = info.trading.then_some(mcx_arrival_close_session_secs());
+pub fn arrival_close_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
+    let trading = info.trading.then(|| {
+        if tickvault_common::market_hours::has_mcx_evening_session_on(date, true, false, false) {
+            mcx_arrival_close_session_secs()
+        } else {
+            let end = tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+            let hour_end = end.saturating_sub(1) / SECS_PER_HOUR * SECS_PER_HOUR + SECS_PER_HOUR;
+            hour_end.saturating_add(ARRIVAL_SETTLE_SECS)
+        }
+    });
     let muhurat = info.muhurat_end_secs.map(|end| {
         let hour_end = end.saturating_sub(1) / SECS_PER_HOUR * SECS_PER_HOUR + SECS_PER_HOUR;
         hour_end.saturating_add(ARRIVAL_SETTLE_SECS)

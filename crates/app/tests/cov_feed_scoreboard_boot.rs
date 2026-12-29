@@ -1605,11 +1605,12 @@ async fn test_feed_scoreboard_reconcile_post_close_minutes_unreadable_keeps_carv
         );
     }
 
-    // A feed that streamed through the close keeps the carve-out too.
+    // A feed that streamed through the Choice B summer close (23:30 IST,
+    // carve-out floor 23:28 IST) keeps the carve-out too.
     let mut r = Responses::all(ok(EMPTY), 204);
     r.ws = ok(&reconcile_ws(hms(23, 35)));
     r.dhan_minutes = ok(&dataset(vec![serde_json::json!([
-        "2024-10-04T15:44:00.000000Z"
+        "2024-10-04T23:29:00.000000Z"
     ])]));
     let server = FakeQuestDb::start(r);
     let rows = reconcile_process_death_episodes(

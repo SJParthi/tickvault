@@ -566,10 +566,12 @@ pub fn sweep_waits_for_mcx_with_repair(
 
 /// Whether a trading day's daily archive sweep must wait for live MCX Choice B
 /// capture or today's `contract_name_repair` to settle (Wave 47 RT3-H3 +
-/// Wave 48 C2). Closed holidays and weekends return `false`. O(1).
+/// Wave 48 C2 + Wave 51). Closed holidays, weekends (including weekend
+/// `FullDay` sessions such as Union Budget Saturday), Muhurat days, and
+/// `own_session` days return `false`. O(1).
 #[must_use]
 pub fn sweep_waits_for_mcx(session_date: NaiveDate, now_session_secs: u32) -> bool {
-    if !tickvault_storage::partition_archive::daily_export::session_info(session_date).trading {
+    if !tickvault_common::market_hours::installed_has_mcx_evening_session(session_date) {
         return false;
     }
     let repair_state = crate::contract_name_repair_boot::repair_state_for(
@@ -701,7 +703,7 @@ pub fn should_measure_session_on(
     process_saw_whole_session: bool,
 ) -> bool {
     let min_secs =
-        if tickvault_storage::partition_archive::daily_export::session_info(session_date).trading {
+        if tickvault_common::market_hours::installed_has_mcx_evening_session(session_date) {
             tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
         } else {
             TICK_PERSIST_END_SECS_OF_DAY_IST

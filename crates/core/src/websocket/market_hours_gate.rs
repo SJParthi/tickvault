@@ -34,7 +34,7 @@ use std::time::Duration;
 use tracing::info;
 
 use tickvault_common::market_hours::{
-    is_trading_session_now, secs_until_next_trading_session_open_ist,
+    is_trading_or_mcx_session_now, secs_until_next_trading_or_mcx_open_ist,
 };
 
 /// Metric name emitted when a WebSocket task defers its boot connect.
@@ -101,11 +101,11 @@ async fn sleep_rechecking_wall_clock(
 
 // TEST-EXEMPT: covered by defer_returns_immediately_during_market_hours, defer_sleeps_when_outside_market_hours, defer_is_cancel_safe_and_sleeps_expected_duration, and source-scanning regression guards below
 pub async fn defer_until_market_open_ist(ws_kind: &'static str, task_label: &str) {
-    if is_trading_session_now() {
+    if is_trading_or_mcx_session_now() {
         return;
     }
 
-    let secs = secs_until_next_trading_session_open_ist();
+    let secs = secs_until_next_trading_or_mcx_open_ist();
     // secs == 0 would mean "in market hours", which the early return above
     // already handled. Defensive saturating addition so a bad clock never
     // produces a zero-length sleep that silently disables the gate.
@@ -122,10 +122,10 @@ pub async fn defer_until_market_open_ist(ws_kind: &'static str, task_label: &str
     metrics::counter!(WS_BOOT_DEFER_METRIC, "ws_kind" => ws_kind).increment(1);
 
     let slept_secs = sleep_rechecking_wall_clock(sleep_secs, DEFER_SLEEP_SLICE_SECS, || {
-        if is_trading_session_now() {
+        if is_trading_or_mcx_session_now() {
             0
         } else {
-            secs_until_next_trading_session_open_ist()
+            secs_until_next_trading_or_mcx_open_ist()
         }
     })
     .await;
@@ -224,21 +224,22 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(5));
     }
 
-    /// Wave-32 RT1-02 regression guard: `defer_until_market_open_ist` MUST
-    /// delegate to the trading-calendar-aware `is_trading_session_now` and
-    /// `secs_until_next_trading_session_open_ist` helpers so weekends and NSE
-    /// holidays never dial Dhan at 09:00 IST.
+    /// Wave-32 RT1-02 / Wave-51 regression guard: `defer_until_market_open_ist`
+    /// MUST delegate to the trading-calendar- and MCX-aware
+    /// `is_trading_or_mcx_session_now` and `secs_until_next_trading_or_mcx_open_ist`
+    /// helpers so weekends and NSE holidays never dial Dhan at 09:00 IST while
+    /// weekday MCX Choice B evening sessions remain open through 23:30/23:55 IST.
     #[test]
     fn regression_defer_gate_uses_trading_calendar_aware_helpers() {
         let src = include_str!("market_hours_gate.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(
-            prod.contains("if is_trading_session_now()"),
-            "defer_until_market_open_ist must gate on is_trading_session_now()"
+            prod.contains("if is_trading_or_mcx_session_now()"),
+            "defer_until_market_open_ist must gate on is_trading_or_mcx_session_now()"
         );
         assert!(
-            prod.contains("secs_until_next_trading_session_open_ist()"),
-            "defer_until_market_open_ist must sleep via secs_until_next_trading_session_open_ist()"
+            prod.contains("secs_until_next_trading_or_mcx_open_ist()"),
+            "defer_until_market_open_ist must sleep via secs_until_next_trading_or_mcx_open_ist()"
         );
         assert!(
             !prod.contains("is_within_market_hours_ist("),
@@ -247,6 +248,10 @@ mod tests {
         assert!(
             !prod.contains("secs_until_next_market_open_ist("),
             "defer_until_market_open_ist must NOT regress to calendar-blind secs_until_next_market_open_ist()"
+        );
+        assert!(
+            !prod.contains("if is_trading_session_now()"),
+            "defer_until_market_open_ist must NOT regress to NSE-only is_trading_session_now()"
         );
     }
 

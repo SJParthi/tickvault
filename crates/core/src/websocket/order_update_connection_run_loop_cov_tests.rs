@@ -1127,7 +1127,7 @@ mod tests {
     fn test_resolve_post_close_sleep_secs_fallback_3600_and_normal() {
         let cal = calendar(true);
         let far_future = 100_000_000_i64 * 86_400; // exceeds NaiveDate range -> calendar returns None
-        assert!(cal.secs_until_next_market_open(far_future).is_none());
+        assert!(cal.secs_until_next_mcx_aware_open(far_future).is_none());
         assert_eq!(
             resolve_post_close_sleep_secs(&cal, far_future),
             3_600,
@@ -1137,7 +1137,7 @@ mod tests {
 
         let now = Utc::now().timestamp();
         let expected = cal
-            .secs_until_next_market_open(now)
+            .secs_until_next_mcx_aware_open(now)
             .expect("current timestamp resolves next open");
         assert_eq!(resolve_post_close_sleep_secs(&cal, now), expected);
     }
@@ -1163,9 +1163,10 @@ mod tests {
             TradingCalendar::from_config(&cfg).expect("calendar builds")
         };
 
-        // Wednesday 2026-04-15 12:00:00 IST == 06:30:00 UTC.
+        // Wednesday 2026-04-15 (summer US EDT): 12:00 / 16:00 / 23:30 IST.
         let wed_1200_ist = Utc.with_ymd_and_hms(2026, 4, 15, 6, 30, 0).unwrap();
         let wed_1600_ist = Utc.with_ymd_and_hms(2026, 4, 15, 10, 30, 0).unwrap();
+        let wed_2330_ist = Utc.with_ymd_and_hms(2026, 4, 15, 18, 0, 0).unwrap();
         // Saturday 2026-04-18 12:00:00 IST == 06:30:00 UTC.
         let sat_1200_ist = Utc.with_ymd_and_hms(2026, 4, 18, 6, 30, 0).unwrap();
         // Sunday 2026-11-08 18:30:00 IST == 13:00:00 UTC (inside 18:00..19:15 Muhurat).
@@ -1177,8 +1178,12 @@ mod tests {
             "regular weekday 12:00 IST must be within market hours"
         );
         assert!(
-            !is_within_market_hours_at(&regular_cal, wed_1600_ist),
-            "weekday 16:00 IST (exclusive end) must be outside market hours"
+            is_within_market_hours_at(&regular_cal, wed_1600_ist),
+            "regular weekday 16:00 IST must remain within MCX Choice B evening hours"
+        );
+        assert!(
+            !is_within_market_hours_at(&regular_cal, wed_2330_ist),
+            "summer weekday 23:30 IST (exclusive MCX close) must be outside market hours"
         );
         assert!(
             !is_within_market_hours_at(&regular_cal, sat_1200_ist),

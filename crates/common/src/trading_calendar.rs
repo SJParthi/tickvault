@@ -539,6 +539,83 @@ impl TradingCalendar {
         u64::try_from(secs).ok()
     }
 
+    /// Computes seconds from `from_unix_secs` until the next NSE or MCX Choice B
+    /// session open (`09:00 IST` on regular trading days, `own_session_secs` on
+    /// shortened/special days, or configured Muhurat open), returning `Some(0)`
+    /// when already inside an active session.
+    ///
+    /// Regular weekday trading days remain open through the US-DST-aware MCX
+    /// close (`23:30 IST` summer / `23:55 IST` winter), whereas weekend
+    /// `FullDay` sessions (e.g. Union Budget Saturday/Sunday, when US
+    /// COMEX/NYMEX is closed) close at `TICK_PERSIST_END_SECS_OF_DAY_IST`
+    /// (`15:45 IST`). Returns `None` on out-of-range timestamps or if no
+    /// session opens within 14 calendar days. Pure, O(1) bounded lookahead,
+    /// zero allocation.
+    #[must_use]
+    pub fn secs_until_next_mcx_aware_open(&self, from_unix_secs: i64) -> Option<u64> {
+        const MAX_LOOKAHEAD_DAYS: u32 = 14;
+        let regular_open = crate::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
+        let seconds_per_day = i64::from(crate::constants::SECONDS_PER_DAY);
+
+        fn earlier_open(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+
+        fn wait_for_window(secs_today: u32, start: u32, end: u32) -> Option<u32> {
+            if secs_today >= end {
+                None
+            } else {
+                Some(start.saturating_sub(secs_today))
+            }
+        }
+
+        let ist_secs = from_unix_secs.checked_add(i64::from(IST_UTC_OFFSET_SECONDS))?;
+        let ist_day_index = ist_secs.div_euclid(seconds_per_day);
+        let secs_today = u32::try_from(ist_secs.rem_euclid(seconds_per_day)).ok()?;
+
+        let today_ist = NaiveDate::from_num_days_from_ce_opt(
+            ist_day_index.checked_add(719_163)?.try_into().ok()?,
+        )?;
+
+        let is_regular_today =
+            self.is_trading_day(today_ist) && self.own_session_secs(today_ist).is_none();
+        let regular_close =
+            if crate::market_hours::has_mcx_evening_session_on(today_ist, true, false, false) {
+                crate::session_window::mcx_close_secs_of_day_ist(today_ist)
+            } else {
+                crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+            };
+        let regular_wait = is_regular_today
+            .then(|| wait_for_window(secs_today, regular_open, regular_close))
+            .flatten();
+        let special_wait = self
+            .special_window_in_force(today_ist, secs_today)
+            .and_then(|(s, e)| wait_for_window(secs_today, s, e));
+        if let Some(wait) = earlier_open(regular_wait, special_wait) {
+            return Some(u64::from(wait));
+        }
+
+        let mut candidate = today_ist;
+        for day_offset in 1..=MAX_LOOKAHEAD_DAYS {
+            candidate = candidate.succ_opt()?;
+            let regular_open_candidate = (self.is_trading_day(candidate)
+                && self.own_session_secs(candidate).is_none())
+            .then_some(regular_open);
+            let special_open_candidate = self
+                .muhurat_session_secs(candidate)
+                .map(|(m_start, _)| m_start);
+            if let Some(open_sec) = earlier_open(regular_open_candidate, special_open_candidate) {
+                let day_span = u64::from(day_offset) * u64::from(crate::constants::SECONDS_PER_DAY);
+                return Some(day_span + u64::from(open_sec) - u64::from(secs_today));
+            }
+        }
+        None
+    }
+
     /// Returns all holiday, Muhurat, and mock trading entries for persistence/display.
     /// Sorted by date ascending.
     pub fn all_entries(&self) -> Vec<HolidayInfo> {

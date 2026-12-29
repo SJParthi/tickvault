@@ -325,17 +325,19 @@ pub fn conservation_session_day_and_secs(
     secs_of_day_ist: u32,
 ) -> (NaiveDate, u32) {
     let session_day =
-        tickvault_common::session_window::archive_session_day(date_ist, secs_of_day_ist);
+        tickvault_common::session_window::archive_session_day_0730(date_ist, secs_of_day_ist);
     let session_secs =
-        tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_of_day_ist);
+        tickvault_common::session_window::session_secs_since_midnight_0730(secs_of_day_ist);
     (session_day, session_secs)
 }
 
 /// Session-extended IST second when `day`'s conservation check fires:
-/// - Regular trading day (without `own_session_secs`):
+/// - Regular weekday trading day (without `own_session_secs`):
 ///   `mcx_persist_end_secs_of_day_ist(day) + 300` (`23:39` = `85_140` summer,
 ///   `00:04 D+1` = `86_640` winter) so live MCX writes have finished and
 ///   admissions are no longer moving.
+/// - Weekend `FullDay` (e.g. Union Budget Saturday, no evening MCX session):
+///   [`TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST`] (`15:50 IST`).
 /// - Shortened/Muhurat-only session day (`own_session_secs` or non-trading
 ///   Muhurat day): `max(TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST, session_end + 300)`.
 /// Pure, O(1).
@@ -346,8 +348,12 @@ pub fn conservation_check_secs_for_day(calendar: &TradingCalendar, day: NaiveDat
             .max(end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS));
     }
     if calendar.is_trading_day(day) {
-        let mcx_check = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
-            .saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS);
+        let mcx_check = if tickvault_common::market_hours::is_weekend_date(day) {
+            0
+        } else {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
+                .saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS)
+        };
         let muhurat_check = calendar.muhurat_session_secs(day).map_or(0, |(_, end)| {
             end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS)
         });
@@ -419,14 +425,16 @@ pub fn session_window_nanos(calendar: &TradingCalendar, day: NaiveDate) -> Optio
         ));
     }
     if calendar.is_trading_day(day) {
-        let mcx_close_nanos = i64::from(
-            tickvault_common::session_window::mcx_close_secs_of_day_ist(day),
-        )
-        .saturating_mul(NANOS_PER_SEC);
-        return Some((
-            MARKET_OPEN_IST_NANOS,
-            MARKET_CLOSE_IST_NANOS.max(mcx_close_nanos),
-        ));
+        let close_nanos = if tickvault_common::market_hours::is_weekend_date(day) {
+            MARKET_CLOSE_IST_NANOS
+        } else {
+            let mcx_close_nanos = i64::from(
+                tickvault_common::session_window::mcx_close_secs_of_day_ist(day),
+            )
+            .saturating_mul(NANOS_PER_SEC);
+            MARKET_CLOSE_IST_NANOS.max(mcx_close_nanos)
+        };
+        return Some((MARKET_OPEN_IST_NANOS, close_nanos));
     }
     calendar.muhurat_session_secs(day).map(|(open, close)| {
         (

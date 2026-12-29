@@ -196,6 +196,16 @@ pub fn reconcile_midnight_date(
     }
 }
 
+/// Whether `day` uses the early `16:15 IST` SSM `drain-hold` write window and
+/// `16:25 IST` held-stop window: Muhurat dates and weekend `FullDay` sessions
+/// (e.g. Union Budget Saturday/Sunday, when MCX does not run an evening
+/// session). O(1).
+#[must_use]
+pub fn uses_early_ssm_write_window(day: chrono::NaiveDate) -> bool {
+    tickvault_common::market_hours::installed_calendar_says_muhurat(day).unwrap_or(false)
+        || tickvault_common::market_hours::installed_is_weekend_full_day(day)
+}
+
 /// Like [`stop_follows_tonights_hold`], evaluating against a single atomic
 /// `(date_ist, secs_ist)` snapshot so a `23:59:59 -> 00:00:00` midnight roll
 /// can never pair `D`'s `secs_ist = 86_399` with `D+1`'s date (or vice
@@ -203,9 +213,7 @@ pub fn reconcile_midnight_date(
 #[must_use]
 pub fn stop_follows_tonights_hold_at(date_ist: chrono::NaiveDate, secs_ist: u32) -> bool {
     let session_day = hold_session_day_at(date_ist, secs_ist);
-    let is_muhurat_day =
-        tickvault_common::market_hours::installed_calendar_says_muhurat(session_day)
-            .unwrap_or(false);
+    let is_muhurat_day = uses_early_ssm_write_window(session_day);
     stop_follows_tonights_hold_with_muhurat(secs_ist, is_muhurat_day)
 }
 
@@ -1147,9 +1155,7 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
             // pre-decremented `day`) to `restart_blocked_by_mcx_session`,
             // which itself resolves `< 05:00` via `archive_session_day` so
             // cross-midnight evaluation never double-decrements.
-            let is_muhurat_day =
-                tickvault_common::market_hours::installed_calendar_says_muhurat(day)
-                    .unwrap_or(false);
+            let is_muhurat_day = uses_early_ssm_write_window(day);
             let mcx_blocked = !is_muhurat_day
                 && crate::evening_drain::is_mcx_trading_day(day)
                 && crate::evening_drain::restart_blocked_by_mcx_session(

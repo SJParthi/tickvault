@@ -88,7 +88,7 @@ pub fn yesterday_for(day: NaiveDate) -> Option<Arc<YesterdayOpenInterest>> {
 }
 
 /// `(security_id, segment, contract, open interest, bar start in IST micros)`.
-type Cells = (i64, String, Option<String>, i64, i64);
+pub type Cells = (i64, String, Option<String>, i64, i64);
 
 /// Each option's newest bar with open interest on `session_day`. Pure.
 fn newest_open_interest_sql(session_day: NaiveDate) -> String {
@@ -158,9 +158,11 @@ fn options_close_ist_secs(calendar: &TradingCalendar, date: NaiveDate) -> Option
 
 /// Segment-aware closing time for `date`, IST epoch seconds: `NSE_FNO` uses
 /// `15:45` (or Muhurat); `MCX_COMM` uses `mcx_close_secs_of_day_ist(date)`
-/// (`23:30` summer / `23:55` winter IST, or Muhurat); all other segments
-/// return `None`. Pure.
-fn options_close_ist_secs_for_segment(
+/// (`23:30` summer / `23:55` winter IST) on weekdays, `15:45` on weekend
+/// `FullDay` sessions (e.g. Union Budget Saturday), or Muhurat/`own_session`;
+/// all other segments return `None`. Pure.
+#[must_use]
+pub fn options_close_ist_secs_for_segment(
     calendar: &TradingCalendar,
     date: NaiveDate,
     segment: u8,
@@ -168,8 +170,14 @@ fn options_close_ist_secs_for_segment(
     match segment {
         EXCHANGE_SEGMENT_NSE_FNO => options_close_ist_secs(calendar, date),
         EXCHANGE_SEGMENT_MCX_COMM => {
-            let close = if calendar.is_trading_day(date) {
-                mcx_close_secs_of_day_ist(date)
+            let close = if let Some((_, close)) = calendar.own_session_secs(date) {
+                close
+            } else if calendar.is_trading_day(date) {
+                if tickvault_common::market_hours::is_weekend_date(date) {
+                    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+                } else {
+                    mcx_close_secs_of_day_ist(date)
+                }
             } else {
                 session_of(calendar, date)?.close()
             };
@@ -187,7 +195,7 @@ fn options_close_ist_secs_for_segment(
 /// # Errors
 /// There is no row, or every present segment's bars stop too long before its
 /// own close.
-fn same_contracts_for_segments(
+pub fn same_contracts_for_segments(
     rows: &[Cells],
     nse_close_ist_secs: i64,
     mcx_close_ist_secs: Option<i64>,

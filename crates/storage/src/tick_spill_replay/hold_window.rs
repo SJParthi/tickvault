@@ -68,9 +68,10 @@ fn is_weekend(date: chrono::NaiveDate) -> bool {
 /// - On a day whose special session replaces ordinary hours (`own_session_secs`),
 ///   does not hold outside that special session's window.
 /// - On a regular trading day, holds during
-///   `[08:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` summer /
-///   `23:59` winter, plus the evening Muhurat window if the calendar lists
-///   unpublished Muhurat times).
+///   `[08:00, mcx_persist_end_secs_of_day_ist(date))` IST on weekdays (`23:34`
+///   summer / `23:59` winter) or `[08:00, 15:45)` IST on a weekend `FullDay`
+///   (e.g. Union Budget Saturday, when MCX runs no evening session), plus the
+///   evening Muhurat window if the calendar lists unpublished Muhurat times.
 /// - On a closed NSE holiday or regular weekend, returns `false` so depth
 ///   spill files can drain freely with zero live traffic competing.
 /// - When `calendar` is `None`, falls back to weekdays in
@@ -85,7 +86,11 @@ pub fn depth_replay_held_on(
     date: chrono::NaiveDate,
     secs_of_day_ist: u32,
 ) -> bool {
-    let regular_end = trading_day_replay_hold_end_secs_ist(date);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+        DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
+    } else {
+        trading_day_replay_hold_end_secs_ist(date)
+    };
     let in_regular =
         (DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day_ist);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
@@ -123,7 +128,11 @@ fn depth_replay_held_for_installed_date(
     secs_of_day_ist: u32,
     gate_weekend_without_calendar: bool,
 ) -> bool {
-    let regular_end = trading_day_replay_hold_end_secs_ist(today_ist);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(today_ist) {
+        DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
+    } else {
+        trading_day_replay_hold_end_secs_ist(today_ist)
+    };
     let in_regular =
         (DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day_ist);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
@@ -237,9 +246,11 @@ pub fn depth_replay_held_at(secs_of_day_ist: u32) -> bool {
 /// - On a day whose special session replaces ordinary hours (`own_session_secs`),
 ///   does not hold outside that special session.
 /// - On a regular trading day, holds during
-///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST (`23:34` summer /
-///   `23:59` winter, plus the evening Muhurat persist window if the calendar
-///   lists unpublished Muhurat times).
+///   `[09:00, mcx_persist_end_secs_of_day_ist(date))` IST on weekdays (`23:34`
+///   summer / `23:59` winter) or `[09:00, 15:45)` IST on a weekend `FullDay`
+///   (e.g. Union Budget Saturday, when MCX runs no evening session), plus the
+///   evening Muhurat persist window if the calendar lists unpublished Muhurat
+///   times.
 /// - On a closed NSE holiday or regular weekend, returns `false` so spill files
 ///   can drain freely with zero live traffic competing.
 /// - When `calendar` is `None`, falls back to weekdays in
@@ -253,7 +264,11 @@ pub fn tick_replay_window_on(
     date: chrono::NaiveDate,
     secs_of_day_ist: u32,
 ) -> bool {
-    let regular_end = trading_day_replay_hold_end_secs_ist(date);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+        TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST
+    } else {
+        trading_day_replay_hold_end_secs_ist(date)
+    };
     let in_regular =
         (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day_ist);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
@@ -288,7 +303,11 @@ fn tick_replay_window_for_installed_date(
     secs_of_day_ist: u32,
     gate_weekend_without_calendar: bool,
 ) -> bool {
-    let regular_end = trading_day_replay_hold_end_secs_ist(today_ist);
+    let regular_end = if tickvault_common::market_hours::is_weekend_date(today_ist) {
+        TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST
+    } else {
+        trading_day_replay_hold_end_secs_ist(today_ist)
+    };
     let in_regular =
         (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..regular_end).contains(&secs_of_day_ist);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
@@ -482,26 +501,33 @@ mod tests {
         let today = chrono::DateTime::from_timestamp(ist_secs, 0)
             .expect("today IST")
             .date_naive();
-        trading_day_replay_hold_end_secs_ist(today)
+        if tickvault_common::market_hours::is_weekend_date(today) {
+            DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
+        } else {
+            trading_day_replay_hold_end_secs_ist(today)
+        }
     }
 
     #[test]
     fn test_depth_replay_held_at_covers_08_00_to_the_close_only() {
-        // 2026-10-05 / Wave 47 RT3-M2: the depth spill replay waits from 08:00
-        // through the MCX Choice B persist end (`23:34` summer / `23:59` winter
-        // IST) so it never spends EBS burst balance or competes with live NSE
-        // or MCX evening capture.
+        // 2026-10-05 / Wave 47 RT3-M2 / Wave 51 weekend cap: the depth spill
+        // replay waits from 08:00 through the MCX Choice B persist end (`23:34`
+        // summer / `23:59` winter IST) on weekdays, or `15:45` IST on weekends.
         let today_end = today_ist_hold_end();
         assert!(!depth_replay_held_at(8 * 3600 - 1), "07:59:59 drains");
         assert!(depth_replay_held_at(8 * 3600), "08:00 holds");
         assert!(depth_replay_held_at(8 * 3600 + 30 * 60), "08:30 boot holds");
         assert!(depth_replay_held_at(12 * 3600), "midday holds");
-        assert!(depth_replay_held_at(17 * 3600), "17:00 live MCX holds");
+        assert_eq!(
+            depth_replay_held_at(17 * 3600),
+            today_end > 17 * 3600,
+            "17:00 holds on weekday MCX, drains on weekend"
+        );
         assert!(
             depth_replay_held_at(today_end - 1),
-            "1s before MCX end holds"
+            "1s before hold end holds"
         );
-        assert!(!depth_replay_held_at(today_end), "MCX persist end drains");
+        assert!(!depth_replay_held_at(today_end), "hold end drains");
         assert_eq!(
             DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST,
             tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
@@ -587,8 +613,8 @@ mod tests {
     #[test]
     fn test_replay_held_truth_table() {
         let noon = 12 * 3600;
-        let live_mcx = 20 * 3600;
         let post_mcx = today_ist_hold_end();
+        let before_close = post_mcx - 60;
         let roomy = || Some(u64::MAX);
         assert!(
             !replay_held(ReplayHold::Never, noon, roomy),
@@ -596,12 +622,12 @@ mod tests {
         );
         assert!(!replay_held(ReplayHold::Never, post_mcx, roomy));
         assert!(replay_held(ReplayHold::InSession, noon, roomy));
-        assert!(replay_held(ReplayHold::InSession, live_mcx, roomy));
+        assert!(replay_held(ReplayHold::InSession, before_close, roomy));
         assert!(!replay_held(ReplayHold::InSession, post_mcx, roomy));
         assert!(replay_held(ReplayHold::InSessionUnlessLowDisk, noon, roomy));
         assert!(replay_held(
             ReplayHold::InSessionUnlessLowDisk,
-            live_mcx,
+            before_close,
             roomy
         ));
         assert!(!replay_held(
@@ -627,7 +653,7 @@ mod tests {
             replay_held(ticks.hold, noon, free),
             "a tick replay round at noon must wait for the close"
         );
-        // Window edges: 09:00 held, 08:59:59 and MCX persist end replay.
+        // Window edges: 09:00 held, 08:59:59 and hold end replay.
         assert!(replay_held(
             ticks.hold,
             TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST,
@@ -647,8 +673,8 @@ mod tests {
     #[test]
     fn test_regression_tick_replay_held_at_replays_when_the_volume_runs_low() {
         let noon = 12 * 3600;
-        let live_mcx = 22 * 3600;
         let post_mcx = today_ist_hold_end();
+        let before_close = post_mcx - 60;
         let ticks = ReplayHold::InSessionUnlessLowDisk;
         assert!(tick_replay_held_at(Some(
             TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES
@@ -659,15 +685,15 @@ mod tests {
         assert!(!tick_replay_held_at(None), "a blind probe replays");
         assert!(!replay_held(ticks, noon, || Some(1024)));
         assert!(!replay_held(ticks, noon, || None));
-        assert!(!replay_held(ticks, live_mcx, || Some(1024)));
-        assert!(!replay_held(ticks, live_mcx, || None));
+        assert!(!replay_held(ticks, before_close, || Some(1024)));
+        assert!(!replay_held(ticks, before_close, || None));
         // The floor sits above the reserve at which a rescue is refused.
         assert!(
             TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES
                 > crate::tick_persistence::SPILL_SOFT_CEILING_FREE_RESERVE_BYTES
         );
         assert!(tick_replay_window_at(noon));
-        assert!(tick_replay_window_at(live_mcx));
+        assert!(tick_replay_window_at(before_close));
         assert!(!tick_replay_window_at(post_mcx));
     }
 

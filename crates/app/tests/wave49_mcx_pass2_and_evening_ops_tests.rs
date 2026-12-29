@@ -663,6 +663,18 @@ fn test_mark_channel_close_is_mid_session_covers_evening_mcx_hours() {
     assert!(!mark_channel_close_is_mid_session(ist_utc_secs(
         winter, 23, 59, 0
     )));
+
+    // With no calendar installed, a weekend (Saturday) is never mid-session (false).
+    let saturday = d(2026, 7, 18);
+    assert!(!mark_channel_close_is_mid_session(ist_utc_secs(
+        saturday, 10, 0, 0
+    )));
+    assert!(!mark_channel_close_is_mid_session(ist_utc_secs(
+        saturday, 15, 0, 0
+    )));
+
+    // Out-of-range timestamp (i64::MIN) falls back fail-safe to winter MCX persist end.
+    assert!(mark_channel_close_is_mid_session(i64::MIN));
 }
 
 // ---------------------------------------------------------------------------

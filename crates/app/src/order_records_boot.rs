@@ -123,7 +123,12 @@ fn has_session(info: SessionDayInfo) -> bool {
 /// regular trading day; `max(16:02, muhurat_end + 32m)` on a Muhurat-only day).
 /// Pure, O(1).
 fn records_open_secs(date: NaiveDate, info: SessionDayInfo) -> u32 {
-    let base = if info.trading {
+    let base = if tickvault_common::market_hours::has_mcx_evening_session_on(
+        date,
+        info.trading,
+        false,
+        false,
+    ) {
         tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
             .saturating_add(60)
             .min(tickvault_common::constants::SECONDS_PER_DAY)
@@ -1237,6 +1242,39 @@ mod tests {
         assert!(records_window_open_at(winter_sat, 60));
         assert!(!records_window_open_at(jan1, 30));
         assert!(records_window_open_at(jan1, 60));
+    }
+
+    #[test]
+    fn test_wave51_budget_saturday_records_open_secs_opens_at_1602() {
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let budget_sat = mk(2026, 1, 31);
+        let closed_sun = mk(2026, 2, 1);
+        let winter_fri = mk(2026, 1, 30);
+        let summer_tue = mk(2026, 7, 14);
+        assert_eq!(
+            records_open_secs(budget_sat, TRADING),
+            RECORDS_OPEN_SECS_IST
+        );
+        assert!(!records_window_open(
+            budget_sat,
+            TRADING,
+            RECORDS_OPEN_SECS_IST - 1
+        ));
+        assert!(records_window_open(
+            budget_sat,
+            TRADING,
+            RECORDS_OPEN_SECS_IST
+        ));
+        assert!(!prev_day_still_settling(budget_sat, TRADING, 0));
+        assert_eq!(
+            records_open_secs(closed_sun, HOLIDAY),
+            RECORDS_OPEN_SECS_IST
+        );
+        assert_eq!(
+            records_open_secs(winter_fri, TRADING),
+            tickvault_common::constants::SECONDS_PER_DAY + 120
+        );
+        assert_eq!(records_open_secs(summer_tue, TRADING), 23 * 3_600 + 37 * 60);
     }
 
     proptest! {

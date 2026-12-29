@@ -5032,4 +5032,62 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn test_wave51_build_message_payload_error_metric_reason_mutant_kill() {
+        use crate::test_support::metric_totals::MetricTotals;
+
+        let socket = DhanFeedSocketImpl::new(
+            DhanSocketParams::new(
+                DhanEndpointType::MainFeed,
+                main_feed_base(),
+                fake_client_id(),
+            ),
+            || None,
+        );
+
+        // Unsubscribe payload error MUST record reason=unsubscribe_payload (NOT reason=payload).
+        let unsub_totals = MetricTotals::default();
+        metrics::with_local_recorder(&unsub_totals, || {
+            assert!(
+                socket
+                    .build_message(WireWriteKind::Unsubscribe, &[], FeedMode::Full)
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            unsub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=main_feed,reason=unsubscribe_payload}}"
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            unsub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=main_feed,reason=payload}}"
+            )),
+            None
+        );
+
+        // Subscribe payload error MUST record reason=payload (NOT reason=unsubscribe_payload).
+        let sub_totals = MetricTotals::default();
+        metrics::with_local_recorder(&sub_totals, || {
+            assert!(
+                socket
+                    .build_message(WireWriteKind::Subscribe, &[], FeedMode::Full)
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            sub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=main_feed,reason=payload}}"
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            sub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=main_feed,reason=unsubscribe_payload}}"
+            )),
+            None
+        );
+    }
 }

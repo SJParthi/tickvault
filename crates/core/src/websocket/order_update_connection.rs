@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, error, info, warn};
 
-use chrono::{NaiveTime, Utc};
+use chrono::Utc;
 
 use tickvault_common::constants::{
     ORDER_UPDATE_AUTH_TIMEOUT_SECS, ORDER_UPDATE_MAX_RECONNECT_ATTEMPTS,
@@ -497,7 +497,7 @@ fn emit_order_update_ws_audit_ago(
         dhan_code: tickvault_common::ws_event_types::WS_EVENT_NO_DHAN_CODE,
         down_secs: i64::try_from(down_secs).unwrap_or(i64::MAX),
         attempts: i64::from(attempts),
-        market_hours: tickvault_common::market_hours::is_within_market_hours_ist(),
+        market_hours: tickvault_common::market_hours::is_trading_or_mcx_session_now(),
         // The order-update socket changes no subscription (audit M8).
         subscription: tickvault_common::ws_event_types::WsSubscriptionDetail::NONE,
     };
@@ -621,7 +621,7 @@ const ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS: u64 = 3_600;
 /// to [`ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS`] if the calendar returns `None`.
 fn resolve_post_close_sleep_secs(calendar: &TradingCalendar, now_utc: i64) -> u64 {
     calendar
-        .secs_until_next_market_open(now_utc)
+        .secs_until_next_mcx_aware_open(now_utc)
         .unwrap_or(ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS)
 }
 
@@ -1405,13 +1405,8 @@ where
 // Market hours check
 // ---------------------------------------------------------------------------
 
-/// Data collection window boundaries (IST).
-/// Orders can only arrive during market hours (09:00 – 16:00 IST).
-const DATA_COLLECTION_START: (u32, u32) = (9, 0);
-const DATA_COLLECTION_END: (u32, u32) = (16, 0);
-
-/// Returns `true` if the current IST time is within data collection hours
-/// AND today is a trading day (not weekend, not NSE holiday).
+/// Returns `true` if the current IST time is within an active NSE or MCX
+/// Choice B trading session (not a closed weekend or NSE holiday).
 ///
 /// Cold path — called once per connection lifecycle. Allocation-free.
 fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
@@ -1419,33 +1414,16 @@ fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
     is_within_market_hours_at(calendar, now_utc)
 }
 
-/// Pure function: returns `true` if `now_utc` falls inside an active Muhurat
-/// session or inside `[09:00, 16:00)` IST on a regular trading day.
+/// Pure function: returns `true` if `now_utc` falls inside an active NSE or
+/// MCX Choice B trading session (regular weekday `09:00..23:30` IST summer /
+/// `09:00..23:55` IST winter, weekend `FullDay` capped at `15:45` IST, or
+/// configured Muhurat/special session).
 fn is_within_market_hours_at(calendar: &TradingCalendar, now_utc: chrono::DateTime<Utc>) -> bool {
-    if tickvault_common::market_hours::in_muhurat_session_at(Some(calendar), now_utc.timestamp()) {
-        return true;
-    }
-    let now_ist = now_utc.with_timezone(&ist_offset());
-    // Check trading day first (weekend + holiday check via calendar).
-    if !calendar.is_trading_day(now_ist.date_naive()) {
-        return false;
-    }
-
-    is_time_within_data_collection_window(now_ist.time())
-}
-
-/// Pure function: checks if a given IST time falls within [09:00, 16:00).
-///
-/// Extracted from `is_within_market_hours` for testability.
-fn is_time_within_data_collection_window(ist_time: NaiveTime) -> bool {
-    #[allow(clippy::expect_used)] // APPROVED: compile-time provable constants
-    let start = NaiveTime::from_hms_opt(DATA_COLLECTION_START.0, DATA_COLLECTION_START.1, 0)
-        .expect("09:00:00 is always valid"); // APPROVED: compile-time provable constant
-    #[allow(clippy::expect_used)] // APPROVED: compile-time provable constants
-    let end = NaiveTime::from_hms_opt(DATA_COLLECTION_END.0, DATA_COLLECTION_END.1, 0)
-        .expect("16:00:00 is always valid"); // APPROVED: compile-time provable constant
-
-    ist_time >= start && ist_time < end
+    tickvault_common::market_hours::is_trading_or_mcx_session_with_calendar(
+        Some(calendar),
+        now_utc.timestamp(),
+        false,
+    )
 }
 
 /// Computes exponential backoff delay in milliseconds for order update reconnection.
@@ -2420,50 +2398,152 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // is_time_within_data_collection_window — extracted pure function
+    // is_within_market_hours_at & resolve_post_close_sleep_secs (Wave 51)
     // -----------------------------------------------------------------------
+
+    fn wave51_order_update_calendar() -> TradingCalendar {
+        use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        use tickvault_common::special_days::{
+            SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig,
+        };
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:45:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_string(),
+                name: "Republic Day".to_string(),
+            }],
+            muhurat_trading_dates: vec![
+                MuhuratTradingEntry {
+                    date: "2026-01-31".to_string(),
+                    name: "Union Budget Saturday".to_string(),
+                    session_start_ist: "09:00".to_string(),
+                    session_end_ist: "15:45".to_string(),
+                },
+                MuhuratTradingEntry {
+                    date: "2026-11-08".to_string(),
+                    name: "Diwali Muhurat".to_string(),
+                    session_start_ist: "18:00".to_string(),
+                    session_end_ist: "19:15".to_string(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let special = SpecialSessionsConfig {
+            order_rules_enabled: false,
+            days: vec![SpecialDayEntry {
+                date: "2026-01-31".to_string(),
+                kind: SpecialDayKind::FullDay,
+                circular: "NSE/BUDGET/2026".to_string(),
+                break_start_ist: String::new(),
+                break_end_ist: String::new(),
+            }],
+            strategy_rules: vec![],
+        };
+        TradingCalendar::from_config(&cfg)
+            .and_then(|cal| cal.with_special_days(&special))
+            .expect("wave51 test calendar builds")
+    }
+
+    fn ist_datetime(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        min: u32,
+        sec: u32,
+    ) -> chrono::DateTime<Utc> {
+        let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .expect("valid date")
+            .and_hms_opt(hour, min, sec)
+            .expect("valid time");
+        let utc_secs = naive.and_utc().timestamp()
+            - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
+        chrono::DateTime::from_timestamp(utc_secs, 0).expect("valid utc timestamp")
+    }
 
     #[test]
     fn test_time_before_market_open() {
-        let time = NaiveTime::from_hms_opt(8, 59, 59).unwrap();
-        assert!(!is_time_within_data_collection_window(time));
+        let cal = wave51_order_update_calendar();
+        let pre_open = ist_datetime(2026, 6, 16, 8, 59, 59);
+        assert!(!is_within_market_hours_at(&cal, pre_open));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, pre_open.timestamp()), 1);
     }
 
     #[test]
     fn test_time_at_market_open() {
-        let time = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
-        assert!(is_time_within_data_collection_window(time));
+        let cal = wave51_order_update_calendar();
+        let open = ist_datetime(2026, 6, 16, 9, 0, 0);
+        assert!(is_within_market_hours_at(&cal, open));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, open.timestamp()), 0);
     }
 
     #[test]
     fn test_time_during_market_hours() {
-        let time = NaiveTime::from_hms_opt(12, 30, 0).unwrap();
-        assert!(is_time_within_data_collection_window(time));
+        let cal = wave51_order_update_calendar();
+        let midday = ist_datetime(2026, 6, 16, 12, 30, 0);
+        assert!(is_within_market_hours_at(&cal, midday));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, midday.timestamp()), 0);
     }
 
     #[test]
-    fn test_time_just_before_market_close() {
-        let time = NaiveTime::from_hms_opt(15, 59, 59).unwrap();
-        assert!(is_time_within_data_collection_window(time));
+    fn test_weekday_mcx_restart_at_1553_stays_in_session() {
+        let cal = wave51_order_update_calendar();
+        // 15:53 IST on a regular weekday is inside MCX Choice B evening hours.
+        let restart = ist_datetime(2026, 6, 16, 15, 53, 0);
+        assert!(is_within_market_hours_at(&cal, restart));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, restart.timestamp()), 0);
     }
 
     #[test]
-    fn test_time_at_market_close() {
-        // 16:00 is exclusive — should return false
-        let time = NaiveTime::from_hms_opt(16, 0, 0).unwrap();
-        assert!(!is_time_within_data_collection_window(time));
+    fn test_summer_weekday_mcx_close_boundary_2330() {
+        let cal = wave51_order_update_calendar();
+        // Summer Tuesday 2026-06-16 closes at 23:30:00 IST.
+        let before = ist_datetime(2026, 6, 16, 23, 29, 59);
+        let at_close = ist_datetime(2026, 6, 16, 23, 30, 0);
+        assert!(is_within_market_hours_at(&cal, before));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, before.timestamp()), 0);
+        assert!(!is_within_market_hours_at(&cal, at_close));
+        // 23:30 IST Tuesday -> 09:00 IST Wednesday = 9h 30m = 34_200s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, at_close.timestamp()),
+            34_200
+        );
     }
 
     #[test]
-    fn test_time_after_market_close() {
-        let time = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
-        assert!(!is_time_within_data_collection_window(time));
+    fn test_winter_weekday_mcx_close_boundary_2355() {
+        let cal = wave51_order_update_calendar();
+        // Winter Tuesday 2026-12-15 stays open past 23:30 and closes at 23:55:00 IST.
+        let at_2330 = ist_datetime(2026, 12, 15, 23, 30, 0);
+        let before = ist_datetime(2026, 12, 15, 23, 54, 59);
+        let at_close = ist_datetime(2026, 12, 15, 23, 55, 0);
+        assert!(is_within_market_hours_at(&cal, at_2330));
+        assert!(is_within_market_hours_at(&cal, before));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, before.timestamp()), 0);
+        assert!(!is_within_market_hours_at(&cal, at_close));
+        // 23:55 IST Tuesday -> 09:00 IST Wednesday = 9h 05m = 32_700s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, at_close.timestamp()),
+            32_700
+        );
     }
 
     #[test]
     fn test_time_midnight() {
-        let time = NaiveTime::from_hms_opt(0, 0, 0).unwrap();
-        assert!(!is_time_within_data_collection_window(time));
+        let cal = wave51_order_update_calendar();
+        let midnight = ist_datetime(2026, 6, 16, 0, 0, 0);
+        assert!(!is_within_market_hours_at(&cal, midnight));
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, midnight.timestamp()),
+            9 * 3_600
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2637,27 +2717,107 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // is_time_within_data_collection_window — boundary saturation
+    // is_within_market_hours_at & resolve_post_close_sleep_secs — special days
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_time_at_0915_is_within_window() {
-        // Pre-open ends at 09:15 IST, continuous trading starts — well within window
-        let time = NaiveTime::from_hms_opt(9, 15, 0).unwrap();
-        assert!(is_time_within_data_collection_window(time));
+    fn test_time_at_0915_and_1530_and_2359_regular_weekday() {
+        let cal = wave51_order_update_calendar();
+        assert!(is_within_market_hours_at(
+            &cal,
+            ist_datetime(2026, 6, 16, 9, 15, 0)
+        ));
+        assert!(is_within_market_hours_at(
+            &cal,
+            ist_datetime(2026, 6, 16, 15, 30, 0)
+        ));
+        assert!(is_within_market_hours_at(
+            &cal,
+            ist_datetime(2026, 6, 16, 16, 0, 0)
+        ));
+        assert!(!is_within_market_hours_at(
+            &cal,
+            ist_datetime(2026, 6, 16, 23, 59, 59)
+        ));
     }
 
     #[test]
-    fn test_time_at_1530_is_within_window() {
-        // 15:30 IST is still within [09:00, 16:00) order data collection window
-        let time = NaiveTime::from_hms_opt(15, 30, 0).unwrap();
-        assert!(is_time_within_data_collection_window(time));
+    fn test_budget_saturday_fullday_closes_at_1545_no_mcx_evening() {
+        let cal = wave51_order_update_calendar();
+        // Union Budget Saturday 2026-01-31 (winter Saturday FullDay):
+        // open 09:00..15:45 IST only — NO MCX evening session because COMEX/NYMEX is closed.
+        let before_open = ist_datetime(2026, 1, 31, 8, 59, 59);
+        let at_open = ist_datetime(2026, 1, 31, 9, 0, 0);
+        let before_close = ist_datetime(2026, 1, 31, 15, 44, 59);
+        let at_close = ist_datetime(2026, 1, 31, 15, 45, 0);
+        let evening = ist_datetime(2026, 1, 31, 20, 0, 0);
+
+        assert!(!is_within_market_hours_at(&cal, before_open));
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, before_open.timestamp()),
+            1
+        );
+        assert!(is_within_market_hours_at(&cal, at_open));
+        assert_eq!(resolve_post_close_sleep_secs(&cal, at_open.timestamp()), 0);
+        assert!(is_within_market_hours_at(&cal, before_close));
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, before_close.timestamp()),
+            0
+        );
+        assert!(!is_within_market_hours_at(&cal, at_close));
+        assert!(!is_within_market_hours_at(&cal, evening));
+        // Saturday 15:45 IST -> Monday 2026-02-02 09:00 IST = 41h 15m = 148_500s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, at_close.timestamp()),
+            41 * 3_600 + 15 * 60
+        );
     }
 
     #[test]
-    fn test_time_at_2359_is_outside_window() {
-        let time = NaiveTime::from_hms_opt(23, 59, 59).unwrap();
-        assert!(!is_time_within_data_collection_window(time));
+    fn test_diwali_sunday_muhurat_and_closed_holiday_and_weekend() {
+        let cal = wave51_order_update_calendar();
+        // Diwali Sunday 2026-11-08 Muhurat 18:00..19:15 IST.
+        let sun_before = ist_datetime(2026, 11, 8, 17, 59, 59);
+        let sun_start = ist_datetime(2026, 11, 8, 18, 0, 0);
+        let sun_last = ist_datetime(2026, 11, 8, 19, 14, 59);
+        let sun_end = ist_datetime(2026, 11, 8, 19, 15, 0);
+        assert!(!is_within_market_hours_at(&cal, sun_before));
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, sun_before.timestamp()),
+            1
+        );
+        assert!(is_within_market_hours_at(&cal, sun_start));
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, sun_start.timestamp()),
+            0
+        );
+        assert!(is_within_market_hours_at(&cal, sun_last));
+        assert!(!is_within_market_hours_at(&cal, sun_end));
+        // Sunday 19:15 IST -> Monday 2026-11-09 09:00 IST = 13h 45m = 49_500s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, sun_end.timestamp()),
+            13 * 3_600 + 45 * 60
+        );
+
+        // Closed NSE holiday: Republic Day Monday 2026-01-26.
+        let hol_midday = ist_datetime(2026, 1, 26, 12, 0, 0);
+        let hol_evening = ist_datetime(2026, 1, 26, 20, 0, 0);
+        assert!(!is_within_market_hours_at(&cal, hol_midday));
+        assert!(!is_within_market_hours_at(&cal, hol_evening));
+        // Monday 12:00 IST -> Tuesday 2026-01-27 09:00 IST = 21h = 75_600s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, hol_midday.timestamp()),
+            21 * 3_600
+        );
+
+        // Closed regular Saturday 2026-06-20.
+        let sat_midday = ist_datetime(2026, 6, 20, 12, 0, 0);
+        assert!(!is_within_market_hours_at(&cal, sat_midday));
+        // Saturday 12:00 IST -> Monday 2026-06-22 09:00 IST = 45h = 162_000s.
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, sat_midday.timestamp()),
+            45 * 3_600
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2685,13 +2845,17 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // DATA_COLLECTION constants
+    // Post-close fallback constant & out-of-range calendar guard
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_data_collection_window_constants() {
-        assert_eq!(DATA_COLLECTION_START, (9, 0));
-        assert_eq!(DATA_COLLECTION_END, (16, 0));
+    fn test_post_close_fallback_sleep_constant_and_out_of_range_fallback() {
+        let cal = wave51_order_update_calendar();
+        assert_eq!(ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS, 3_600);
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, i64::MAX),
+            ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -29,10 +29,15 @@ impl CaptureMinutes {
     }
 
     pub(super) fn for_date(date: NaiveDate) -> Option<Self> {
-        Self::for_schedule(
+        let has_own_session = u32::try_from(date.to_epoch_days())
+            .ok()
+            .and_then(tickvault_common::market_hours::own_session_on_ist_day)
+            .is_some();
+        Self::for_schedule_with_own_session(
             date,
             covered_calendar_session_day(date),
             installed_muhurat_session_secs(date),
+            has_own_session,
         )
         .map(|minutes| {
             let windows = installed_order_day(date).and_then(|day| day.windows);
@@ -56,20 +61,44 @@ impl CaptureMinutes {
         self
     }
 
+    #[cfg(test)]
     fn for_schedule(
         date: NaiveDate,
         calendar: Option<SessionDayInfo>,
         special: Option<(u32, u32)>,
     ) -> Option<Self> {
+        Self::for_schedule_with_own_session(date, calendar, special, false)
+    }
+
+    fn for_schedule_with_own_session(
+        date: NaiveDate,
+        calendar: Option<SessionDayInfo>,
+        special: Option<(u32, u32)>,
+        has_own_session: bool,
+    ) -> Option<Self> {
         let calendar = calendar?;
         let regular_bounds = calendar.trading.then(|| {
-            // NSE introduced CAS 1.0 (15:40) on 2026-08-03 and SEBI CAS 2.0
-            // (15:45) on 2026-12-07.
+            // NSE introduced CAS 1.0 (15:40) on 2026-08-03, SEBI CAS 2.0
+            // (15:45) on 2026-12-07, and Choice B MCX evening capture on
+            // 2026-12-28 (weekdays only; weekend FullDay sessions such as
+            // Union Budget Saturday and shortened own_session days stay at
+            // 15:45).
             let ymd = (date.year(), date.month(), date.day());
             let close = if ymd < (2026, 8, 3) {
                 15 * 3600 + 30 * 60
             } else if ymd < (2026, 12, 7) {
                 15 * 3600 + 40 * 60
+            } else if ymd >= (2026, 12, 28)
+                && tickvault_common::market_hours::has_mcx_evening_session_on(
+                    date,
+                    calendar.trading,
+                    calendar.muhurat_end_secs.is_some(),
+                    has_own_session,
+                )
+            {
+                i64::from(tickvault_common::session_window::mcx_close_secs_of_day_ist(
+                    date,
+                ))
             } else {
                 SESSION_END_SECS_OF_DAY_IST
             };
@@ -105,13 +134,14 @@ impl CaptureMinutes {
     }
 
     /// Retain the configured time for normal days and its post-close delay
-    /// for a separately timed auction. An evening close can move a mixed
-    /// day's final score later. The daily job operates within one IST date.
+    /// for a separately timed auction or MCX Choice B evening close. May
+    /// return a session-extended second of day `>= 86_400` (e.g. `86_400` =
+    /// `00:00 D+1` for winter `23:55 + 5m`).
     pub(super) fn trigger(&self, regular_trigger: u32) -> Option<u32> {
         let last_close = u32::try_from(self.second.unwrap_or(self.first).1).ok()?;
         let regular_close = super::MARKET_HOURS_END_SECS_OF_DAY_IST;
         let delay = regular_trigger.saturating_sub(regular_close);
-        let dated = last_close.saturating_add(delay).min(86_399);
+        let dated = last_close.saturating_add(delay);
         Some(if self.includes_regular {
             dated.max(regular_trigger)
         } else {
@@ -342,5 +372,95 @@ mod tests {
         ] {
             assert_eq!(window.observed(bad), None);
         }
+    }
+
+    #[test]
+    fn wave51_choice_b_winter_summer_budget_sat_and_historical_capture_minutes() {
+        let regular_trigger = 15 * 3_600 + 50 * 60; // 57_000 (15:50 = 15:45 + 5m)
+        // Choice B winter weekday (2026-12-29 Tue): [09:15, 23:55) = 880m, trigger 86_400 (00:00 D+1).
+        let winter = CaptureMinutes::for_schedule(date(2026, 12, 29), ORDINARY, None).unwrap();
+        assert_eq!(winter.duration(), 880);
+        assert_eq!(winter.trigger(regular_trigger), Some(86_400));
+        assert_eq!(
+            winter.observed(r#"{"dataset":[["2026-12-29T23:54:00Z"]]}"#),
+            Some(1)
+        );
+        assert_eq!(
+            winter.observed(r#"{"dataset":[["2026-12-29T23:55:00Z"]]}"#),
+            None
+        );
+
+        // Choice B summer weekday (2027-07-15 Thu): [09:15, 23:30) = 855m, trigger 84_900 (23:35).
+        let summer = CaptureMinutes::for_schedule(date(2027, 7, 15), ORDINARY, None).unwrap();
+        assert_eq!(summer.duration(), 855);
+        assert_eq!(summer.trigger(regular_trigger), Some(84_900));
+        assert_eq!(
+            summer.observed(r#"{"dataset":[["2027-07-15T23:29:00Z"]]}"#),
+            Some(1)
+        );
+        assert_eq!(
+            summer.observed(r#"{"dataset":[["2027-07-15T23:30:00Z"]]}"#),
+            None
+        );
+
+        // Union Budget Saturday (2027-02-06 Sat, FullDay): no MCX evening -> [09:15, 15:45) = 390m.
+        let budget_sat = CaptureMinutes::for_schedule(date(2027, 2, 6), ORDINARY, None).unwrap();
+        assert_eq!(budget_sat.duration(), 390);
+        assert_eq!(budget_sat.trigger(regular_trigger), Some(regular_trigger));
+        assert_eq!(
+            budget_sat.observed(r#"{"dataset":[["2027-02-06T15:44:00Z"]]}"#),
+            Some(1)
+        );
+        assert_eq!(
+            budget_sat.observed(r#"{"dataset":[["2027-02-06T15:45:00Z"]]}"#),
+            None
+        );
+
+        // Pre-Choice-B CAS 2.0 historical weekday (2026-12-24 Thu): stays [09:15, 15:45) = 390m.
+        let pre_choice_b =
+            CaptureMinutes::for_schedule(date(2026, 12, 24), ORDINARY, None).unwrap();
+        assert_eq!(pre_choice_b.duration(), 390);
+        assert_eq!(pre_choice_b.trigger(regular_trigger), Some(regular_trigger));
+    }
+
+    #[test]
+    fn wave51_shortened_weekday_own_session_does_not_widen_to_mcx_evening_close() {
+        let regular_trigger = 15 * 3_600 + 50 * 60; // 57_000 (15:50)
+        // Winter weekday >= 2026-12-28 with own_session stays at 15:45 (390m), NOT 23:55 (880m).
+        let winter_short =
+            CaptureMinutes::for_schedule_with_own_session(date(2026, 12, 29), ORDINARY, None, true)
+                .unwrap();
+        assert_eq!(winter_short.duration(), 390);
+        assert_eq!(winter_short.trigger(regular_trigger), Some(regular_trigger));
+        assert_eq!(
+            winter_short.observed(r#"{"dataset":[["2026-12-29T15:44:00Z"]]}"#),
+            Some(1)
+        );
+        assert_eq!(
+            winter_short.observed(r#"{"dataset":[["2026-12-29T15:45:00Z"]]}"#),
+            None
+        );
+
+        // Summer weekday >= 2026-12-28 with own_session stays at 15:45 (390m), NOT 23:30 (855m).
+        let summer_short =
+            CaptureMinutes::for_schedule_with_own_session(date(2027, 7, 15), ORDINARY, None, true)
+                .unwrap();
+        assert_eq!(summer_short.duration(), 390);
+        assert_eq!(summer_short.trigger(regular_trigger), Some(regular_trigger));
+
+        // Shortened weekday carrying a replacing special window (09:15..13:00) also never widens.
+        let shortened_special = SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: Some(13 * 3_600),
+        };
+        let with_special = CaptureMinutes::for_schedule_with_own_session(
+            date(2026, 12, 29),
+            Some(shortened_special),
+            Some((9 * 3_600 + 15 * 60, 13 * 3_600)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(with_special.duration(), 390);
+        assert_eq!(with_special.trigger(regular_trigger), Some(regular_trigger));
     }
 }

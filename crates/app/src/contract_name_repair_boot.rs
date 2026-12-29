@@ -311,7 +311,12 @@ fn repair_start_secs(
     is_trading_day: bool,
     muhurat_end_secs: Option<u32>,
 ) -> u32 {
-    let base = if is_trading_day {
+    let base = if tickvault_common::market_hours::has_mcx_evening_session_on(
+        session_date,
+        is_trading_day,
+        false,
+        false,
+    ) {
         tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date)
             .saturating_add(REPAIR_AFTER_SESSION_SECS)
     } else {
@@ -1307,6 +1312,17 @@ mod tests {
         assert_eq!(
             repair_start_secs_for(winter, true, None),
             24 * 3_600 + 4 * 60
+        );
+        // Budget Saturday FullDay (2026-01-31): no evening MCX -> 15:50 IST (REPAIR_START_SECS_OF_DAY_IST).
+        let budget_sat = chrono::NaiveDate::from_ymd_opt(2026, 1, 31).expect("budget sat");
+        let closed_sun = chrono::NaiveDate::from_ymd_opt(2026, 2, 1).expect("closed sun");
+        assert_eq!(
+            repair_start_secs_for(budget_sat, true, None),
+            REPAIR_START_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            repair_start_secs_for(closed_sun, false, None),
+            REPAIR_START_SECS_OF_DAY_IST
         );
     }
 }

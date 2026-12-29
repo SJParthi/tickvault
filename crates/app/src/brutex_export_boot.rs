@@ -276,13 +276,25 @@ pub fn mcx_candle_final_target_secs(date: NaiveDate) -> u32 {
 }
 
 /// Date-aware Choice B counterpart of [`candle_final_target_secs`] (Wave 47,
-/// RT3-C3): on a trading day targets [`mcx_candle_final_target_secs`] (`86_400`
-/// = `24:00` covering the last MCX candle bucket), or on a Muhurat-only weekend
-/// the end of the bucket holding `muhurat_end_secs`. `None` on a closed day.
-/// Pure, O(timeframes).
+/// RT3-C3; Wave 51 weekend `FullDay` parity): on a regular weekday trading day
+/// targets [`mcx_candle_final_target_secs`] (`86_400` = `24:00` covering the
+/// last MCX candle bucket), on a weekend `FullDay` trading day (e.g. Union
+/// Budget Saturday) targets the regular NSE bucket end (`16:15`), or on a
+/// Muhurat-only weekend the end of the bucket holding `muhurat_end_secs`.
+/// `None` on a closed day. Pure, O(timeframes).
 #[must_use]
 pub fn candle_final_target_secs_on(date: NaiveDate, info: SessionDayInfo) -> Option<u32> {
-    let trading = info.trading.then(|| mcx_candle_final_target_secs(date));
+    let trading = info.trading.then(|| {
+        if tickvault_common::market_hours::has_mcx_evening_session_on(date, true, false, false) {
+            mcx_candle_final_target_secs(date)
+        } else {
+            candle_final_target_secs(SessionDayInfo {
+                trading: true,
+                muhurat_end_secs: None,
+            })
+            .unwrap_or(16 * 3_600)
+        }
+    });
     let muhurat = info.muhurat_end_secs.and_then(|end| {
         let last = end.saturating_sub(1);
         TfIndex::ALL
@@ -294,22 +306,22 @@ pub fn candle_final_target_secs_on(date: NaiveDate, info: SessionDayInfo) -> Opt
 }
 
 /// Resolves `(session_day, session_secs, due)` for a post-MCX Choice B Brutex
-/// export check at `(date_ist, secs_of_day_ist)` (Wave 47, Quote 71).
+/// export check at `(date_ist, secs_of_day_ist)` (Wave 47, Quote 71; Wave 51
+/// weekend `FullDay` parity).
 ///
-/// Uses [`tickvault_common::session_window::archive_session_day`] and
-/// [`tickvault_common::session_window::session_secs_since_trading_day_midnight`]
-/// (via [`session_day_of`]) so checks firing at `00:05 D+1` (`86_700`) through
-/// `00:35 D+1` (`88_500 = SCHEDULED_DAILY_STOP_SESSION_SECS_IST`) target
-/// trading day `D` (never empty `D+1`) and report `due == true`, while checks
-/// during live MCX capture (e.g. `16:30` or winter `23:40`) report
-/// `due == false`. Pure, O(1).
+/// Uses [`session_day_of`] (`07:30 IST` rollover) and [`export_open_secs_on`]
+/// so checks firing at `00:05 D+1` (`86_700`) through `00:35 D+1` (`88_500 =
+/// SCHEDULED_DAILY_STOP_SESSION_SECS_IST`) target trading day `D` (never empty
+/// `D+1`) and report `due == true`, weekend `FullDay` sessions (e.g. Budget
+/// Saturday) open at `15:50 IST` instead of waiting for `23:55`, closed days
+/// report `due == false`, and checks during live MCX capture (e.g. `16:30` or
+/// winter `23:40`) report `due == false`. Pure over installed calendar, O(1).
 #[must_use]
 pub fn post_mcx_export_due(date_ist: NaiveDate, secs_of_day_ist: u32) -> (NaiveDate, u32, bool) {
     let (session_day, ssecs) = session_day_of(date_ist, secs_of_day_ist);
-    let open = tickvault_storage::partition_archive::daily_export::mcx_export_open_session_secs(
-        session_day,
-    );
-    (session_day, ssecs, ssecs >= open)
+    let due = export_open_secs_on(session_day, session_info(session_day))
+        .is_some_and(|open| ssecs >= open);
+    (session_day, ssecs, due)
 }
 
 /// What to do about one day now.

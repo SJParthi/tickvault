@@ -153,11 +153,19 @@ pub fn is_mid_session_exit_for_segment_at(ist_epoch_secs: i64, segment: u8) -> b
     if let Some((start, end)) = own {
         return secs_of_day >= start && secs_of_day < end;
     }
-    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date)
-        && !info.trading
-        && info.muhurat_end_secs.is_some()
-    {
-        return is_mid_session_exit_in(u64::from(secs_of_day), muhurat_exit_window(ist_epoch_secs));
+    if let Some(info) = tickvault_common::market_hours::installed_calendar_session_day(date) {
+        if !info.trading {
+            if info.muhurat_end_secs.is_none() {
+                return false;
+            }
+            return is_mid_session_exit_in(
+                u64::from(secs_of_day),
+                muhurat_exit_window(ist_epoch_secs),
+            );
+        }
+        if tickvault_common::market_hours::is_weekend_date(date) {
+            return super::is_mid_session_exit(u64::from(secs_of_day));
+        }
     }
     let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
     secs_of_day >= tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST && secs_of_day < mcx_end

@@ -689,9 +689,38 @@ pub(super) struct FnoStocksInputs<'a> {
     pub(super) timeout: Duration,
 }
 
+/// For a live closed-market read during post-MCX closeout (`00:00:00..07:29:59`
+/// IST), anchors the read to the ending session day (`prev_day 23:59:59`) so
+/// closed-session windows, F&O lists, ban lists, and official closes stay
+/// visible across midnight (`00:00..00:35 D+1`, including Dec 31 -> Jan 1).
+/// Never shifts explicit historical `read_at_ist` queries or times >= `07:30`.
+#[must_use]
+pub fn closed_read_anchor(now_ist: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
+    use chrono::Timelike;
+    let sod = now_ist.num_seconds_from_midnight();
+    if sod < tickvault_common::session_window::ARCHIVE_ROLLOVER_SECS_IST
+        && let Some(prev) = now_ist.date().pred_opt()
+        && let Some(end_of_prev) = prev.and_hms_opt(23, 59, 59)
+    {
+        return end_of_prev;
+    }
+    now_ist
+}
+
 /// Computes the answer. Never panics; every failure is a status.
 async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
-    let date = inputs.now_ist.format("%Y-%m-%d").to_string();
+    let open = inputs.market_open && inputs.read_at_ist.is_none();
+    let effective_at = inputs
+        .read_at_ist
+        .map(|a| a.min(inputs.now_ist))
+        .unwrap_or_else(|| {
+            if open {
+                inputs.now_ist
+            } else {
+                closed_read_anchor(inputs.now_ist)
+            }
+        });
+    let date = effective_at.format("%Y-%m-%d").to_string();
     let path = fno_underlying_artifact_path(inputs.artifact_dir, &date);
     // File reads and JSON parsing are blocking work: run on the blocking pool,
     // never on a shared Tokio runtime worker (matches `stock_movers.rs`).
@@ -713,7 +742,13 @@ pub(super) async fn compute_for_list(
     // A chosen minute is always a stored-session read, never live.
     let read_at = inputs.read_at_ist.map(|at| at.min(inputs.now_ist));
     let open = inputs.market_open && read_at.is_none();
-    let at = read_at.unwrap_or(inputs.now_ist);
+    let at = read_at.unwrap_or_else(|| {
+        if open {
+            inputs.now_ist
+        } else {
+            closed_read_anchor(inputs.now_ist)
+        }
+    });
     // Closed: read the session that just ended (owner 2026-11-03). Before the
     // day's 09:15 there is nothing to show, so the answer stays empty `closed`.
     let closed_window = if open {
@@ -788,7 +823,10 @@ pub(super) async fn compute_for_list(
     };
     // A newest row inside the forward skew reads as age 0, never negative.
     // Freshness on both Stocks routes follows their whole-second wire timestamps.
-    let age = (at.and_utc().timestamp() - newest.and_utc().timestamp()).max(0);
+    // For live closed reads past midnight, measure age against real wall-clock
+    // `now_ist` rather than the `23:59:59` session anchor so age keeps advancing.
+    let age_at = read_at.unwrap_or(inputs.now_ist);
+    let age = (age_at.and_utc().timestamp() - newest.and_utc().timestamp()).max(0);
     let window_secs = if open {
         (at - start)
             .num_seconds()
@@ -923,7 +961,12 @@ async fn body_at(
         timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
     })
     .await;
-    let date = clock.now_ist.date();
+    let effective_at = if clock.market_open {
+        clock.now_ist
+    } else {
+        closed_read_anchor(clock.now_ist)
+    };
+    let date = effective_at.date();
     let ban_dir = dir.to_path_buf();
     let fno_ban = crate::response_cache::run_blocking_bounded(move || {
         super::fno_ban::load_ban_view(&ban_dir, date)
@@ -934,7 +977,7 @@ async fn body_at(
     let why = if prices.status == "closed" && !priced {
         "no stored price to show for today"
     } else {
-        why(prices.status, clock.now_ist, muhurat)
+        why(prices.status, effective_at, muhurat)
     };
     let page = FnoStocksPage {
         prices,
@@ -1919,5 +1962,184 @@ pub(super) mod tests {
         .await
         .expect("must not block on settled Mutex when fno_stocks_cache is warm");
         assert_eq!(r2.headers()["x-tv-cache"], "hit");
+    }
+
+    #[tokio::test]
+    async fn test_wave51_compute_fno_stocks_and_body_at_midnight_rollover() {
+        use std::sync::atomic::Ordering;
+        use tickvault_common::fno_ban_list::{
+            BanDayRecord, BanDayState, BannedStock, FNO_BAN_RECORD_SCHEMA, ban_record_file_name,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv-fno-stocks-wave51-midnight-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let list_body = r#"{"count":1,"mappings":[
+            {"index_name":"FNO_UNDERLYING","symbol":"RELIANCE","isin":"INE002A01018","security_id":2885,"exchange_segment":1}
+        ]}"#;
+        std::fs::write(fno_underlying_artifact_path(&dir, "2026-12-31"), list_body)
+            .expect("write dec 31 list");
+        let dec31 = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("dec 31");
+        let ban_record = BanDayRecord {
+            schema: FNO_BAN_RECORD_SCHEMA,
+            trade_date: "2026-12-31".to_owned(),
+            state: BanDayState::Listed,
+            detail: String::new(),
+            blocks_entries: true,
+            banned: vec![BannedStock {
+                symbol: "RELIANCE".to_owned(),
+                security_id: None,
+                exchange_segment: None,
+            }],
+            unknown_names: Vec::new(),
+            updated_ist: String::new(),
+            versions: Vec::new(),
+        };
+        std::fs::write(
+            dir.join(ban_record_file_name(dec31)),
+            serde_json::to_vec(&ban_record).expect("ban json"),
+        )
+        .expect("write dec 31 ban");
+
+        let row_dec31 =
+            r#"[2885,"NSE_EQ",1455.0,1400.0,1205000,1431.0,"2026-12-31T15:42:10.000000Z"]"#;
+        let (port, count) = counting(dataset(&[row_dec31])).await;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // 1. Live closed read at 2027-01-01 00:20:00 loads Dec 31 list & window,
+        //    while measuring data_age_secs against real wall-clock now_ist (not 23:59:59).
+        let after_midnight = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &base_url,
+            artifact_dir: &dir,
+            market_open: false,
+            now_ist: at("2027-01-01 00:20:00"),
+            read_at_ist: None,
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(after_midnight.status, "closed");
+        assert_eq!(after_midnight.stocks.len(), 1);
+        assert_eq!(after_midnight.as_of_ist.as_deref(), Some("15:42:10"));
+        assert_eq!(after_midnight.window_secs, 390 * 60);
+        let expected_age_0020 = at("2027-01-01 00:20:00").and_utc().timestamp()
+            - at("2026-12-31 15:42:10").and_utc().timestamp();
+        assert_eq!(after_midnight.data_age_secs, Some(expected_age_0020));
+
+        // 2. Live closed read at 2027-01-01 07:29:59 still anchors to Dec 31 with advancing age.
+        let before_rollover = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &base_url,
+            artifact_dir: &dir,
+            market_open: false,
+            now_ist: at("2027-01-01 07:29:59"),
+            read_at_ist: None,
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(before_rollover.stocks.len(), 1);
+        let expected_age_072959 = at("2027-01-01 07:29:59").and_utc().timestamp()
+            - at("2026-12-31 15:42:10").and_utc().timestamp();
+        assert_eq!(before_rollover.data_age_secs, Some(expected_age_072959));
+
+        // 3. At 2027-01-01 07:30:00, live closed read rolls cleanly to Jan 1 BeforeSession
+        //    (no DB query).
+        let before_0730_queries = count.load(Ordering::SeqCst);
+        let at_rollover = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &base_url,
+            artifact_dir: &dir,
+            market_open: false,
+            now_ist: at("2027-01-01 07:30:00"),
+            read_at_ist: None,
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(at_rollover.status, "closed");
+        assert!(at_rollover.stocks.is_empty());
+        assert_eq!(at_rollover.data_age_secs, None);
+        assert_eq!(count.load(Ordering::SeqCst), before_0730_queries);
+
+        // 4. Explicit historical read_at_ist = Some(2027-01-01 00:20:00) is NOT rolled back.
+        let explicit = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &base_url,
+            artifact_dir: &dir,
+            market_open: false,
+            now_ist: at("2027-01-01 00:25:00"),
+            read_at_ist: Some(at("2027-01-01 00:20:00")),
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(explicit.status, "closed");
+        assert!(explicit.stocks.is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), before_0730_queries);
+
+        // 5. body_at: Dec 31 23:55 -> Jan 1 00:20 hits SettledPage with zero extra DB queries,
+        //    advances real wall-clock data_age_secs, and keeps Dec 31 ban list.
+        let state = mock_state(port);
+        let mut held = None;
+        let q_before_body = count.load(Ordering::SeqCst);
+        let (first_body, kept1) = poll(&mut held, &state, &dir, "2026-12-31 23:55:00", false).await;
+        assert!(!kept1);
+        let q_after_first = count.load(Ordering::SeqCst);
+        assert_eq!(q_after_first, q_before_body + 2);
+        let first_json: serde_json::Value = serde_json::from_str(&first_body).expect("json 1");
+        assert_eq!(first_json["fno_ban"]["state"], "listed");
+        assert_eq!(first_json["fno_ban"]["banned"][0], "RELIANCE");
+
+        let (reused_body, kept2) =
+            poll(&mut held, &state, &dir, "2027-01-01 00:20:00", false).await;
+        assert!(
+            kept2,
+            "00:20 must reuse Dec 31 settled page across midnight"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            q_after_first,
+            "settled reuse across midnight must run zero DB queries"
+        );
+        let reused_json: serde_json::Value = serde_json::from_str(&reused_body).expect("json 2");
+        assert_eq!(
+            reused_json["data_age_secs"].as_i64(),
+            Some(expected_age_0020)
+        );
+        assert_eq!(
+            reused_json["observed_at_epoch_secs"].as_i64(),
+            Some(first_json["observed_at_epoch_secs"].as_i64().unwrap() + 1_500)
+        );
+        assert_eq!(reused_json["fno_ban"]["state"], "listed");
+        assert_eq!(reused_json["fno_ban"]["banned"][0], "RELIANCE");
+
+        // Fresh uncached body_at at 2027-01-01 00:20:00 also loads Dec 31 ban list and
+        // matches the settled-reused data_age_secs exactly.
+        let mut empty_held = None;
+        let (fresh_body, kept_fresh) =
+            poll(&mut empty_held, &state, &dir, "2027-01-01 00:20:00", false).await;
+        assert!(!kept_fresh);
+        let fresh_json: serde_json::Value = serde_json::from_str(&fresh_body).expect("fresh json");
+        assert_eq!(fresh_json["fno_ban"]["state"], "listed");
+        assert_eq!(fresh_json["fno_ban"]["banned"][0], "RELIANCE");
+        assert_eq!(
+            fresh_json["data_age_secs"].as_i64(),
+            Some(expected_age_0020)
+        );
+
+        // 07:30:00 transitions cleanly to Jan 1 (empty prices, not_read ban list, drops held).
+        let (rollover_body, kept3) =
+            poll(&mut held, &state, &dir, "2027-01-01 07:30:00", false).await;
+        assert!(!kept3);
+        assert!(held.is_none());
+        let rollover_json: serde_json::Value =
+            serde_json::from_str(&rollover_body).expect("rollover json");
+        assert_eq!(rollover_json["status"], "closed");
+        assert_eq!(rollover_json["stocks"].as_array().map(Vec::len), Some(0));
+        assert_eq!(rollover_json["fno_ban"]["state"], "not_read");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

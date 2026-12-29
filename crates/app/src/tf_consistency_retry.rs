@@ -117,6 +117,73 @@ pub fn other_day_fits(now_secs_of_day: u32) -> bool {
     clear_of_stop && clear_of_session
 }
 
+/// Weekend `FullDay` (e.g. Union Budget Saturday) afternoon cutoff
+/// (`16:44:00 IST` = `60_240` s), one minute clear of the `16:45 IST` stop.
+const BUDGET_SAT_END_BY_SECS_OF_DAY: u32 = 16 * 3_600 + 44 * 60;
+
+/// Date- and calendar-aware version of [`other_day_fits`]: keeps another day's
+/// check clear of live sessions (including MCX Choice B evening weekdays until
+/// `23:34` summer / `23:59` winter, Budget Saturday `16:45` box stop, and
+/// Muhurat / custom `own_session` windows) and the overnight `00:30..00:50`
+/// stop window. Pure, O(1).
+#[must_use]
+pub fn other_day_fits_on(
+    calendar: &TradingCalendar,
+    date: NaiveDate,
+    now_secs_of_day: u32,
+) -> bool {
+    let end = u64::from(now_secs_of_day) + TF_VERIFY_RUN_BUDGET_SECS + 60;
+    let clear_of_stop = end <= u64::from(EARLY_STOP_END_BY_SECS_OF_DAY)
+        || (now_secs_of_day >= SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST
+            && end <= u64::from(END_BY_SESSION_SECS));
+    let trading = calendar.is_trading_day(date);
+    let is_muhurat = calendar.is_muhurat_trading_day(date);
+    let own_session = calendar.own_session_secs(date);
+
+    if trading && !tickvault_common::market_hours::is_weekend_date(date) && own_session.is_none() {
+        let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+        let muhurat_end = if is_muhurat {
+            calendar
+                .muhurat_session_secs(date)
+                .map_or(86_400, |(_, e)| e)
+        } else {
+            0
+        };
+        let combined_end = mcx_end.max(muhurat_end);
+        let clear_of_session =
+            end <= u64::from(SESSION_START_SECS_OF_DAY) || now_secs_of_day >= combined_end;
+        return clear_of_stop && clear_of_session;
+    }
+
+    if tickvault_common::market_hours::is_weekend_full_day_on(
+        date,
+        trading,
+        is_muhurat,
+        own_session.is_some(),
+    ) {
+        let morning_ok = clear_of_stop && end <= u64::from(SESSION_START_SECS_OF_DAY);
+        let afternoon_ok = now_secs_of_day >= TF_VERIFY_TRIGGER_SECS_OF_DAY_IST
+            && end <= u64::from(BUDGET_SAT_END_BY_SECS_OF_DAY);
+        return morning_ok || afternoon_ok;
+    }
+
+    if let Some((open, close)) = own_session {
+        let clear_of_session = end <= u64::from(open) || now_secs_of_day >= close;
+        return clear_of_stop && clear_of_session;
+    }
+
+    if is_muhurat {
+        let (open, close) = calendar.muhurat_session_secs(date).unwrap_or((
+            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+            tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+        ));
+        let clear_of_session = end <= u64::from(open) || now_secs_of_day >= close;
+        return clear_of_stop && clear_of_session;
+    }
+
+    clear_of_stop
+}
+
 /// Reads the answer the check of `date` saved about itself. Pure.
 #[must_use]
 pub fn select_run_status_sql(date: NaiveDate) -> String {
@@ -162,7 +229,7 @@ pub async fn check_previous_session(
     if crate::daily_task_marker::daily_marker_exists(TF_CONSISTENCY_MARKER_TASK, date) {
         return true;
     }
-    if !other_day_fits(now) {
+    if !other_day_fits_on(calendar, today, now) {
         info!(%date, "tf_consistency: the previous session day waits until after today's check");
         return false;
     }
