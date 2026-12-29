@@ -4482,3 +4482,15 @@ Single PR revert (`git revert`) restores `main @ b285393b` cleanly with zero des
 
 #### Observability
 Restores daily Pass-2 MCX multi-TF consistency verification (`tf-consistency-mcx-YYYY-MM-DD.marker`), accurate evening `silent_secs` in `feed_gap_audit`, evening `withheld_bars` logging, evening `OMS-GAP-02` mark-channel alerts, post-restart `contract-coverage-<date>.json` tracking, winter `23:59` `option_greeks_1m`/`option_pcr_1m` persistence, and live MCX evening status in Operator Control. **ZERO** new phone pages, CloudWatch alarms, metric filters, or EMF metric names.
+
+---
+
+### 2026-12-29 Urgent Mend — `feed_time_page` `no_candles` `.hold` Gate & Live MCX Contract-Socket Check (Operator Points 8–12)
+
+- [x] **9a (`feed_time_page.rs`)**: `Cause::NoCandles` writes a `.hold` marker **strictly inside `[09:15, 15:45)` IST** (`no_candles_may_hold_at(sod)`). Outside those hours (`09:00–09:15`, `15:45–23:55` MCX evening, or MCX holiday early closes such as 1 Jan 2027 17:00 IST), it emits its `DHAN-FEED-TIME-01` message (`day_held = false`) and daily latch only — never writing `data/state/held-days/<date>.hold` so a finished NSE day is never held out of archive/export.
+- [x] **9b (`held_set_audit.rs`, `pool_supervisor.rs`, `feed_time_page.rs`)**: Replace `!MCX_FUTCOM_SPOT_IDS.load().is_empty()` in `FeedTimePage::scan` with wait-free O(1) `any_live_mcx_contract_socket()` backed by `LIVE_MCX_CONTRACT_SOCKETS_MASK` (`AtomicU64` bitmask of open `MainFeed` contract sockets `pool_index > 0` holding a confirmed `ExchangeSegment::McxComm` `SubscribeGuard`, cleared on disconnect/park/dial and via RAII `LiveMcxSocketGuard`). Eliminates both the `28 Dec 16:01:14` false hold (list refreshed while zero commodities were on sockets) and the `29 Dec 09:09:30` / `30–31 Dec` pre-dial near-miss (`09:00..09:10:08`). Also blocks weekend (`Sat | Sun`) MCX evening gate in `feed_time_gates`.
+- **Day Note (Point 11)**: On Monday `2026-12-28`, commodity candles exist only for `23:36–23:55` IST (morning list had no commodities until the late restart); the NSE session was complete and `2026-12-28` is NOT held for missing earlier commodity bars.
+- **Deferred Follow-Up (Point 12 — NOT in tonight's PR, separate PR before Friday `2027-01-08` STYLAMIND split)**: When an ISIN is missing from Dhan's master (`dhan-nse-mapping: IsinNotInMaster` on stock-split days where the exchange issues a new ISIN while NSE index CSVs carry the old ISIN — e.g. KMEW 6 Nov, BOSCHLTD + all options 23 Dec), match the share by symbol in series `EQ` and log the fallback.
+- **Deploy Rule**: **NEVER deploy during market hours** (`08:40–15:52 IST` Mon–Fri); merge lets `deploy-aws.yml` build & cache the binary and defer GREEN to `deploy-aws-after-close` (`15:52/15:53 IST`).
+- **Rollback**: Single `git revert` cleanly restores `11750cd`. No schema, AWS, or alarm changes.
+
