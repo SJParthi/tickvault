@@ -4308,4 +4308,117 @@ mod tests {
         cas_dlq_reset_quarantine_streak();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_wave50_cas_dlq_clear_stopped_refused_sparse_oversize_and_below_floor_fifo() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-w50-cas-dlq-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+
+        // 1. `CasDlqResumeStore::clear_stopped_refused`: empty store no-op, then
+        //    removes entries whose `refused_status` tripped the streak while keeping others.
+        let mut streak = QuarantineStreak::default();
+        assert!(!streak.record(400));
+        assert!(!streak.record(400));
+        assert!(streak.record(400));
+        assert!(streak.stopped_for(400));
+
+        let mut store = CasDlqResumeStore::default();
+        store.clear_stopped_refused(streak);
+        let p_stopped = tmp_dir.join("stopped_400.ndjson");
+        let p_other = tmp_dir.join("other_422.ndjson");
+        let p_clean = tmp_dir.join("clean.ndjson");
+        store.set(
+            &p_stopped,
+            CasDlqResumeState {
+                offset: 128,
+                refused_status: Some(400),
+                ..CasDlqResumeState::default()
+            },
+        );
+        store.set(
+            &p_other,
+            CasDlqResumeState {
+                offset: 64,
+                refused_status: Some(422),
+                ..CasDlqResumeState::default()
+            },
+        );
+        store.set(
+            &p_clean,
+            CasDlqResumeState {
+                offset: 32,
+                refused_status: None,
+                ..CasDlqResumeState::default()
+            },
+        );
+        store.clear_stopped_refused(streak);
+        assert_eq!(store.get(&p_stopped).offset, 0);
+        assert_eq!(store.get(&p_other).offset, 64);
+        assert_eq!(store.get(&p_clean).offset, 32);
+
+        // 2. `open_regular_cas_dlq_read`: sparse oversize (`MAX + 1`) rejected with InvalidData,
+        //    and Unix FIFO rejected with InvalidInput.
+        let oversize = tmp_dir.join("sparse_oversize.ndjson");
+        let f = fs::File::create(&oversize).expect("create sparse file");
+        f.set_len(CAS_DLQ_REPLAY_MAX_FILE_BYTES + 1)
+            .expect("extend sparse file past cap");
+        drop(f);
+        let err = open_regular_cas_dlq_read(&oversize)
+            .expect_err("sparse file past CAS_DLQ_REPLAY_MAX_FILE_BYTES must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        #[cfg(unix)]
+        {
+            let fifo = tmp_dir.join("open_read_fifo.ndjson");
+            crate::test_fifo::create_fifo(&fifo).expect("create fifo");
+            let err = open_regular_cas_dlq_read(&fifo)
+                .expect_err("FIFO must fail open_regular_cas_dlq_read");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // 3. `append_below_floor_cas_dlq_block` empty payload and `flush_below_floor_cas_dlq_buf`
+        //    empty + Unix FIFO failure path.
+        let cas_dir = tmp_dir.join("cas_dlq");
+        let src_path = cas_dir.join("replaying/cas_v1-wave50.ndjson");
+        assert!(append_below_floor_cas_dlq_block(&cas_dir, &src_path, b"").is_ok());
+
+        let mut empty_buf = Vec::new();
+        assert!(flush_below_floor_cas_dlq_buf(
+            &cas_dir,
+            &src_path,
+            &mut empty_buf
+        ));
+
+        #[cfg(unix)]
+        {
+            let q_dir = cas_dir.join(CAS_DLQ_QUARANTINE_SUBDIR);
+            fs::create_dir_all(&q_dir).expect("mkdir quarantine");
+            let fifo_dst = q_dir.join("cas_v1-wave50.ndjson.below-floor-lines");
+            crate::test_fifo::create_fifo(&fifo_dst).expect("create below-floor fifo");
+            let _fifo_reader = {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_dst)
+                    .expect("open nonblocking reader on below-floor fifo")
+            };
+            let mut non_empty = b"{\"line\":1}\n".to_vec();
+            assert!(
+                !flush_below_floor_cas_dlq_buf(&cas_dir, &src_path, &mut non_empty),
+                "flush_below_floor_cas_dlq_buf must fail closed against FIFO target"
+            );
+            assert!(
+                !non_empty.is_empty(),
+                "failed below-floor flush must not clear buffered lines"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

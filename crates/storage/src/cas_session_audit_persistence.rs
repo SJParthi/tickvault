@@ -261,17 +261,17 @@ pub async fn ensure_cas_session_audit_table(questdb_config: &QuestDbConfig) -> b
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                warn!(
-                    status = %status,
-                    body = %body,
-                    stmt = %stmt,
-                    "cas_session_audit DDL statement refused by QuestDB"
-                );
-                all_ok = false;
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    warn!(
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        stmt = %stmt,
+                        "cas_session_audit DDL statement refused by QuestDB"
+                    );
+                    all_ok = false;
+                }
             }
             Err(err) => {
                 warn!(

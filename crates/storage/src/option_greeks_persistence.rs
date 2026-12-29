@@ -179,12 +179,14 @@ pub async fn ensure_option_greeks_table(config: &QuestDbConfig) -> Result<()> {
         .build()
         .context("option_greeks_1m: HTTP client")?;
     for ddl in &option_greeks_ddl_statements() {
-        client
+        let resp = client
             .get(&base_url)
             .query(&[("query", ddl.as_str())])
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
+            .with_context(|| format!("option_greeks_1m: {ddl}"))?;
+        crate::http_client::check_questdb_ddl_response(resp)
+            .await
             .with_context(|| format!("option_greeks_1m: {ddl}"))?;
     }
     Ok(())

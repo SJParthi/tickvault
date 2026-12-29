@@ -160,12 +160,32 @@ pub(crate) fn read_health_body_capped(
 
 /// Reads at most [`SUMMARY_MAX_BYTES`] from a regular summary file without
 /// following symlinks or blocking on FIFOs (`O_NOFOLLOW | O_NONBLOCK` + FD `fstat`).
+#[cfg(test)]
 fn read_summary_capped(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let file = crate::tools::open_regular_nofollow(path)?;
     let mut bytes = Vec::new();
     file.take(SUMMARY_MAX_BYTES).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads a regular summary file without following symlinks or blocking on
+/// FIFOs, failing closed if the file exceeds [`SUMMARY_MAX_BYTES`] or is not
+/// valid UTF-8.
+fn read_summary_checked(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = crate::tools::open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.take(SUMMARY_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SUMMARY_MAX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("summary exceeds {SUMMARY_MAX_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
 /// Every check of one run, in order.
@@ -506,7 +526,7 @@ fn examine(
         "errors.summary.md written in the last 3 minutes",
         &|| summary.as_deref().is_some_and(|p| is_fresh(p, now)),
     );
-    match summary.as_deref().map(read_summary_capped) {
+    match summary.as_deref().map(read_summary_checked) {
         None => r.add(
             Status::Skip,
             "errors",
@@ -520,14 +540,24 @@ fn examine(
         Some(Ok(text)) if text.contains("Zero ERROR-level events") => {
             r.add(Status::Pass, "errors", "no ERROR events in lookback window")
         }
-        Some(Ok(text)) => r.add(
-            Status::Warn,
-            "errors",
-            format!(
-                "{} active signature(s) — see data/logs/machine/errors.summary.md",
-                signature_rows(&text)
-            ),
-        ),
+        Some(Ok(text)) => {
+            let count = signature_rows(&text);
+            if count == 0 {
+                r.add(
+                    Status::Fail,
+                    "errors",
+                    "errors.summary.md malformed or empty (0 active signatures without zero-error marker)",
+                );
+            } else {
+                r.add(
+                    Status::Warn,
+                    "errors",
+                    format!(
+                        "{count} active signature(s) — see data/logs/machine/errors.summary.md",
+                    ),
+                );
+            }
+        }
     }
 
     for var in LIVE_MODE_VARS {
@@ -1181,5 +1211,80 @@ mod tests {
             read_health_body_capped(std::io::Cursor::new(over), HEALTH_BODY_MAX_BYTES).is_none(),
             "body exceeding HEALTH_BODY_MAX_BYTES must fail closed"
         );
+    }
+
+    #[test]
+    fn test_wave50_doctor_summary_checked_rejects_oversize_utf8_and_malformed() {
+        let f = Fixture::new("w50-summary");
+        let summary_path = f.root.join("data/logs/machine/errors.summary.md");
+
+        // 1. Oversize (> SUMMARY_MAX_BYTES) fails closed in read_summary_checked & examine().
+        let oversize = vec![b'a'; usize::try_from(SUMMARY_MAX_BYTES).unwrap() + 1];
+        std::fs::write(&summary_path, &oversize).unwrap();
+        let err = read_summary_checked(&summary_path).expect_err("oversize summary must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "errors.summary.md unreadable"),
+            Status::Fail
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        // 2. Invalid UTF-8 fails closed in read_summary_checked & examine().
+        std::fs::write(&summary_path, b"Zero ERROR-level events \xff\xfe\n").unwrap();
+        let err = read_summary_checked(&summary_path).expect_err("invalid UTF-8 must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "errors.summary.md unreadable"),
+            Status::Fail
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        // 3. Empty summary (0 signature rows, no zero-error marker) -> Status::Fail.
+        std::fs::write(&summary_path, "").unwrap();
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "errors.summary.md malformed or empty"),
+            Status::Fail
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        // 4. Malformed summary without table rows or zero-error marker -> Status::Fail.
+        std::fs::write(&summary_path, "## Corrupted summary header only\n").unwrap();
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "errors.summary.md malformed or empty"),
+            Status::Fail
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        // 5. Exact `SUMMARY_MAX_BYTES`-byte valid summary passes cleanly
+        //    (kills `>` -> `>=` boundary mutant in `read_summary_checked`).
+        let marker = "Zero ERROR-level events\n";
+        let exact_cap = format!(
+            "{marker}{}",
+            " ".repeat(usize::try_from(SUMMARY_MAX_BYTES).unwrap() - marker.len())
+        );
+        assert_eq!(exact_cap.len() as u64, SUMMARY_MAX_BYTES);
+        std::fs::write(&summary_path, &exact_cap).unwrap();
+        let read_exact = read_summary_checked(&summary_path)
+            .expect("exact SUMMARY_MAX_BYTES valid summary must succeed");
+        assert_eq!(read_exact.len() as u64, SUMMARY_MAX_BYTES);
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "no ERROR events in lookback window"),
+            Status::Pass
+        );
+        assert_eq!(report.exit_code(), 0);
+
+        // 6. Valid zero-error marker still passes cleanly.
+        std::fs::write(&summary_path, marker).unwrap();
+        let report = f.examine(RUNTIME);
+        assert_eq!(
+            status_of(&report, "no ERROR events in lookback window"),
+            Status::Pass
+        );
+        assert_eq!(report.exit_code(), 0);
     }
 }

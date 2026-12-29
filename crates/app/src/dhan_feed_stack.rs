@@ -190,8 +190,8 @@ use tickvault_core::websocket::pool_budget::{
 use tickvault_core::websocket::pool_supervisor::{
     CapturedFrame, ConnectionSupervisor, DataSilenceRefusal, ExtendOutcome, FrameSilenceFastPath,
     FrameSilenceGate, LiveSubscriptionCommand, MAIN_RECONNECT_RECOVERY_MAX_MS_GAUGE,
-    PoolSupervisor, RingByteBudget, SiblingEvidence, SilenceBasis, SubscribeGuard,
-    SubscribeGuardRefusal, SubscribeInstrument, WalRingSink, run_connection_with_commands,
+    PoolSupervisor, RingByteBudget, SiblingEvidence, SubscribeGuard, SubscribeGuardRefusal,
+    SubscribeInstrument, WalRingSink, run_connection_with_commands,
     take_main_feed_reconnect_recovery_max_ms,
 };
 use tickvault_storage::depth_persistence::{
@@ -4233,12 +4233,7 @@ impl LiveIngest {
                 }
                 FrameSilenceFastPath::Shadow => {
                     *latch = baseline;
-                    metrics::counter!(
-                        tickvault_core::websocket::pool_supervisor::FRAME_SILENCE_WOULD_REDIAL_METRIC,
-                        "endpoint" => DhanEndpointType::Depth200.as_str(),
-                        "basis" => SilenceBasis::CrossFeed.as_str()
-                    )
-                    .increment(1);
+                    drain_metrics::inc_depth200_cross_feed_would_redial();
                 }
                 FrameSilenceFastPath::Off => {}
             }
@@ -11616,43 +11611,7 @@ pub fn connection_deliveries(now_millis: i64) -> Vec<ConnectionDelivery> {
 /// the per-tick histogram, kept here even though this path is cold, so a
 /// future move onto a hotter timer cannot quietly start allocating.
 pub fn publish_connection_deliveries(now_millis: i64) {
-    static HANDLES: std::sync::OnceLock<Vec<(metrics::Gauge, metrics::Gauge)>> =
-        std::sync::OnceLock::new();
-    // Registered for the slots `connection_deliveries` reports and no others:
-    // the exporter renders a registered gauge even if it is never set, so a
-    // handle for an undialled depth-account slot would put its row back on
-    // the console as a "0 frames, never" socket.
-    let handles = HANDLES.get_or_init(|| {
-        connection_deliveries(0)
-            .into_iter()
-            .map(|delivery| {
-                let slot = delivery.connection_index;
-                let endpoint = delivery.endpoint.as_str();
-                (
-                    metrics::gauge!(
-                        CONN_TICK_AGE_GAUGE,
-                        "connection" => connection_slot_label(slot),
-                        "endpoint" => endpoint
-                    ),
-                    metrics::gauge!(
-                        CONN_FRAMES_GAUGE,
-                        "connection" => connection_slot_label(slot),
-                        "endpoint" => endpoint
-                    ),
-                )
-            })
-            .collect()
-    });
-    // `connection_deliveries` is a pure function of the slot layout, so it
-    // yields the same slots in the same order as the registration above.
-    for ((age, frames), delivery) in handles.iter().zip(connection_deliveries(now_millis)) {
-        age.set(delivery.tick_age_secs.map_or(-1.0, |secs| {
-            f64::from(u32::try_from(secs).unwrap_or(u32::MAX))
-        }));
-        // APPROVED: a frame count rendered as a gauge; precision loss above
-        // 2^53 frames is ~57 million sessions away.
-        frames.set(delivery.frames as f64);
-    }
+    drain_metrics::publish_connection_deliveries(now_millis);
 }
 
 /// Gauge: how stale the WORST-performing live connection is, in seconds.

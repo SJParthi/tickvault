@@ -9722,3 +9722,7 @@ mod shared_token_adoption_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "token_manager_wave50_tests.rs"]
+mod token_manager_wave50_tests;

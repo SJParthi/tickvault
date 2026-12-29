@@ -595,23 +595,30 @@ impl FlowDrawnPages {
         Self::new_at(tickvault_storage::memory_watchdog::shed_generation())
     }
 
-    fn shed_locked(&self, inner: &mut FlowDrawnPagesInner, generation: u64) {
+    fn shed_locked(
+        &self,
+        inner: &mut FlowDrawnPagesInner,
+        generation: u64,
+    ) -> Option<(Vec<FlowDrawnPage>, Vec<FlowSnapshotEntry>)> {
         if generation > inner.shed_seen {
-            inner.pages.clear();
-            inner.pages.shrink_to_fit();
-            inner.snapshots.clear();
-            inner.snapshots.shrink_to_fit();
+            let pages = std::mem::take(&mut inner.pages);
+            let snapshots = std::mem::take(&mut inner.snapshots);
             inner.latest_snapshot = Weak::new();
             inner.latest_day = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
+            return Some((pages, snapshots));
         }
+        None
     }
 
     fn shed_if_signalled_at(&self, generation: u64) {
         if self.shed_seen.load(Ordering::Acquire) < generation {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            self.shed_locked(&mut inner, generation);
+            let displaced = {
+                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                self.shed_locked(&mut inner, generation)
+            };
+            drop(displaced);
         }
     }
 
@@ -638,30 +645,35 @@ impl FlowDrawnPages {
         now: Instant,
         generation: u64,
     ) -> Option<Arc<str>> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        // Reject unsequenced or stale snapshots cleanly without mutating
-        // `latest_seq` so delayed older requests can never lock out newer ones.
-        if publish_seq == 0 || publish_seq < inner.latest_seq {
-            return None;
-        }
-        if publish_seq > inner.latest_seq {
-            inner.latest_seq = publish_seq;
-            inner.latest_snapshot = Arc::downgrade(snapshot);
-            inner.latest_day = Arc::downgrade(day);
-            return None;
-        }
-        inner
-            .pages
-            .iter()
-            .zip(inner.snapshots.iter())
-            .find(|(p, s)| {
-                *p.key == *key
-                    && s.seq == publish_seq
-                    && Self::same_pair(&s.snapshot, &s.day, snapshot, day)
-            })
-            .filter(|(p, _)| now.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR)
-            .map(|(p, _)| Arc::clone(&p.body))
+        let (hit, displaced) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = self.shed_locked(&mut inner, generation);
+            // Reject unsequenced or stale snapshots cleanly without mutating
+            // `latest_seq` so delayed older requests can never lock out newer ones.
+            let hit = if publish_seq == 0 || publish_seq < inner.latest_seq {
+                None
+            } else if publish_seq > inner.latest_seq {
+                inner.latest_seq = publish_seq;
+                inner.latest_snapshot = Arc::downgrade(snapshot);
+                inner.latest_day = Arc::downgrade(day);
+                None
+            } else {
+                inner
+                    .pages
+                    .iter()
+                    .zip(inner.snapshots.iter())
+                    .find(|(p, s)| {
+                        *p.key == *key
+                            && s.seq == publish_seq
+                            && Self::same_pair(&s.snapshot, &s.day, snapshot, day)
+                    })
+                    .filter(|(p, _)| now.saturating_duration_since(p.drawn) < FLOW_PAGE_KEPT_FOR)
+                    .map(|(p, _)| Arc::clone(&p.body))
+            };
+            (hit, displaced)
+        };
+        drop(displaced);
+        hit
     }
 
     fn put_locked(
@@ -725,12 +737,18 @@ impl FlowDrawnPages {
         publish_seq: u64,
         generation: u64,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        if generation < inner.shed_seen {
-            return;
-        }
-        Self::put_locked(&mut inner, page, snapshot, day, publish_seq);
+        let (displaced, unused_page) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = self.shed_locked(&mut inner, generation);
+            if generation < inner.shed_seen {
+                (displaced, Some(page))
+            } else {
+                Self::put_locked(&mut inner, page, snapshot, day, publish_seq);
+                (displaced, None)
+            }
+        };
+        drop(unused_page);
+        drop(displaced);
     }
 }
 
@@ -2293,5 +2311,72 @@ mod wave49_tests {
         // Clean up static test caches so sanitizer runs see zero retained allocations.
         TEST_DRAWN.shed_if_signalled_at(u64::MAX);
         TEST_INDEX.shed_if_signalled_at(u64::MAX);
+    }
+
+    #[test]
+    fn test_wave50_flow_drawn_pages_shed_returns_and_drops_displaced_outside_lock() {
+        let cache = FlowDrawnPages::new_at(0);
+        let now = Instant::now();
+        let snap = Arc::new(ChainSnapshot {
+            minute_ist_secs: 1_798_103_700,
+            built_ist_ns: 1_798_103_762 * NANOS_PER_SEC,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![make_group("NIFTY", DerivativeKind::Index, 20_261_229, 0..1)],
+            rows: vec![make_row(42, "NIFTY-29Dec-24000-CE", Some(65), Some(6_500))],
+        });
+        let day = Arc::new(FlowDay::default().with(&snap, MAX_KEPT));
+        let page = FlowDrawnPage {
+            key: Arc::from("NIFTY-29Dec-24000-CE"),
+            drawn: now,
+            body: Arc::from("<html>flow</html>"),
+        };
+        cache.put_for_snapshot(page, &snap, &day, 1, 0);
+        assert!(
+            cache
+                .get_for_snapshot("NIFTY-29Dec-24000-CE", &snap, &day, 1, now, 0)
+                .is_some()
+        );
+
+        let displaced = {
+            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = cache.shed_locked(&mut inner, 1);
+            assert!(inner.pages.is_empty());
+            assert_eq!(inner.pages.capacity(), 0);
+            assert!(inner.snapshots.is_empty());
+            assert_eq!(inner.snapshots.capacity(), 0);
+            assert_eq!(inner.shed_seen, 1);
+            displaced
+        };
+        let (pages, snapshots) = displaced.expect("shed returns displaced vectors");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(snapshots.len(), 1);
+        drop((pages, snapshots));
+
+        // Re-shedding at the same generation is a no-op.
+        {
+            let mut inner = cache.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(cache.shed_locked(&mut inner, 1).is_none());
+        }
+
+        // Subsequent get at higher generation drops displaced entries cleanly.
+        cache.put_for_snapshot(
+            FlowDrawnPage {
+                key: Arc::from("NIFTY-29Dec-24000-CE"),
+                drawn: now,
+                body: Arc::from("<html>flow-2</html>"),
+            },
+            &snap,
+            &day,
+            1,
+            1,
+        );
+        assert!(
+            cache
+                .get_for_snapshot("NIFTY-29Dec-24000-CE", &snap, &day, 1, now, 2)
+                .is_none()
+        );
     }
 }

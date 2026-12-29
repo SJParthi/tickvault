@@ -49,6 +49,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use tracing::{error, info};
@@ -271,6 +272,9 @@ struct Tracker {
     selection_known: bool,
     finished: bool,
     saved: bool,
+    /// Monotonic revision bumped on every mutation so an out-of-lock `save`
+    /// only marks `saved = true` when no newer mutation or day rollover raced.
+    version: u64,
 }
 
 impl Tracker {
@@ -285,6 +289,7 @@ impl Tracker {
             selection_known: true,
             finished: false,
             saved: false,
+            version: 0,
         }
     }
 
@@ -347,6 +352,11 @@ impl Tracker {
 /// attempt) and by the daily report, never on the frame drain.
 static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
 
+/// Serializes disk `save()` writes without holding [`TRACKER`] across disk I/O.
+/// Strict lock order: `PERSIST_LOCK -> TRACKER` (never acquire `PERSIST_LOCK`
+/// while holding `TRACKER`).
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
 fn key_of(instrument: &SubscribeInstrument) -> CoverageKey {
     (instrument.security_id, instrument.segment.binary_code())
 }
@@ -404,6 +414,11 @@ pub fn note_finished<S: std::hash::BuildHasher>(
     );
 }
 
+struct NoteHooks<L, P> {
+    load_earlier: L,
+    persist: P,
+}
+
 fn note_in<S: std::hash::BuildHasher>(
     base: &Path,
     date_ist: NaiveDate,
@@ -412,14 +427,55 @@ fn note_in<S: std::hash::BuildHasher>(
     sent: &HashSet<CoverageKey, S>,
     finish: Option<&HashSet<CoverageKey>>,
 ) {
+    note_in_with(
+        base,
+        date_ist,
+        secs_of_day,
+        selection,
+        sent,
+        finish,
+        NoteHooks {
+            load_earlier: earlier_record,
+            persist: save,
+        },
+    );
+}
+
+fn note_in_with<S, L, P>(
+    base: &Path,
+    date_ist: NaiveDate,
+    secs_of_day: u32,
+    selection: &ContractSelection,
+    sent: &HashSet<CoverageKey, S>,
+    finish: Option<&HashSet<CoverageKey>>,
+    hooks: NoteHooks<L, P>,
+) where
+    S: std::hash::BuildHasher,
+    L: FnOnce(&Path, NaiveDate) -> ContractDayRecord,
+    P: FnOnce(&Path, &ContractDayRecord) -> bool,
+{
     let mut slot = TRACKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.as_ref().is_none_or(|t| t.date_ist != date_ist) {
+    if slot.as_ref().is_some_and(|t| t.date_ist > date_ist) {
+        return;
+    }
+    if slot.as_ref().is_none_or(|t| t.date_ist < date_ist) {
         if !inside_session_day_at(date_ist, secs_of_day) {
             return;
         }
-        *slot = Some(Tracker::new(date_ist, earlier_record(base, date_ist)));
+        // Release TRACKER before reading any prior process's record from disk.
+        drop(slot);
+        let earlier = (hooks.load_earlier)(base, date_ist);
+        slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|t| t.date_ist > date_ist) {
+            return;
+        }
+        if slot.as_ref().is_none_or(|t| t.date_ist < date_ist) {
+            *slot = Some(Tracker::new(date_ist, earlier));
+        }
     }
     let Some(tracker) = slot.as_mut() else {
         return;
@@ -429,12 +485,40 @@ fn note_in<S: std::hash::BuildHasher>(
         tracker.unanswered.clone_from(unanswered);
         tracker.finished = true;
     }
+    tracker.version = tracker.version.wrapping_add(1);
     if finish.is_none() && tracker.saved {
         return;
     }
-    let record = tracker.record();
-    tracker.saved = save(base, &record);
+    tracker.saved = false;
     drop(slot);
+
+    let persist_guard = PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let snapshot = {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref()
+            .filter(|t| t.date_ist == date_ist && (finish.is_some() || !t.saved))
+            .map(|t| (t.version, t.record()))
+    };
+    let Some((written_version, record)) = snapshot else {
+        return;
+    };
+
+    if (hooks.persist)(base, &record) {
+        let mut slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tracker) = slot.as_mut()
+            && tracker.date_ist == date_ist
+            && tracker.version == written_version
+        {
+            tracker.saved = true;
+        }
+    }
+    drop(persist_guard);
     if finish.is_some() {
         report_finish(&record);
     }
@@ -444,7 +528,7 @@ fn note_in<S: std::hash::BuildHasher>(
 /// and gives an empty record marked incomplete, so the report cannot read the
 /// day as whole.
 fn earlier_record(base: &Path, date_ist: NaiveDate) -> ContractDayRecord {
-    match read_in(base, date_ist) {
+    match tickvault_storage::off_worker::off_worker(|| read_in(base, date_ist)) {
         Ok(found) => found.unwrap_or_else(|| ContractDayRecord::new(date_ist)),
         Err(err) => {
             error!(
@@ -538,16 +622,23 @@ pub fn read_contract_day_record(date_ist: NaiveDate) -> std::io::Result<Option<C
 }
 
 fn read_day_in(base: &Path, date_ist: NaiveDate) -> std::io::Result<Option<ContractDayRecord>> {
-    let live = TRACKER
+    let persist_guard = PERSIST_LOCK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|t| t.date_ist == date_ist)
-        .map(Tracker::record);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let live = {
+        let guard = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|t| t.date_ist == date_ist)
+            .map(Tracker::record)
+    };
     if let Some(record) = live {
         let _written = save(base, &record);
         return Ok(Some(record));
     }
+    drop(persist_guard);
     tickvault_storage::off_worker::off_worker(|| read_in(base, date_ist))
 }
 
@@ -666,10 +757,12 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> std::io::Result<Option<Vec<
 /// Temp file, `sync_all`, `rename`, folder sync: a reader sees the old file or
 /// the new one, never a torn one.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(base)?;
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let written = std::fs::File::create(&tmp)
         .and_then(|mut file| {

@@ -2860,4 +2860,43 @@ mod tests {
             ShedLevel::InlineDepth
         );
     }
+
+    #[test]
+    fn test_wave50_calendar_covers_capture_date_or_branches() {
+        let cfg = crate::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:45:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![crate::config::NseHolidayEntry {
+                date: "2025-05-01".to_owned(),
+                name: "Maharashtra Day".to_owned(),
+            }],
+            muhurat_trading_dates: vec![crate::config::MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Diwali Muhurat (no published times)".to_owned(),
+                session_start_ist: String::new(),
+                session_end_ist: String::new(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = crate::trading_calendar::TradingCalendar::from_config(&cfg).expect("calendar");
+
+        // 1. Covered year only (`covers_year == true`, not Muhurat, no special window).
+        let covered_date = chrono::NaiveDate::from_ymd_opt(2025, 5, 13).expect("date");
+        assert!(calendar_covers_capture_date(&cal, covered_date, 36_000));
+
+        // 2. Uncovered year (`2026`) but listed Muhurat day with no published times
+        //    (`covers_year == false`, `is_muhurat_trading_day == true`, `special_window_in_force == None`):
+        //    kills both `||` -> `&&` mutants.
+        let muhurat_no_times = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        assert!(calendar_covers_capture_date(&cal, muhurat_no_times, 36_000));
+
+        // 3. Completely uncovered year and ordinary day returns false.
+        let uncovered = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).expect("date");
+        assert!(!calendar_covers_capture_date(&cal, uncovered, 36_000));
+    }
 }

@@ -225,10 +225,10 @@ impl SubsystemMemoryHandles {
     }
 }
 
-/// Boxed source closure: produces the current memory estimate (in
+/// Shared source closure: produces the current memory estimate (in
 /// bytes) for one component, or `None` to skip the tick. Sources MUST
 /// be cheap (`<1 ms` budget — they run on every sampler tick).
-pub type SourceFn = Box<dyn Fn() -> Option<f64> + Send + Sync>;
+pub type SourceFn = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
 
 /// A registry of "compute the current memory footprint of component X"
 /// closures. Closures are registered by downstream PRs (e.g. wiring
@@ -279,11 +279,15 @@ impl SubsystemMemorySampler {
         if !ALLOWED_SUBSYSTEM_COMPONENTS.contains(&component) {
             return Err("component not in catalog (L126 cardinality contract)");
         }
-        let mut guard = self
-            .sources
-            .lock()
-            .map_err(|_| "sampler sources mutex poisoned")?;
-        guard.insert(component, Box::new(source));
+        let source: SourceFn = Arc::new(source);
+        let displaced = {
+            let mut guard = self
+                .sources
+                .lock()
+                .map_err(|_| "sampler sources mutex poisoned")?;
+            guard.insert(component, source)
+        };
+        drop(displaced);
         Ok(())
     }
 
@@ -300,15 +304,15 @@ impl SubsystemMemorySampler {
         // entire `len() + size_of` computation so the value cannot
         // straddle a swap. We don't enforce this here (closures are
         // opaque) but the convention is documented in `register_source`.
-        let snapshot: Vec<(&'static str, Option<f64>)> = match self.sources.lock() {
-            Ok(guard) => guard.iter().map(|(&k, f)| (k, f())).collect(),
+        let sources: Vec<(&'static str, SourceFn)> = match self.sources.lock() {
+            Ok(guard) => guard.iter().map(|(&k, f)| (k, Arc::clone(f))).collect(),
             Err(err) => {
                 warn!(?err, "sampler sources mutex poisoned — skipping tick");
                 return;
             }
         };
-        for (component, value) in snapshot {
-            if let Some(v) = value {
+        for (component, f) in sources {
+            if let Some(v) = f() {
                 self.handles.set_component(component, v);
             }
             // None → leave the gauge at its previous value (NaN if no
@@ -853,5 +857,66 @@ mod tests {
         // 2026 is around 1.77e9; sanity-check the helper isn't broken.
         assert!(now > 1_700_000_000.0, "wall-clock helper broken: {now}");
         assert!(now < 4_000_000_000.0, "wall-clock helper broken: {now}");
+    }
+
+    #[test]
+    fn test_wave50_sample_once_invokes_sources_outside_mutex() {
+        use std::sync::atomic::AtomicBool;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let unlocked_inside_callback = Arc::new(AtomicBool::new(false));
+        let registered_inside_callback = Arc::new(AtomicBool::new(false));
+
+        metrics::with_local_recorder(&recorder, || {
+            let handles = Arc::new(SubsystemMemoryHandles::register());
+            let sampler = Arc::new(SubsystemMemorySampler::new(handles));
+            let weak = Arc::downgrade(&sampler);
+            let flag_lock = Arc::clone(&unlocked_inside_callback);
+            let flag_reg = Arc::clone(&registered_inside_callback);
+            let c0 = ALLOWED_SUBSYSTEM_COMPONENTS[0];
+            let c1 = ALLOWED_SUBSYSTEM_COMPONENTS[1];
+            sampler
+                .register_source(c0, move || {
+                    if let Some(s) = weak.upgrade() {
+                        if s.sources.try_lock().is_ok() {
+                            flag_lock.store(true, Ordering::SeqCst);
+                        }
+                        if s.register_source(c1, || Some(4096.0)).is_ok() {
+                            flag_reg.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Some(2048.0)
+                })
+                .expect("register first source");
+
+            sampler.sample_once(1_700_000_001.0, true);
+            assert!(
+                unlocked_inside_callback.load(Ordering::SeqCst),
+                "sources mutex must be dropped before invoking source callbacks"
+            );
+            assert!(
+                registered_inside_callback.load(Ordering::SeqCst),
+                "register_source must not deadlock when called concurrently with sample_once"
+            );
+            // Second tick observes the dynamically registered second source too.
+            sampler.sample_once(1_700_000_002.0, false);
+        });
+
+        let rendered = handle.render();
+        let c0 = ALLOWED_SUBSYSTEM_COMPONENTS[0];
+        let c1 = ALLOWED_SUBSYSTEM_COMPONENTS[1];
+        assert!(
+            rendered.contains(&format!(
+                "{SUBSYSTEM_MEMORY_GAUGE_NAME}{{component=\"{c0}\"}} 2048"
+            )),
+            "expected c0 gauge 2048 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "{SUBSYSTEM_MEMORY_GAUGE_NAME}{{component=\"{c1}\"}} 4096"
+            )),
+            "expected c1 gauge 4096 in:\n{rendered}"
+        );
     }
 }

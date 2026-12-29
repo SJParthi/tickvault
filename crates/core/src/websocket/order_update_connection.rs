@@ -975,6 +975,26 @@ where
         test_watchdog_notify,
     } = session;
     let m_messages = metrics::counter!("tv_order_update_messages_total");
+    let m_watchdog_fired =
+        metrics::counter!("tv_ws_activity_watchdog_fired_total", "label" => "order-update");
+    let m_idle_probe_started =
+        metrics::counter!("tv_order_update_idle_probe_total", "result" => "started");
+    let m_idle_probe_live =
+        metrics::counter!("tv_order_update_idle_probe_total", "result" => "live");
+    let m_idle_probe_send_error =
+        metrics::counter!("tv_order_update_idle_probe_total", "result" => "send_error");
+    let m_idle_probe_send_timeout =
+        metrics::counter!("tv_order_update_idle_probe_total", "result" => "send_timeout");
+    let m_idle_probe_response_timeout =
+        metrics::counter!("tv_order_update_idle_probe_total", "result" => "response_timeout");
+    let m_stable_reconnects = metrics::counter!("tv_order_update_stable_reconnects_total");
+    let m_hollow_decode = metrics::counter!(ORDER_UPDATE_HOLLOW_DECODE_COUNTER);
+    let m_broadcast_drops = metrics::counter!("tv_order_update_broadcast_drops_total");
+    let m_frames_dropped_too_large =
+        metrics::counter!("tv_order_update_frames_dropped_total", "reason" => "too_large");
+    let m_frames_dropped_unparseable =
+        metrics::counter!("tv_order_update_frames_dropped_total", "reason" => "unparseable_order");
+    let m_non_order_messages = metrics::counter!(ORDER_UPDATE_NON_ORDER_MESSAGES_COUNTER);
     let _active = OrderUpdateActiveGuard::new(m_active);
 
     let (mut write, mut read) = ws_stream.split();
@@ -1034,13 +1054,12 @@ where
             () = idle_probe::wait_deadline(probe_deadline), if idle_probe.is_some() => {
                 if let Some(probe) = idle_probe.as_ref() {
                     let (phase, timeout_secs) = probe.timeout_phase();
-                    let result = if probe.sending() { "send_timeout" } else { "response_timeout" };
-                    metrics::counter!(
-                        "tv_ws_activity_watchdog_fired_total", "label" => "order-update"
-                    ).increment(1);
-                    metrics::counter!(
-                        "tv_order_update_idle_probe_total", "result" => result
-                    ).increment(1);
+                    m_watchdog_fired.increment(1);
+                    if probe.sending() {
+                        m_idle_probe_send_timeout.increment(1);
+                    } else {
+                        m_idle_probe_response_timeout.increment(1);
+                    }
                     error!(
                         code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
                         source = "order_update_liveness_probe",
@@ -1059,13 +1078,13 @@ where
                 match sent {
                     Ok(()) => {
                         if idle_probe.as_mut().is_some_and(IdleProbe::sent) {
-                            metrics::counter!("tv_order_update_idle_probe_total", "result" => "live").increment(1);
+                            m_idle_probe_live.increment(1);
                             idle_probe = None;
                             watchdog.restart();
                         }
                     }
                     Err(err) => {
-                        metrics::counter!("tv_order_update_idle_probe_total", "result" => "send_error").increment(1);
+                        m_idle_probe_send_error.increment(1);
                         // O(1) EXEMPT: cold failed-probe transport error, never per tick.
                         break Err(OrderUpdateConnectionError::LivenessProbeSend(err.to_string()));
                     }
@@ -1075,7 +1094,7 @@ where
             () = watchdog_notify.notified(), if idle_probe.is_none() => {
                 probe_sequence = probe_sequence.wrapping_add(1);
                 idle_probe = Some(IdleProbe::new(probe_sequence));
-                metrics::counter!("tv_order_update_idle_probe_total", "result" => "started").increment(1);
+                m_idle_probe_started.increment(1);
                 continue;
             }
             () = &mut stability_sleep, if !*stability_reached => {
@@ -1086,7 +1105,7 @@ where
                 *stability_reached = true;
                 connect_row.write_once();
                 if should_emit_stable_recovery(failures_before_attempt) {
-                    metrics::counter!("tv_order_update_stable_reconnects_total").increment(1);
+                    m_stable_reconnects.increment(1);
                     info!(
                         failures_before_attempt,
                         stability_secs = ORDER_UPDATE_RECONNECT_STABILITY_SECS,
@@ -1125,7 +1144,7 @@ where
         };
 
         if idle_probe.as_mut().is_some_and(|probe| probe.observe(&msg)) {
-            metrics::counter!("tv_order_update_idle_probe_total", "result" => "live").increment(1);
+            m_idle_probe_live.increment(1);
             idle_probe = None;
             watchdog.restart();
         }
@@ -1222,7 +1241,8 @@ where
                         // says what the frame was. A frame carrying an order
                         // number pays one `is_empty()` here.
                         if let Some(msg_type) = unreadable_order_frame_type(&update, &text) {
-                            metrics::counter!(ORDER_UPDATE_HOLLOW_DECODE_COUNTER).increment(1);
+                            // Pre-resolved handle for ORDER_UPDATE_HOLLOW_DECODE_COUNTER.
+                            m_hollow_decode.increment(1);
                             error!(
                                 code = tickvault_common::error_code::ErrorCode::OrderEvt02DecodedHollow
                                     .code_str(),
@@ -1262,7 +1282,7 @@ where
                         // read order_no from `err.0` without cloning. The happy
                         // path (success) does not touch err at all.
                         if let Err(err) = order_sender.send(update) {
-                            metrics::counter!("tv_order_update_broadcast_drops_total").increment(1);
+                            m_broadcast_drops.increment(1);
                             error!(
                                 code = tickvault_common::error_code::ErrorCode::OrderEvt01PersistFailed
                                     .code_str(),
@@ -1279,11 +1299,8 @@ where
                         // hostile/garbage frame past the size cap could
                         // classify AuthFailed and break the connection loop.
                         // Bounded fields only (frame length, never content).
-                        metrics::counter!(
-                            "tv_order_update_frames_dropped_total",
-                            "reason" => "too_large"
-                        )
-                        .increment(1);
+                        // Pre-resolved handle for tv_order_update_frames_dropped_total{reason="too_large"}.
+                        m_frames_dropped_too_large.increment(1);
                         warn!(
                             frame_len = len,
                             "order update frame dropped — exceeds the frame-size cap; \
@@ -1318,11 +1335,8 @@ where
                                 let seen = UNPARSEABLE_ORDER_FRAMES
                                     .fetch_add(1, Ordering::Relaxed)
                                     .saturating_add(1);
-                                metrics::counter!(
-                                    "tv_order_update_frames_dropped_total",
-                                    "reason" => "unparseable_order"
-                                )
-                                .increment(1);
+                                // Pre-resolved handle for tv_order_update_frames_dropped_total{reason="unparseable_order"}.
+                                m_frames_dropped_unparseable.increment(1);
                                 if unreadable_frames::excerpt_due(seen) {
                                     // Line and column only: a serde type error
                                     // can quote a field value such as the client id.
@@ -1350,8 +1364,8 @@ where
                             }
                             AuthResponseKind::Success => {
                                 // Login ack or heartbeat — not all messages are order updates.
-                                metrics::counter!("tv_order_update_non_order_messages_total")
-                                    .increment(1);
+                                // Pre-resolved handle for tv_order_update_non_order_messages_total.
+                                m_non_order_messages.increment(1);
                                 // O2: a Success classification (typical: the
                                 // first login ACK from Dhan) is the earliest
                                 // proof of authentication. Fire the signal.
@@ -1494,6 +1508,9 @@ enum AuthResponseKind {
 
 /// Prometheus counter for ORDER-EVT-02 hollow decodes.
 pub const ORDER_UPDATE_HOLLOW_DECODE_COUNTER: &str = "tv_order_update_hollow_decode_total";
+
+/// Prometheus counter for non-order JSON messages (login acks / heartbeats).
+const ORDER_UPDATE_NON_ORDER_MESSAGES_COUNTER: &str = "tv_order_update_non_order_messages_total";
 
 /// R4 (2026-10-01). Order-update frames that failed the typed parse but carry
 /// the order envelope, process-wide. Read only to throttle the ORDER-EVT-02
@@ -3591,6 +3608,186 @@ mod tests {
         let resumed = audit_rx.try_recv().expect("SleepResumed");
         assert_eq!(entered.down_secs, 10_800);
         assert_eq!(resumed.down_secs, 120);
+    }
+
+    #[test]
+    fn test_wave50_order_update_loop_counters_preserve_exact_labels() {
+        use crate::test_support::metric_totals::MetricTotals;
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+        let totals = MetricTotals::default();
+        metrics::with_local_recorder(&totals, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("paused runtime builds");
+            rt.block_on(async {
+                let (client, server) = tokio::io::duplex(512 * 1024);
+                let ws_client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+                let mut ws_server =
+                    WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+
+                // Drop the only receiver immediately so broadcast drops are counted.
+                let (order_sender, order_rx) = broadcast::channel::<OrderUpdate>(8);
+                drop(order_rx);
+
+                let watchdog_notify = Arc::new(tokio::sync::Notify::new());
+                let session_notify = Arc::clone(&watchdog_notify);
+                let session = tokio::spawn(async move {
+                    let mut stable = false;
+                    let mut outage = OrderOutage::default();
+                    listen_on_connected_order_stream(
+                        ws_client,
+                        metrics::Gauge::noop(),
+                        OrderUpdateSession {
+                            client_id: "wave50-client",
+                            access_token: "wave50-token",
+                            order_sender: &order_sender,
+                            wal_spill: None,
+                            authenticated_signal: None,
+                            authenticated_latch: None,
+                            notifier: None,
+                            failures_before_attempt: 1,
+                            stability_reached: &mut stable,
+                            connect_row: ConnectRow::new(&mut outage, None, 0),
+                            test_watchdog_notify: Some(session_notify),
+                        },
+                    )
+                    .await
+                });
+
+                // Consume initial login frame.
+                let login = time::timeout(Duration::from_secs(1), ws_server.next())
+                    .await
+                    .expect("login deadline")
+                    .expect("login frame")
+                    .expect("valid login frame");
+                assert!(matches!(login, Message::Text(_)));
+
+                // 1. Valid order update (no receivers -> messages +1, broadcast_drops +1).
+                ws_server
+                    .send(Message::Text(
+                        r#"{"Data":{"OrderNo":"w50-1","Status":"TRADED","SecurityId":"1333"},"Type":"order_alert"}"#
+                            .into(),
+                    ))
+                    .await
+                    .expect("send valid order");
+                // 2. Hollow order update (messages +1, hollow_decode +1, broadcast_drops +1).
+                ws_server
+                    .send(Message::Text(
+                        r#"{"Data":{"MktType":"XX","RefLtp":11.15},"Type":"order_alert"}"#.into(),
+                    ))
+                    .await
+                    .expect("send hollow order");
+                // 3. Oversized frame (> ORDER_UPDATE_MAX_FRAME_BYTES -> frames_dropped{reason=too_large} +1).
+                let oversized = "x".repeat(ORDER_UPDATE_MAX_FRAME_BYTES + 1);
+                ws_server
+                    .send(Message::Text(oversized.into()))
+                    .await
+                    .expect("send oversized frame");
+                // 4. Unparseable order envelope (frames_dropped{reason=unparseable_order} +1).
+                ws_server
+                    .send(Message::Text(
+                        r#"{"Data":{"OrderNo":"999","Quantity":"ten"},"Type":"order_alert"}"#
+                            .into(),
+                    ))
+                    .await
+                    .expect("send unparseable order");
+                // 5. Non-order JSON message (non_order_messages +1).
+                ws_server
+                    .send(Message::Text(r#"{"status":"success"}"#.into()))
+                    .await
+                    .expect("send non-order message");
+
+                for _ in 0..100 {
+                    if totals.counter("tv_order_update_non_order_messages_total") == Some(1) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+
+                // 6. Stability window elapses with failures_before_attempt == 1 -> stable_reconnects +1.
+                time::advance(stability_window() + Duration::from_secs(1)).await;
+                for _ in 0..50 {
+                    if totals.counter("tv_order_update_stable_reconnects_total") == Some(1) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+
+                // 7. First idle probe answered with Pong -> started +1, live +1.
+                watchdog_notify.notify_one();
+                let ping1 = time::timeout(Duration::from_secs(1), ws_server.next())
+                    .await
+                    .expect("ping1 deadline")
+                    .expect("ping1 frame")
+                    .expect("valid ping1");
+                assert!(matches!(ping1, Message::Ping(_)));
+                ws_server.flush().await.expect("flush automatic pong");
+
+                // 8. Second idle probe left unanswered -> started +1, watchdog_fired +1, response_timeout +1.
+                watchdog_notify.notify_one();
+                let ping2 = time::timeout(Duration::from_secs(1), ws_server.next())
+                    .await
+                    .expect("ping2 deadline")
+                    .expect("ping2 frame")
+                    .expect("valid ping2");
+                assert!(matches!(ping2, Message::Ping(_)));
+                time::advance(idle_probe::RESPONSE_TIMEOUT + Duration::from_secs(1)).await;
+
+                let outcome = time::timeout(Duration::from_secs(1), session)
+                    .await
+                    .expect("session exit deadline")
+                    .expect("session join");
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(OrderUpdateConnectionError::LivenessProbeTimeout { .. })
+                    ),
+                    "expected LivenessProbeTimeout, got {outcome:?}"
+                );
+            });
+        });
+
+        assert_eq!(totals.counter("tv_order_update_messages_total"), Some(2));
+        assert_eq!(
+            totals.counter("tv_order_update_broadcast_drops_total"),
+            Some(2)
+        );
+        assert_eq!(totals.counter(ORDER_UPDATE_HOLLOW_DECODE_COUNTER), Some(1));
+        assert_eq!(
+            totals.counter("tv_order_update_frames_dropped_total{reason=too_large}"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_frames_dropped_total{reason=unparseable_order}"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_non_order_messages_total"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_stable_reconnects_total"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_idle_probe_total{result=started}"),
+            Some(2)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_idle_probe_total{result=live}"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_order_update_idle_probe_total{result=response_timeout}"),
+            Some(1)
+        );
+        assert_eq!(
+            totals.counter("tv_ws_activity_watchdog_fired_total{label=order-update}"),
+            Some(1)
+        );
     }
 }
 

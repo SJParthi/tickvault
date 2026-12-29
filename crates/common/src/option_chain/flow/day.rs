@@ -41,7 +41,7 @@ const _: () = assert!(std::mem::size_of::<Entry>() == 24);
 /// `(security_id, segment)` in one number. `None` for an id over 56 bits;
 /// Dhan's have 32.
 fn key_of(security_id: u64, segment: u8) -> Option<u64> {
-    (security_id >> 56 == 0).then_some(security_id << 8 | u64::from(segment))
+    (security_id >> 56 == 0).then_some((security_id << 8) + u64::from(segment))
 }
 
 /// Every contract that traded in one minute, by key.
@@ -454,5 +454,15 @@ mod tests {
         assert_eq!(day.total_of(7, 0), FlowTotal::default());
         assert_eq!(day.total_of(1_u64 << 56, 2), FlowTotal::default());
         assert_eq!(day.total_of(u64::MAX, 2), FlowTotal::default());
+    }
+
+    #[test]
+    fn test_wave50_key_of_exact_encoding_kills_arithmetic_mutants() {
+        assert_eq!(key_of(7, 2), Some((7 << 8) + 2));
+        assert_eq!(key_of(0, 2), Some(2));
+        assert_eq!(key_of(1, 0), Some(256));
+        assert_ne!(key_of(2, 4), key_of(4, 2));
+        assert_eq!(key_of(1_u64 << 56, 2), None);
+        assert_eq!(key_of(u64::MAX, 255), None);
     }
 }

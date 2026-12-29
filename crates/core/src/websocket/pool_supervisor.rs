@@ -477,6 +477,7 @@ mod late_close;
 pub mod live_shed;
 mod outage_rows;
 mod park_notice;
+mod swap_metrics;
 mod topup_audit;
 use late_close::{late_close_decision, owed_close_decision, parked_for_good};
 
@@ -9732,14 +9733,7 @@ where
     // lists are consumed; it names an instrument only for a one-instrument
     // leg and otherwise records counts. Per command, never per frame.
     let audit = ResubscribeAudit::new(supervisor.slot(), &unsubscribe, &subscribe);
-    let count = |label: &'static str| {
-        metrics::counter!(
-            INPLACE_CHANGE_METRIC,
-            "endpoint" => endpoint.as_str(),
-            "outcome" => label,
-        )
-        .increment(1);
-    };
+    let count = |label: &'static str| swap_metrics::inc_inplace_change(endpoint, label);
     // THE 805 BREAKER (scope lock 2026-10-01 / 2026-10-02): after any 805 no
     // depth change is sent for the rest of the process. Checked here, where
     // the write happens, so a change queued before the 805 is refused too.
@@ -9806,12 +9800,7 @@ where
     .await;
     // A timed-out unsubscribe counts as landed (see the doc above).
     let removed_landed = unsub.sent.saturating_add(unsub.timed_out);
-    metrics::counter!(
-        INPLACE_INSTRUMENTS_METRIC,
-        "endpoint" => endpoint.as_str(),
-        "leg" => InPlaceLeg::Unsubscribe.as_str(),
-    )
-    .increment(removed_landed as u64);
+    swap_metrics::add_inplace_instruments(endpoint, InPlaceLeg::Unsubscribe, removed_landed as u64);
     if let Some(decided) = unsub.decided {
         // The socket is going away; the replay sends the requested set.
         count("replay_pending");
@@ -9863,12 +9852,7 @@ where
         deadline,
     )
     .await;
-    metrics::counter!(
-        INPLACE_INSTRUMENTS_METRIC,
-        "endpoint" => endpoint.as_str(),
-        "leg" => InPlaceLeg::Subscribe.as_str(),
-    )
-    .increment(sub.sent as u64);
+    swap_metrics::add_inplace_instruments(endpoint, InPlaceLeg::Subscribe, sub.sent as u64);
     if let Some(decided) = sub.decided {
         count("replay_pending");
         audit.emit("replay_pending", sub.sent, removed_landed, guard.len());
@@ -10694,12 +10678,10 @@ where
     // Published on EVERY dispatch, success or not, so the 09:12 margin is a
     // measurement rather than an assumption — and so a dispatch that stalls
     // (a slow socket, a retrying write) is visible even when nothing failed.
-    metrics::gauge!(SUBSCRIBE_DISPATCH_MS_METRIC, "endpoint" => endpoint_label)
-        .set(outcome.elapsed.as_millis() as f64);
+    swap_metrics::set_subscribe_dispatch_ms(endpoint, outcome.elapsed.as_millis() as f64);
 
     if outcome.stopped_early() {
-        metrics::counter!(SUBSCRIBE_DISPATCH_FAILED_METRIC, "endpoint" => endpoint_label)
-            .increment(1);
+        swap_metrics::inc_subscribe_dispatch_failed(endpoint);
         error!(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
             endpoint = endpoint_label,
@@ -11448,12 +11430,11 @@ where
                                 }
                             }
                             if swap.unsubscribe.is_some() {
-                                metrics::histogram!(
-                                    SWAP_WIRE_MS_METRIC,
-                                    "endpoint" => supervisor.slot().endpoint.as_str(),
-                                    "leg" => "unsubscribe",
-                                )
-                                .record(unsub_started.elapsed().as_secs_f64() * 1000.0);
+                                swap_metrics::record_swap_wire_ms(
+                                    supervisor.slot().endpoint,
+                                    InPlaceLeg::Unsubscribe,
+                                    unsub_started.elapsed(),
+                                );
                             }
                             if !wire_failed && let Some(add_this) = swap.subscribe {
                                 // Armed before the write (2026-10-13).
@@ -11476,12 +11457,11 @@ where
                                 let sub_outcome = wait.outcome;
                                 // Recorded before the match so an elapsed budget
                                 // is sampled too — see `SWAP_WIRE_MS_METRIC`.
-                                metrics::histogram!(
-                                    SWAP_WIRE_MS_METRIC,
-                                    "endpoint" => supervisor.slot().endpoint.as_str(),
-                                    "leg" => "subscribe",
-                                )
-                                .record(sub_started.elapsed().as_secs_f64() * 1000.0);
+                                swap_metrics::record_swap_wire_ms(
+                                    supervisor.slot().endpoint,
+                                    InPlaceLeg::Subscribe,
+                                    sub_started.elapsed(),
+                                );
                                 match sub_outcome {
                                     Ok(Ok(())) => {}
                                     Ok(Err(_)) => wire_failed = true,
@@ -11744,7 +11724,7 @@ where
                                     "live subscription swapped — this socket now carries the \
                                      current at-the-money contract without a re-dial"
                                 );
-                                metrics::counter!(SWAP_TOTAL_METRIC).increment(1);
+                                swap_metrics::inc_swap_total();
                                 answer_swap(
                                     ack,
                                     SwapOutcome::Held,

@@ -574,22 +574,27 @@ pub async fn ensure_feed_aux_table(questdb_config: &QuestDbConfig) -> bool {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                error!(
-                    code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
-                    stage = "feed_aux_ensure_ddl",
-                    %status,
-                    ddl = ddl.as_str(),
-                    body = %body.chars().take(200).collect::<String>(),
-                    "feed_aux_packets DDL returned non-2xx — the DEDUP key may be missing"
-                );
-                every_statement_accepted = false;
-                key_statements_accepted &= !crate::ilp_table_gate::ddl_is_key_bearing(ddl);
-                key_refused_by_server |= crate::ilp_table_gate::ddl_is_key_bearing(ddl);
-            }
+            Ok(resp) => match crate::http_client::check_questdb_ddl_response(resp).await {
+                Ok(()) => {}
+                Err(rej) => {
+                    error!(
+                        code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                        stage = "feed_aux_ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        ddl = ddl.as_str(),
+                        body = %rej.body_snippet,
+                        "feed_aux_packets DDL returned non-2xx or error envelope — the DEDUP key may be missing"
+                    );
+                    every_statement_accepted = false;
+                    if crate::ilp_table_gate::ddl_is_key_bearing(ddl) {
+                        key_statements_accepted = false;
+                        if !rej.body_unreadable {
+                            key_refused_by_server = true;
+                        }
+                    }
+                }
+            },
             Err(err) => {
                 error!(
                     code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -599,7 +604,9 @@ pub async fn ensure_feed_aux_table(questdb_config: &QuestDbConfig) -> bool {
                     "feed_aux_packets DDL request failed"
                 );
                 every_statement_accepted = false;
-                key_statements_accepted &= !crate::ilp_table_gate::ddl_is_key_bearing(ddl);
+                if crate::ilp_table_gate::ddl_is_key_bearing(ddl) {
+                    key_statements_accepted = false;
+                }
             }
         }
     }

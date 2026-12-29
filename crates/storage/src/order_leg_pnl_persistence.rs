@@ -137,27 +137,28 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
     };
     let mut ddls = vec![order_leg_pnl_create_ddl()];
     ddls.extend(order_leg_pnl_alter_ddls());
-    let dedup_index = ddls.len().saturating_sub(1);
-    let mut keyed = false;
     let mut all_ok = true;
-    for (index, ddl) in ddls.iter().enumerate() {
+    for ddl in &ddls {
         match client
             .get(&base_url)
             .query(&[("query", ddl.as_str())])
             .send()
             .await
         {
-            Ok(response) if response.status().is_success() => keyed |= index == dedup_index,
             Ok(response) => {
-                all_ok = false;
-                metrics::counter!("tv_order_leg_pnl_persist_errors_total", "stage" => "ensure_ddl")
-                    .increment(1);
-                error!(
-                    code = ErrorCode::OrderPnl01PersistFailed.code_str(),
-                    stage = "ensure_ddl",
-                    status = %response.status(),
-                    "order_leg_pnl: DDL refused — duplicate-row window until a later boot's ensure succeeds"
-                );
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(response).await {
+                    all_ok = false;
+                    metrics::counter!("tv_order_leg_pnl_persist_errors_total", "stage" => "ensure_ddl")
+                        .increment(1);
+                    error!(
+                        code = ErrorCode::OrderPnl01PersistFailed.code_str(),
+                        stage = "ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        "order_leg_pnl: DDL refused — duplicate-row window until a later boot's ensure succeeds"
+                    );
+                }
             }
             Err(err) => {
                 all_ok = false;
@@ -172,7 +173,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
             }
         }
     }
-    all_ok && keyed
+    all_ok
 }
 
 /// ILP-over-HTTP sender conf — HTTP port (9000), never the TCP ILP port.

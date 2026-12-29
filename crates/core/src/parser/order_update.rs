@@ -153,6 +153,124 @@ const MESSAGE_TYPE_LOG_MAX_CHARS: usize = 64;
 /// `integral_float_coerced`, `empty_number_dropped`.
 const DECODE_QUIRKS_COUNTER: &str = "tv_order_update_decode_quirks_total";
 
+/// Closed set of `kind` label values for [`DECODE_QUIRKS_COUNTER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuirkKind {
+    WrapperCasing,
+    TypeNotString,
+    CasingFallback,
+    AssumedTwin,
+    NullAltDropped,
+    CasingConflict,
+    NullFieldDropped,
+    NumericAlgoOrdNo,
+    NumericTextCoerced,
+    EmptyNumberDropped,
+    NumericStringCoerced,
+    IntegralFloatCoerced,
+}
+
+impl QuirkKind {
+    const ALL: [Self; 12] = [
+        Self::WrapperCasing,
+        Self::TypeNotString,
+        Self::CasingFallback,
+        Self::AssumedTwin,
+        Self::NullAltDropped,
+        Self::CasingConflict,
+        Self::NullFieldDropped,
+        Self::NumericAlgoOrdNo,
+        Self::NumericTextCoerced,
+        Self::EmptyNumberDropped,
+        Self::NumericStringCoerced,
+        Self::IntegralFloatCoerced,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::WrapperCasing => 0,
+            Self::TypeNotString => 1,
+            Self::CasingFallback => 2,
+            Self::AssumedTwin => 3,
+            Self::NullAltDropped => 4,
+            Self::CasingConflict => 5,
+            Self::NullFieldDropped => 6,
+            Self::NumericAlgoOrdNo => 7,
+            Self::NumericTextCoerced => 8,
+            Self::EmptyNumberDropped => 9,
+            Self::NumericStringCoerced => 10,
+            Self::IntegralFloatCoerced => 11,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::WrapperCasing => "wrapper_casing",
+            Self::TypeNotString => "type_not_string",
+            Self::CasingFallback => "casing_fallback",
+            Self::AssumedTwin => "assumed_twin",
+            Self::NullAltDropped => "null_alt_dropped",
+            Self::CasingConflict => "casing_conflict",
+            Self::NullFieldDropped => "null_field_dropped",
+            Self::NumericAlgoOrdNo => "numeric_algo_ord_no",
+            Self::NumericTextCoerced => "numeric_text_coerced",
+            Self::EmptyNumberDropped => "empty_number_dropped",
+            Self::NumericStringCoerced => "numeric_string_coerced",
+            Self::IntegralFloatCoerced => "integral_float_coerced",
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "wrapper_casing" => Some(Self::WrapperCasing),
+            "type_not_string" => Some(Self::TypeNotString),
+            "casing_fallback" => Some(Self::CasingFallback),
+            "assumed_twin" => Some(Self::AssumedTwin),
+            "null_alt_dropped" => Some(Self::NullAltDropped),
+            "casing_conflict" => Some(Self::CasingConflict),
+            "null_field_dropped" => Some(Self::NullFieldDropped),
+            "numeric_algo_ord_no" => Some(Self::NumericAlgoOrdNo),
+            "numeric_text_coerced" => Some(Self::NumericTextCoerced),
+            "empty_number_dropped" => Some(Self::EmptyNumberDropped),
+            "numeric_string_coerced" => Some(Self::NumericStringCoerced),
+            "integral_float_coerced" => Some(Self::IntegralFloatCoerced),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(test))]
+static DECODE_QUIRK_COUNTERS: std::sync::OnceLock<[metrics::Counter; QuirkKind::ALL.len()]> =
+    std::sync::OnceLock::new();
+
+fn build_decode_quirk_counters() -> [metrics::Counter; QuirkKind::ALL.len()] {
+    std::array::from_fn(
+        |idx| metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => QuirkKind::ALL[idx].as_str()),
+    )
+}
+
+#[inline]
+fn record_decode_quirk(kind: QuirkKind) {
+    #[cfg(not(test))]
+    {
+        let table = DECODE_QUIRK_COUNTERS.get_or_init(build_decode_quirk_counters);
+        table[kind.index()].increment(1);
+    }
+    #[cfg(test)]
+    {
+        metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => kind.as_str()).increment(1);
+    }
+}
+
+#[inline]
+fn record_decode_quirk_label(label: &'static str) {
+    if let Some(kind) = QuirkKind::from_label(label) {
+        record_decode_quirk(kind);
+    } else {
+        metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => label).increment(1);
+    }
+}
+
 /// Parses a JSON order update message from the Dhan order update WebSocket.
 ///
 /// Expects JSON with a top-level `"Data"` key containing order fields.
@@ -443,12 +561,12 @@ fn normalize_order_update_frame(value: &mut serde_json::Value) {
             // O(1) EXEMPT: begin — cold-path key rename on the order-update frame
             top.insert(accepted.to_string(), moved);
             // O(1) EXEMPT: end
-            metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => "wrapper_casing").increment(1);
+            record_decode_quirk(QuirkKind::WrapperCasing);
         }
     }
     if top.get("Type").is_some_and(|tag| !tag.is_string()) {
         top.remove("Type");
-        metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => "type_not_string").increment(1);
+        record_decode_quirk(QuirkKind::TypeNotString);
     }
     let Some(data) = top
         .get_mut("Data")
@@ -470,14 +588,14 @@ fn normalize_order_update_frame(value: &mut serde_json::Value) {
             data.insert(accepted.to_string(), moved);
             // O(1) EXEMPT: end
         }
-        merge_casing_pair(data, accepted, alt, "casing_fallback");
+        merge_casing_pair(data, accepted, alt, QuirkKind::CasingFallback);
         apply_field_fix(data, accepted, kind);
     }
     merge_casing_pair(
         data,
         ASSUMED_TWIN_PAIR.0,
         ASSUMED_TWIN_PAIR.1,
-        "assumed_twin",
+        QuirkKind::AssumedTwin,
     );
     apply_field_fix(data, ASSUMED_TWIN_PAIR.0, FieldKind::Text);
 }
@@ -496,14 +614,14 @@ fn merge_casing_pair(
     data: &mut serde_json::Map<String, serde_json::Value>,
     accepted: &str,
     alt: &str,
-    fallback_kind: &'static str,
+    fallback_kind: QuirkKind,
 ) {
     match data.get(alt) {
         None => return,
         Some(serde_json::Value::Null) => {
             // Null alt is treated as absent — drop it, never rename.
             data.remove(alt);
-            metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => "null_alt_dropped").increment(1);
+            record_decode_quirk(QuirkKind::NullAltDropped);
             return;
         }
         Some(_) => {}
@@ -517,7 +635,7 @@ fn merge_casing_pair(
                 // O(1) EXEMPT: begin — cold-path key rename on the order-update frame
                 data.insert(accepted.to_string(), alt_value);
                 // O(1) EXEMPT: end
-                metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => fallback_kind).increment(1);
+                record_decode_quirk(fallback_kind);
             }
         }
         // Both present and non-null: accepted wins; differing values beyond
@@ -527,7 +645,7 @@ fn merge_casing_pair(
             if let (Some(removed), Some(kept)) = (removed.as_ref(), data.get(accepted))
                 && !json_values_equivalent(removed, kept)
             {
-                metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => "casing_conflict").increment(1);
+                record_decode_quirk(QuirkKind::CasingConflict);
             }
         }
     }
@@ -575,13 +693,13 @@ fn apply_field_fix(
         FieldFix::Keep => {}
         FieldFix::Remove(quirk) => {
             data.remove(key);
-            metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => quirk).increment(1);
+            record_decode_quirk_label(quirk);
         }
         FieldFix::Replace(fixed, quirk) => {
             if let Some(slot) = data.get_mut(key) {
                 *slot = fixed;
             }
-            metrics::counter!(DECODE_QUIRKS_COUNTER, "kind" => quirk).increment(1);
+            record_decode_quirk_label(quirk);
         }
     }
 }
@@ -3749,6 +3867,55 @@ mod tests {
                 prop_assert_eq!(fix_for_field("Quantity", FieldKind::Int, &json!(s)), FieldFix::Keep);
                 prop_assert_eq!(fix_for_field("Price", FieldKind::Float, &json!(s)), FieldFix::Keep);
             }
+        }
+    }
+
+    #[test]
+    fn test_wave50_decode_quirk_kind_table_preserves_exact_labels() {
+        use crate::test_support::metric_totals::MetricTotals;
+
+        let expected_labels = [
+            "wrapper_casing",
+            "type_not_string",
+            "casing_fallback",
+            "assumed_twin",
+            "null_alt_dropped",
+            "casing_conflict",
+            "null_field_dropped",
+            "numeric_algo_ord_no",
+            "numeric_text_coerced",
+            "empty_number_dropped",
+            "numeric_string_coerced",
+            "integral_float_coerced",
+        ];
+        assert_eq!(QuirkKind::ALL.len(), expected_labels.len());
+
+        for (idx, (kind, expected)) in QuirkKind::ALL.iter().zip(expected_labels).enumerate() {
+            assert_eq!(kind.index(), idx, "{kind:?}");
+            assert_eq!(kind.as_str(), expected, "{kind:?}");
+            assert_eq!(QuirkKind::from_label(expected), Some(*kind), "{expected}");
+        }
+        assert_eq!(QuirkKind::from_label("unknown_quirk"), None);
+
+        let dyn_totals = MetricTotals::default();
+        metrics::with_local_recorder(&dyn_totals, || {
+            for kind in QuirkKind::ALL {
+                record_decode_quirk(kind);
+            }
+        });
+
+        let tbl_totals = MetricTotals::default();
+        metrics::with_local_recorder(&tbl_totals, || {
+            let table = build_decode_quirk_counters();
+            for kind in QuirkKind::ALL {
+                table[kind.index()].increment(1);
+            }
+        });
+
+        for label in expected_labels {
+            let key = format!("{DECODE_QUIRKS_COUNTER}{{kind={label}}}");
+            assert_eq!(dyn_totals.counter(&key), Some(1), "dyn {key}");
+            assert_eq!(tbl_totals.counter(&key), Some(1), "tbl {key}");
         }
     }
 }

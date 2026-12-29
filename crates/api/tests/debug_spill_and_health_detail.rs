@@ -136,6 +136,112 @@ async fn spill_status_in_reports_categories_legacy_and_newest_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn test_wave50_spill_status_surfaces_ticks_and_depth_quarantine_without_double_counting() {
+    let dir = unique_temp_dir("spill-quarantine-w50");
+
+    // Active ticks + ticks/quarantine/ (including excluded held-cas_snapshots-* and uploaded/).
+    let ticks = dir.join("ticks");
+    let ticks_q = ticks.join("quarantine");
+    let ticks_q_uploaded = ticks_q.join("uploaded");
+    std::fs::create_dir_all(&ticks_q_uploaded).expect("mkdir ticks quarantine uploaded");
+    write_file(&ticks, "ticks-dhan-0001.ilp", b"12345"); // 5 bytes
+    write_file(&ticks_q, "ticks-dhan-q1.ilp", b"1234567"); // 7 bytes
+    write_file(
+        &ticks_q,
+        "held-cas_snapshots-dhan-q9.ilp",
+        b"1234567890123456789",
+    ); // 19 bytes -> cas_dlq_corrupt ONLY, never ticks_quarantine
+    write_file(
+        &ticks_q_uploaded,
+        "ticks-dhan-q1.ilp.marker",
+        b"uploaded-marker-23bytes",
+    ); // 23 bytes -> excluded (uploaded/ subdir)
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write_file(&ticks_q, "ticks-dhan-q2.ilp.rejected-lines", b"12345678901"); // 11 bytes (newest)
+
+    // Active depth + depth/quarantine/ (including excluded uploaded/).
+    let depth = dir.join("depth");
+    let depth_q = depth.join("quarantine");
+    let depth_q_uploaded = depth_q.join("uploaded");
+    std::fs::create_dir_all(&depth_q_uploaded).expect("mkdir depth quarantine uploaded");
+    write_file(&depth, "depth-dhan-0001.dspl", b"123456"); // 6 bytes
+    write_file(&depth_q, "depth-dhan-q1.dspl", b"1234567890123"); // 13 bytes
+    write_file(
+        &depth_q_uploaded,
+        "depth-dhan-q1.dspl.marker",
+        b"uploaded-depth-marker-29bytes",
+    ); // 29 bytes -> excluded (uploaded/ subdir)
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    write_file(&depth_q, "depth-dhan-q2.dspl.corrupt", b"12345678901234567"); // 17 bytes (newest)
+
+    let (status, body) = body_string(spill_status_in(dir.clone()).await.into_response()).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body).expect("valid JSON body");
+
+    // Active categories must not double-count quarantined files.
+    assert_eq!(json["categories"]["ticks"]["file_count"], 1, "{body}");
+    assert_eq!(json["categories"]["ticks"]["total_bytes"], 5, "{body}");
+    assert_eq!(json["categories"]["depth"]["file_count"], 1, "{body}");
+    assert_eq!(json["categories"]["depth"]["total_bytes"], 6, "{body}");
+
+    // ticks_quarantine: exactly the 2 non-CAS regular files (7 + 11 = 18 bytes);
+    // held-cas_snapshots-* and uploaded/* are excluded.
+    assert_eq!(
+        json["categories"]["ticks_quarantine"]["file_count"], 2,
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["ticks_quarantine"]["total_bytes"], 18,
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["ticks_quarantine"]["newest_file"], "ticks-dhan-q2.ilp.rejected-lines",
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["ticks_quarantine"]["truncated"], false,
+        "{body}"
+    );
+
+    // depth_quarantine: exactly the 2 regular files (13 + 17 = 30 bytes);
+    // uploaded/* is excluded.
+    assert_eq!(
+        json["categories"]["depth_quarantine"]["file_count"], 2,
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["depth_quarantine"]["total_bytes"], 30,
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["depth_quarantine"]["newest_file"], "depth-dhan-q2.dspl.corrupt",
+        "{body}"
+    );
+    assert_eq!(
+        json["categories"]["depth_quarantine"]["truncated"], false,
+        "{body}"
+    );
+
+    // held-cas_snapshots-* in ticks/quarantine surfaces in cas_dlq_corrupt instead.
+    assert!(
+        json["categories"]["cas_dlq_corrupt"]["file_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "held-cas_snapshots-* must surface in cas_dlq_corrupt: {body}"
+    );
+    assert!(
+        json["categories"]["cas_dlq_corrupt"]["total_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 19,
+        "held-cas_snapshots-* bytes must surface in cas_dlq_corrupt: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // /api/debug/logs/jsonl/latest — 404 when absent, newest-by-lexical when present
 // ---------------------------------------------------------------------------

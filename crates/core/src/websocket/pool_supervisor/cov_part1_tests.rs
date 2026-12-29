@@ -1633,4 +1633,381 @@ mod tests {
             proptest::prop_assert_eq!(actual, expected);
         }
     }
+
+    // ---------------------------------------------------------------------------
+    // Wave 50: mutant kills (`note_held_cleared`) & coverage headroom
+    // ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_wave50_note_held_cleared_clears_mcx_mask_and_depth200() {
+        let _mcx_lock = crate::websocket::held_set_audit::LIVE_MCX_MASK_TEST_LOCK
+            .lock()
+            .await;
+
+        // (a) MainFeed contract socket (pool_index=1, global_index=1) holding MCX_COMM.
+        let mcx_slot = ConnectionSlot {
+            account: crate::websocket::pool_budget::DhanAccount::Primary,
+            endpoint: DhanEndpointType::MainFeed,
+            pool_index: 1,
+            global_index: 1,
+        };
+        let mut mcx_sup = ConnectionSupervisor::new(mcx_slot, Instant::now());
+        let _mcx_cleanup = crate::websocket::held_set_audit::LiveMcxSocketGuard::new(mcx_slot);
+        let mcx_guard = SubscribeGuard::try_new(
+            DhanEndpointType::MainFeed,
+            vec![SubscribeInstrument {
+                security_id: 51_001,
+                segment: ExchangeSegment::McxComm,
+            }],
+        )
+        .expect("under cap");
+
+        note_held_set(&mut mcx_sup, &mcx_guard);
+        assert!(
+            crate::websocket::held_set_audit::any_live_mcx_contract_socket(),
+            "note_held_set must mark MCX contract socket bit"
+        );
+        assert_eq!(mcx_sup.held_instruments, 1);
+
+        note_held_cleared(&mut mcx_sup);
+        assert!(
+            !crate::websocket::held_set_audit::any_live_mcx_contract_socket(),
+            "note_held_cleared must clear MCX contract socket bit"
+        );
+        assert_eq!(mcx_sup.held_instruments, 0);
+
+        // (b) Depth200 socket (global_index=24) holding one contract.
+        let d200_slot = ConnectionSlot {
+            account: crate::websocket::pool_budget::DhanAccount::Primary,
+            endpoint: DhanEndpointType::Depth200,
+            pool_index: 0,
+            global_index: 24,
+        };
+        let mut d200_sup = ConnectionSupervisor::new(d200_slot, Instant::now());
+        let d200_guard = SubscribeGuard::try_new(
+            DhanEndpointType::Depth200,
+            vec![SubscribeInstrument {
+                security_id: 52_001,
+                segment: ExchangeSegment::NseFno,
+            }],
+        )
+        .expect("under cap");
+
+        note_held_set(&mut d200_sup, &d200_guard);
+        assert_eq!(d200_sup.held_instruments, 1);
+        assert!(
+            depth200_held(24).is_some(),
+            "note_held_set must publish Depth200 contract to cross-feed register"
+        );
+
+        note_held_cleared(&mut d200_sup);
+        assert_eq!(
+            depth200_held(24),
+            None,
+            "note_held_cleared must clear Depth200 cross-feed register"
+        );
+        assert_eq!(d200_sup.held_instruments, 0);
+    }
+
+    #[test]
+    fn test_wave50_report_overflow_probe_outcome_all_arms() {
+        let cases = [
+            (
+                OverflowEpisodeKind::MainFeed,
+                OverflowProbeOutcome::ProbeGranted,
+                false,
+                "main-feed overflow probe (probe_granted)",
+            ),
+            (
+                OverflowEpisodeKind::MainFeed,
+                OverflowProbeOutcome::SiblingHealed,
+                true,
+                "main-feed overflow probe (sibling_healed) after an 805:",
+            ),
+            (
+                OverflowEpisodeKind::Depth,
+                OverflowProbeOutcome::FailedNoFrame,
+                false,
+                "depth overflow probe (failed_no_frame)",
+            ),
+            (
+                OverflowEpisodeKind::Depth,
+                OverflowProbeOutcome::SiblingResetNoted,
+                true,
+                "depth overflow probe (sibling_reset_noted) after an 805:",
+            ),
+        ];
+
+        for (kind, outcome, expect_note, expected_msg) in cases {
+            assert_eq!(outcome.is_note(), expect_note, "{outcome:?}");
+            let c = capture(|| {
+                report_overflow_probe_outcome(kind, outcome, Some(2), Some(2), Some(5));
+            });
+            assert_eq!(
+                count(
+                    &c.counters,
+                    &format!("{},outcome={}", kind.metric(), outcome.as_str())
+                ),
+                1,
+                "{kind:?} {outcome:?}: {:?}",
+                c.counters
+            );
+            let expected_level = if expect_note { "WARN" } else { "ERROR" };
+            assert!(
+                c.logs.contains(expected_level),
+                "{kind:?} {outcome:?}: {}",
+                c.logs
+            );
+            assert!(
+                c.logs.contains(expected_msg),
+                "{kind:?} {outcome:?}: {}",
+                c.logs
+            );
+            assert!(
+                c.logs.contains(kind.source()),
+                "{kind:?} {outcome:?}: {}",
+                c.logs
+            );
+            if expect_note {
+                assert!(
+                    c.logs.contains(outcome.note_detail()),
+                    "{kind:?} {outcome:?}: {}",
+                    c.logs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave50_handle_socket_event_all_sink_backpressure_arms() {
+        struct FixedOutcomeSink(FrameSinkOutcome);
+
+        impl FrameSink for FixedOutcomeSink {
+            fn accept(&self, _frame: Bytes) -> FrameSinkOutcome {
+                self.0
+            }
+        }
+
+        let cases = [
+            (
+                FrameSinkOutcome::WalDropped,
+                "ERROR",
+                "lost_on_this_socket=1",
+                "lost_on_this_socket=2",
+                "lost_on_this_socket=3",
+            ),
+            (
+                FrameSinkOutcome::CapturedLiveOnly,
+                "WARN",
+                "degraded_on_this_socket=1",
+                "degraded_on_this_socket=2",
+                "degraded_on_this_socket=3",
+            ),
+            (
+                FrameSinkOutcome::RingFull,
+                "ERROR",
+                "dropped_on_this_socket=1",
+                "dropped_on_this_socket=2",
+                "dropped_on_this_socket=3",
+            ),
+            (
+                FrameSinkOutcome::RingClosed,
+                "ERROR",
+                "refused_on_this_socket=1",
+                "refused_on_this_socket=2",
+                "refused_on_this_socket=3",
+            ),
+        ];
+
+        for (outcome, level, first_marker, second_marker, suppressed_marker) in cases {
+            let t = Instant::now();
+            let mut supervisor = live(DhanEndpointType::MainFeed, COV_SLOT, t);
+            let sink = FixedOutcomeSink(outcome);
+            let mut throttle = DrainThrottle::default();
+
+            let c = capture(|| {
+                let mut actions = Vec::new();
+                for _ in 0..3 {
+                    let action = handle_socket_event(
+                        SocketEvent::Frame(Bytes::from_static(&[1, 2, 3, 4])),
+                        &mut supervisor,
+                        &sink,
+                        &mut throttle,
+                    );
+                    actions.push(action);
+                }
+                actions
+            });
+
+            assert_eq!(
+                c.value,
+                vec![
+                    SupervisorAction::Continue,
+                    SupervisorAction::Continue,
+                    SupervisorAction::Continue,
+                ],
+                "{outcome:?}"
+            );
+            assert!(c.logs.contains(level), "{outcome:?}: {}", c.logs);
+            assert!(c.logs.contains(first_marker), "{outcome:?}: {}", c.logs);
+            assert!(c.logs.contains(second_marker), "{outcome:?}: {}", c.logs);
+            assert!(
+                !c.logs.contains(suppressed_marker),
+                "power-of-two throttle must suppress 3rd log ({outcome:?}): {}",
+                c.logs
+            );
+            let seen = match outcome {
+                FrameSinkOutcome::WalDropped => throttle.wal_dropped_seen,
+                FrameSinkOutcome::CapturedLiveOnly => throttle.captured_live_only_seen,
+                FrameSinkOutcome::RingFull => throttle.ring_full_seen,
+                FrameSinkOutcome::RingClosed => throttle.ring_closed_seen,
+                FrameSinkOutcome::Captured => 0,
+            };
+            assert_eq!(seen, 3, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn test_wave50_ghost_unsub_wire_fail_and_silent_swap_sub_fail() {
+        let halted_before = rotation_halted();
+
+        // (a) resend_ghost_unsubscribe when send_unsubscribe fails on the wire.
+        let ghost_run = capture_async(|| async {
+            let t = Instant::now();
+            let mut supervisor = live(DhanEndpointType::Depth20, COV_SLOT, t);
+            let guard =
+                SubscribeGuard::try_new(DhanEndpointType::Depth20, vec![inst(100)]).expect("fits");
+            let mut socket = ScriptedSocket {
+                unsub: VecDeque::from([Answer::Fail]),
+                ..ScriptedSocket::default()
+            };
+            let mut throttle = DrainThrottle::default();
+            let (outcome, decision) = resend_ghost_unsubscribe(
+                &mut socket,
+                &mut supervisor,
+                &NullSink,
+                &mut throttle,
+                &guard,
+                inst(200),
+            )
+            .await;
+            (outcome, decision, socket.unsubscribes_sent)
+        });
+        let (ghost_outcome, ghost_decision, ghost_unsubs) = ghost_run.value;
+        assert_eq!(ghost_decision, None);
+        if halted_before {
+            assert_eq!(ghost_outcome, "halted_805");
+            assert_eq!(ghost_unsubs, 0);
+            assert_eq!(
+                count(
+                    &ghost_run.counters,
+                    &format!("{GHOST_UNSUBSCRIBE_METRIC},outcome=halted_805")
+                ),
+                1
+            );
+        } else if !rotation_halted() {
+            assert_eq!(ghost_outcome, "wire_failed");
+            assert_eq!(ghost_unsubs, 1);
+            assert_eq!(
+                count(
+                    &ghost_run.counters,
+                    &format!("{GHOST_UNSUBSCRIBE_METRIC},outcome=wire_failed")
+                ),
+                1,
+                "{:?}",
+                ghost_run.counters
+            );
+            assert!(
+                ghost_run.logs.contains("depth_unsubscribe_resend_failed"),
+                "{}",
+                ghost_run.logs
+            );
+        }
+
+        // (b) resubscribe_silent_swap when send_unsubscribe succeeds and send_subscribe fails:
+        // may_be_empty == true -> clears held set and returns SubscribeFailed redial.
+        let silent_slot: u8 = 27;
+        let silent_run = capture_async(|| async {
+            let t = Instant::now();
+            let mut supervisor = live(DhanEndpointType::Depth200, silent_slot, t);
+            let silent = inst(300);
+            let guard = SubscribeGuard::try_new(DhanEndpointType::Depth200, vec![silent])
+                .expect("under cap");
+            note_held_set(&mut supervisor, &guard);
+            assert_eq!(supervisor.held_instruments, 1);
+            assert!(depth200_held(silent_slot).is_some());
+
+            let mut socket = ScriptedSocket {
+                unsub: VecDeque::from([Answer::Ok]),
+                sub: VecDeque::from([Answer::Fail]),
+                ..ScriptedSocket::default()
+            };
+            let mut throttle = DrainThrottle::default();
+            let action = resubscribe_silent_swap(
+                &mut socket,
+                &mut supervisor,
+                &NullSink,
+                &mut throttle,
+                &guard,
+                silent,
+            )
+            .await;
+            let held_after = supervisor.held_instruments;
+            let d200_after = depth200_held(silent_slot);
+            publish_depth200_held(silent_slot, None, 0);
+            (
+                action,
+                held_after,
+                d200_after,
+                socket.unsubscribes_sent,
+                socket.subscribes_sent,
+            )
+        });
+        let (action, held_after, d200_after, unsubs, subs) = silent_run.value;
+        if halted_before {
+            assert_eq!(action, SupervisorAction::Continue);
+            assert_eq!((unsubs, subs), (0, 0));
+            assert_eq!(
+                count(
+                    &silent_run.counters,
+                    &format!(
+                        "{},outcome=refused_halted_805",
+                        crate::websocket::silent_swap::SILENT_SWAP_RESUBSCRIBE_METRIC
+                    )
+                ),
+                1
+            );
+        } else if !rotation_halted() {
+            assert_eq!((unsubs, subs), (1, 1));
+            assert!(
+                is_redial(&action),
+                "subscribe failure after landed unsubscribe must redial: {action:?}"
+            );
+            assert_eq!(
+                held_after, 0,
+                "resubscribe_silent_swap must call note_held_cleared on may_be_empty"
+            );
+            assert_eq!(
+                d200_after, None,
+                "resubscribe_silent_swap must clear depth200_held register on may_be_empty"
+            );
+            assert_eq!(
+                count(
+                    &silent_run.counters,
+                    &format!(
+                        "{},outcome=wire_failed",
+                        crate::websocket::silent_swap::SILENT_SWAP_RESUBSCRIBE_METRIC
+                    )
+                ),
+                1,
+                "{:?}",
+                silent_run.counters
+            );
+            assert!(
+                silent_run.logs.contains("depth200_silent_swap_resubscribe"),
+                "{}",
+                silent_run.logs
+            );
+        }
+    }
 }

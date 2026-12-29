@@ -706,7 +706,7 @@ pub fn send_output(
         ChainOutput::Event(e) => {
             if events_tx.try_send(*e).is_err() {
                 drops.events = drops.events.saturating_add(1);
-                metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+                event_loss::inc_events_dropped(|| metrics::counter!(EVENTS_DROPPED_COUNTER));
                 event_loss::note_event_rows_lost(1);
                 if drops.events.is_power_of_two() {
                     error!(
@@ -724,7 +724,7 @@ pub fn send_output(
             match cmd_tx.try_send(cmd) {
                 Ok(()) => {
                     if is_exec {
-                        metrics::counter!(ORDERS_SENT_COUNTER).increment(1);
+                        event_loss::inc_orders_sent(|| metrics::counter!(ORDERS_SENT_COUNTER));
                     }
                 }
                 Err(
@@ -732,7 +732,7 @@ pub fn send_output(
                     | tickvault_core::websocket::frame_ring::FrameRingTrySendError::Closed(rejected),
                 ) => {
                     drops.cmds = drops.cmds.saturating_add(1);
-                    metrics::counter!(CMD_DROPPED_COUNTER).increment(1);
+                    event_loss::inc_cmd_dropped(|| metrics::counter!(CMD_DROPPED_COUNTER));
                     if drops.cmds.is_power_of_two() {
                         error!(
                             code = ErrorCode::OrderReady01GateRefused.code_str(),
@@ -751,7 +751,9 @@ pub fn send_output(
                         row.reason = Some(PAPER_QUEUE_FULL_REASON.to_owned());
                         if events_tx.try_send(row).is_err() {
                             drops.events = drops.events.saturating_add(1);
-                            metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+                            event_loss::inc_events_dropped(|| {
+                                metrics::counter!(EVENTS_DROPPED_COUNTER)
+                            });
                             event_loss::note_event_rows_lost(1);
                         }
                         return Some(unsent);
@@ -1404,6 +1406,81 @@ mod tests {
         let mut cmds = link.cmds;
         while cmds.recv().await.is_some() {}
         drop(tap);
+    }
+
+    #[test]
+    fn test_wave50_send_output_counters_record_orders_and_drops() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let make_exec = || {
+            ChainOutput::Cmd(PaperCmd::Execute(Box::new(chain::PaperExecution {
+                base: test_support::event(),
+                next_seq: 2,
+                security_id: 42,
+                segment: tickvault_common::types::ExchangeSegment::NseEquity,
+                side: tickvault_trading::brutex_host::engine::Side::Buy,
+                qty: 10,
+                lot_size: 1,
+                limit_price: 100.0,
+                filled_qty: 10,
+                avg_price: 100.0,
+                avg_price_paise: Some(10_000),
+                exit: false,
+            })))
+        };
+
+        let day = crate::trade_safety::ist_day_now();
+        let lost_before = event_loss::event_rows_lost_on(day);
+        metrics::with_local_recorder(&recorder, || {
+            let (cmd_tx, _cmd_rx) = frame_ring::<PaperCmd>(1);
+            let (ev_tx, ev_rx) = mpsc::channel::<LiveOrderEvent>(1);
+            let mut drops = SendDrops::default();
+
+            // 1. Successful Execute increments ORDERS_SENT_COUNTER.
+            assert!(send_output(make_exec(), &cmd_tx, &ev_tx, &mut drops).is_none());
+
+            // 2. Closed event channel drops ChainOutput::Event (+1 events dropped).
+            drop(ev_rx);
+            assert!(
+                send_output(
+                    ChainOutput::Event(Box::new(test_support::event())),
+                    &cmd_tx,
+                    &ev_tx,
+                    &mut drops,
+                )
+                .is_none()
+            );
+
+            // 3. Full cmd_tx drops Execute (+1 cmd dropped) and closed ev_tx drops
+            //    its Reject row (+1 events dropped).
+            let unsent = send_output(make_exec(), &cmd_tx, &ev_tx, &mut drops)
+                .expect("full cmd channel returns unsent position report");
+            assert_eq!(unsent.security_id, 42);
+            assert_eq!(drops.cmds, 1);
+            assert_eq!(drops.events, 2);
+
+            // 4. Centralized note_event_row_dropped also increments EVENTS_DROPPED_COUNTER.
+            event_loss::note_event_row_dropped("wave50_test");
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(&format!("{ORDERS_SENT_COUNTER} 1")),
+            "expected ORDERS_SENT_COUNTER == 1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{CMD_DROPPED_COUNTER} 1")),
+            "expected CMD_DROPPED_COUNTER == 1 in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{EVENTS_DROPPED_COUNTER} 3")),
+            "expected EVENTS_DROPPED_COUNTER == 3 in:\n{rendered}"
+        );
+        assert!(
+            event_loss::event_rows_lost_on(day) >= lost_before + 3
+                || crate::trade_safety::ist_day_now() != day,
+            "all three dropped event rows must reach the daily loss counter"
+        );
     }
 }
 

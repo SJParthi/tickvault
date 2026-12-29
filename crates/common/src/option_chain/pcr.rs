@@ -501,4 +501,13 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_wave50_enough_zero_of_zero_is_false() {
+        // Kills `enough`: `of > 0` -> `of >= 0` (`0 * 100 >= 0 * ENOUGH_PERCENT` would be true).
+        assert!(!enough(0, 0));
+        assert!(!enough(1, 0));
+        assert!(enough(9, 10));
+        assert!(!enough(8, 10));
+    }
 }

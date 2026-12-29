@@ -483,3 +483,109 @@ fn test_wave45_aged_undated_and_cold_helper_coverage() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wave50_rollback_side_file_appends_fifo_and_commit_unensured_rollback() {
+    use crate::ilp_table_gate::GatedTable;
+
+    let dir = w45_temp_dir("rollback-fifo-commit");
+
+    // 1. `rollback_side_file_appends` on `prev_len == 0` in depth spill dir AND `depth/quarantine/`.
+    let depth_dir = dir.join("depth");
+    let depth_quarantine = depth_dir.join(QUARANTINE_DIR);
+    std::fs::create_dir_all(&depth_quarantine).expect("mkdir depth/quarantine");
+    let depth_file = depth_dir.join("held-market_depth-replay-dhan-1.ilp");
+    let depth_q_file = depth_quarantine.join("depth-dhan-1.ilp.rejected-lines");
+    std::fs::write(&depth_file, b"market_depth x=1i 1\n").expect("write depth file");
+    std::fs::write(&depth_q_file, b"market_depth x=2i 2\n").expect("write depth quarantine file");
+    rollback_side_file_appends(&[
+        (depth_file.clone(), 0, true),
+        (depth_q_file.clone(), 0, true),
+    ]);
+    assert!(
+        !depth_file.exists(),
+        "rollback with prev_len == 0 & newly_created must unlink depth spill file"
+    );
+    assert!(
+        !depth_q_file.exists(),
+        "rollback with prev_len == 0 & newly_created must unlink depth quarantine file"
+    );
+
+    // 2. `set_aside_lines_with_suffix_tracked` against Unix FIFO fails closed without blocking.
+    #[cfg(unix)]
+    {
+        let fifo_root = dir.join("fifo_reject");
+        let fifo_q = fifo_root.join(QUARANTINE_DIR);
+        std::fs::create_dir_all(&fifo_q).expect("mkdir fifo quarantine");
+        let spill_path = fifo_root.join("ticks-dhan-99.ilp");
+        let fifo_target = fifo_q.join("ticks-dhan-99.ilp.rejected-lines");
+        crate::test_fifo::create_fifo(&fifo_target).expect("create quarantine fifo");
+        let chunk = b"ticks,feed=dhan security_id=1i 1796900000000000000\n";
+        let err = set_aside_lines_with_suffix_tracked(
+            &fifo_root,
+            &spill_path,
+            chunk,
+            std::slice::from_ref(&(0..chunk.len())),
+            ".rejected-lines",
+        )
+        .expect_err("set_aside_lines_with_suffix_tracked must reject FIFO target");
+        assert!(err.to_string().contains("not a regular file"));
+    }
+
+    // 3. `commit_unensured_split_tracked` rolls back the 1st target when the 2nd target
+    //    is a directory (or symlink on Unix).
+    let split_dir = dir.join("split_rollback");
+    std::fs::create_dir_all(&split_dir).expect("mkdir split_rollback");
+    let rest = "dhan-1.ilp";
+    let first_target = split_dir.join(format!(
+        "{}-replay-{rest}",
+        crate::tick_persistence::held_spill_prefix(GatedTable::TickQuotes)
+    ));
+    let second_target = split_dir.join(format!(
+        "{}-replay-{rest}",
+        crate::tick_persistence::held_spill_prefix(GatedTable::FeedAuxPackets)
+    ));
+    std::fs::create_dir_all(&second_target).expect("block 2nd target with directory");
+
+    let moved = vec![
+        (
+            GatedTable::TickQuotes,
+            b"tick_quotes,feed=dhan security_id=1i 1796900000000000000\n".to_vec(),
+        ),
+        (
+            GatedTable::FeedAuxPackets,
+            b"feed_aux_packets,feed=dhan security_id=1i 1796900000000000000\n".to_vec(),
+        ),
+    ];
+    let err = commit_unensured_split_tracked(&split_dir, rest, &moved)
+        .expect_err("2nd target directory must abort commit_unensured_split_tracked");
+    assert!(err.to_string().contains("not a regular file"));
+    assert!(
+        !first_target.exists(),
+        "1st committed side-file must be unlinked by rollback when 2nd target fails"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_dir = dir.join("split_symlink");
+        std::fs::create_dir_all(&sym_dir).expect("mkdir split_symlink");
+        let decoy = sym_dir.join("decoy.txt");
+        std::fs::write(&decoy, b"decoy").expect("write decoy");
+        let first_sym = sym_dir.join(format!(
+            "{}-replay-{rest}",
+            crate::tick_persistence::held_spill_prefix(GatedTable::TickQuotes)
+        ));
+        let second_sym = sym_dir.join(format!(
+            "{}-replay-{rest}",
+            crate::tick_persistence::held_spill_prefix(GatedTable::FeedAuxPackets)
+        ));
+        std::os::unix::fs::symlink(&decoy, &second_sym).expect("symlink 2nd target");
+        assert!(commit_unensured_split_tracked(&sym_dir, rest, &moved).is_err());
+        assert!(
+            !first_sym.exists(),
+            "1st committed side-file must be rolled back when 2nd target is a symlink"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

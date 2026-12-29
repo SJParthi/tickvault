@@ -238,11 +238,19 @@ fn test_read_bounded_refuses_a_file_over_its_limit() {
     assert_eq!(read_bounded(&dir.0.join("none"), 7).expect("absent"), None);
 }
 
+/// Serializes unit tests that touch the process-global `TRACKER`.
+static TRACKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The whole life of a day: the first dial, a give-back, the finish, a
-/// restart in the evening. The only unit test that touches the process-wide
-/// tracker (it uses its own folder and dates).
+/// restart in the evening.
 #[test]
 fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start() {
+    let _guard = TRACKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *TRACKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let dir = TempDir::new("notes");
     let base = &dir.0;
     let mut chosen = selection(&[1, 2, 3]);
@@ -308,6 +316,227 @@ fn test_note_attempt_and_note_finished_record_a_day_and_ignore_an_evening_start(
     assert_eq!(fresh.get(key(1)), Some(entry(SentState::NotSent, None)));
     // And the finished day is read from its file.
     assert_eq!(read_day_in(base, day()).expect("read"), Some(done));
+}
+
+#[test]
+fn test_wave50_contract_coverage_drops_tracker_lock_before_disk_io_and_tracks_version() {
+    let _guard = TRACKER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *TRACKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+    let dir = TempDir::new("wave50-lock");
+    let base = &dir.0;
+    let d1 = NaiveDate::from_ymd_opt(2026, 12, 27).expect("date");
+    let d2 = d1.succ_opt().expect("next day");
+    let chosen = selection(&[1, 2]);
+    let sent: HashSet<CoverageKey> = [key(1)].into();
+
+    // 1. Both load_earlier and persist must run with TRACKER unlocked, while
+    //    persist is serialized under PERSIST_LOCK; matching (date_ist, version)
+    //    sets saved = true.
+    let mut load_unlocked = false;
+    let mut persist_tracker_unlocked = false;
+    let mut persist_serialized = false;
+    note_in_with(
+        base,
+        d1,
+        32_700,
+        &chosen,
+        &sent,
+        None,
+        NoteHooks {
+            load_earlier: |b: &Path, d: NaiveDate| {
+                load_unlocked = TRACKER.try_lock().is_ok() && PERSIST_LOCK.try_lock().is_ok();
+                earlier_record(b, d)
+            },
+            persist: |b: &Path, rec: &ContractDayRecord| {
+                persist_tracker_unlocked = TRACKER.try_lock().is_ok();
+                persist_serialized = PERSIST_LOCK.try_lock().is_err();
+                save(b, rec)
+            },
+        },
+    );
+    assert!(
+        load_unlocked,
+        "TRACKER and PERSIST_LOCK must be unlocked before earlier_record"
+    );
+    assert!(
+        persist_tracker_unlocked,
+        "TRACKER must be dropped before save"
+    );
+    assert!(
+        persist_serialized,
+        "PERSIST_LOCK must serialize disk save() calls"
+    );
+    {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = slot.as_ref().expect("tracker installed");
+        assert_eq!(tracker.date_ist, d1);
+        assert_eq!(tracker.version, 1);
+        assert!(tracker.saved);
+    }
+
+    // 2. Concurrent version advance during persist prevents stale write from
+    //    marking tracker.saved = true.
+    let empty_unanswered = HashSet::new();
+    note_in_with(
+        base,
+        d1,
+        32_760,
+        &chosen,
+        &sent,
+        Some(&empty_unanswered),
+        NoteHooks {
+            load_earlier: earlier_record,
+            persist: |_: &Path, _: &ContractDayRecord| {
+                let mut slot = TRACKER
+                    .try_lock()
+                    .expect("TRACKER must be unlocked during finish persist");
+                let tracker = slot.as_mut().expect("tracker present");
+                assert!(
+                    !tracker.saved,
+                    "saved cleared while newer write is in flight"
+                );
+                tracker.version = tracker.version.wrapping_add(1);
+                true
+            },
+        },
+    );
+    {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = slot.as_ref().expect("tracker present");
+        assert_eq!(tracker.version, 3);
+        assert!(
+            !tracker.saved,
+            "stale write must not set saved=true after version advanced"
+        );
+    }
+
+    // 3. Concurrent day rollover during persist must not clobber the new day's
+    //    tracker.saved flag.
+    note_in_with(
+        base,
+        d1,
+        32_800,
+        &chosen,
+        &sent,
+        Some(&empty_unanswered),
+        NoteHooks {
+            load_earlier: earlier_record,
+            persist: |_: &Path, _: &ContractDayRecord| {
+                let mut slot = TRACKER
+                    .try_lock()
+                    .expect("TRACKER must be unlocked during rollover race persist");
+                let mut rolled = Tracker::new(d2, ContractDayRecord::new(d2));
+                rolled.version = 4; // intentionally same numeric version as d1's written_version
+                *slot = Some(rolled);
+                true
+            },
+        },
+    );
+    {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = slot.as_ref().expect("rolled tracker present");
+        assert_eq!(tracker.date_ist, d2);
+        assert!(
+            !tracker.saved,
+            "stale write from d1 must not mark d2 tracker saved even if version matches"
+        );
+    }
+
+    // 4. Backward day rollover (d1 arriving after d2 is installed) must NOT
+    //    clobber d2, read from disk, or persist.
+    let mut backward_load_called = false;
+    let mut backward_persist_called = false;
+    note_in_with(
+        base,
+        d1,
+        32_850,
+        &chosen,
+        &sent,
+        None,
+        NoteHooks {
+            load_earlier: |b: &Path, d: NaiveDate| {
+                backward_load_called = true;
+                earlier_record(b, d)
+            },
+            persist: |b: &Path, rec: &ContractDayRecord| {
+                backward_persist_called = true;
+                save(b, rec)
+            },
+        },
+    );
+    assert!(
+        !backward_load_called,
+        "backward date must return before load_earlier"
+    );
+    assert!(
+        !backward_persist_called,
+        "backward date must not persist over a newer day"
+    );
+    {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = slot.as_ref().expect("d2 tracker preserved");
+        assert_eq!(tracker.date_ist, d2);
+        assert_eq!(tracker.version, 4);
+    }
+
+    // 5. Concurrent forward rollover to d2 while d1 is running load_earlier
+    //    must NOT clobber d2 when d1 re-acquires TRACKER.
+    *TRACKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let mut raced_persist_called = false;
+    note_in_with(
+        base,
+        d1,
+        32_900,
+        &chosen,
+        &sent,
+        None,
+        NoteHooks {
+            load_earlier: |b: &Path, d: NaiveDate| {
+                let mut slot = TRACKER
+                    .try_lock()
+                    .expect("TRACKER must be unlocked during load_earlier");
+                let mut newer = Tracker::new(d2, ContractDayRecord::new(d2));
+                newer.version = 9;
+                *slot = Some(newer);
+                earlier_record(b, d)
+            },
+            persist: |b: &Path, rec: &ContractDayRecord| {
+                raced_persist_called = true;
+                save(b, rec)
+            },
+        },
+    );
+    assert!(
+        !raced_persist_called,
+        "raced d1 must not persist after d2 won TRACKER during load_earlier"
+    );
+    {
+        let slot = TRACKER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tracker = slot.as_ref().expect("d2 tracker preserved after race");
+        assert_eq!(tracker.date_ist, d2);
+        assert_eq!(tracker.version, 9);
+    }
+
+    *TRACKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 #[test]

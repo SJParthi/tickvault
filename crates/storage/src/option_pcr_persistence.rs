@@ -175,8 +175,9 @@ pub async fn ensure_option_pcr_1m_table(questdb_config: &QuestDbConfig) -> Resul
             .send()
             .await
             .context("table statement request")?;
-        let status = response.status();
-        anyhow::ensure!(status.is_success(), "status {status} for: {ddl}");
+        crate::http_client::check_questdb_ddl_response(response)
+            .await
+            .with_context(|| format!("option_pcr_1m DDL rejected for: {ddl}"))?;
     }
     Ok(())
 }

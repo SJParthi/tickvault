@@ -13,6 +13,8 @@
 //! Touched only when a row is lost, O(1), no allocation. RAM only: a restart
 //! inside the session already reads Amber (`process_started_after_0900`).
 
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tickvault_common::error_code::ErrorCode;
@@ -20,6 +22,48 @@ use tracing::error;
 
 const COUNT_BITS: u32 = 32;
 const COUNT_MASK: u64 = u32::MAX as u64;
+
+/// Increments [`super::EVENTS_DROPPED_COUNTER`] through a `OnceLock`-cached
+/// handle in production (`#[cfg(not(test))]`) and dynamically in tests.
+#[inline]
+pub(super) fn inc_events_dropped(init: impl FnOnce() -> metrics::Counter) {
+    #[cfg(not(test))]
+    let counter = {
+        static HANDLE: OnceLock<metrics::Counter> = OnceLock::new();
+        HANDLE.get_or_init(init)
+    };
+    #[cfg(test)]
+    let counter = init();
+    counter.increment(1);
+}
+
+/// Increments [`super::ORDERS_SENT_COUNTER`] through a `OnceLock`-cached
+/// handle in production (`#[cfg(not(test))]`) and dynamically in tests.
+#[inline]
+pub(super) fn inc_orders_sent(init: impl FnOnce() -> metrics::Counter) {
+    #[cfg(not(test))]
+    let counter = {
+        static HANDLE: OnceLock<metrics::Counter> = OnceLock::new();
+        HANDLE.get_or_init(init)
+    };
+    #[cfg(test)]
+    let counter = init();
+    counter.increment(1);
+}
+
+/// Increments [`super::CMD_DROPPED_COUNTER`] through a `OnceLock`-cached
+/// handle in production (`#[cfg(not(test))]`) and dynamically in tests.
+#[inline]
+pub(super) fn inc_cmd_dropped(init: impl FnOnce() -> metrics::Counter) {
+    #[cfg(not(test))]
+    let counter = {
+        static HANDLE: OnceLock<metrics::Counter> = OnceLock::new();
+        HANDLE.get_or_init(init)
+    };
+    #[cfg(test)]
+    let counter = init();
+    counter.increment(1);
+}
 
 /// Rows lost on the newest IST day that lost any.
 #[derive(Debug, Default)]
@@ -74,7 +118,7 @@ pub fn note_event_rows_lost(rows: u64) -> u64 {
 /// for the day's report, and logs it (at powers of two, so a stall cannot flood
 /// the log). `stage` names the sender. O(1).
 pub fn note_event_row_dropped(stage: &'static str) {
-    metrics::counter!(super::EVENTS_DROPPED_COUNTER).increment(1);
+    inc_events_dropped(|| metrics::counter!(super::EVENTS_DROPPED_COUNTER));
     let lost_today = note_event_rows_lost(1);
     if lost_today.is_power_of_two() {
         error!(
@@ -127,7 +171,7 @@ mod tests {
         note_event_row_dropped("test");
         assert!(event_rows_lost_on(day) > before || crate::trade_safety::ist_day_now() != day);
 
-        let count = concat!("EVENTS_DROPPED", "_COUNTER).increment(1);");
+        let counter_const = concat!("EVENTS_DROPPED", "_COUNTER");
         let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         let mut seen = 0;
         while let Some(dir) = dirs.pop() {
@@ -137,14 +181,27 @@ mod tests {
                     dirs.push(path);
                     continue;
                 }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
-                let lines: Vec<&str> = text.lines().collect();
-                for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.contains(count)) {
+                let prod = tickvault_common::source_scan::production_code_only(&text);
+                let lines: Vec<&str> = prod.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    let trimmed = line.trim_start();
+                    if trimmed.starts_with("//")
+                        || !trimmed.contains(counter_const)
+                        || trimmed.contains(": &str")
+                        || trimmed.contains(".increment(0)")
+                    {
+                        continue;
+                    }
                     seen += 1;
+                    let end = (i + 4).min(lines.len());
                     assert!(
-                        lines
-                            .get(i + 1)
-                            .is_some_and(|n| n.contains("note_event_rows_lost(")),
+                        lines[i..end]
+                            .iter()
+                            .any(|n| n.contains("note_event_rows_lost(")),
                         "{}:{}: a dropped row the report never hears of",
                         path.display(),
                         i + 1

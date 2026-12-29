@@ -9303,4 +9303,174 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_wave50_coalescer_loopback_drain_tick_shutdown_flush_and_shared_arc() {
+        let (base_url, log) =
+            start_custom_telegram_server(200, 200, r#"{"ok":true,"result":{"message_id":910}}"#)
+                .await;
+
+        // 1. enable_coalescer on unique Active Arc spawns the background drain loop;
+        //    a Low event observed into the coalescer matures and is delivered over loopback HTTP.
+        let fast_cfg = CoalescerConfig {
+            window: Duration::from_millis(15),
+            flush_interval: Duration::from_millis(20),
+            market_hours_window: Duration::from_millis(15),
+        };
+        let service = NotificationService::enable_coalescer(
+            make_scripted_service(base_url.clone()),
+            fast_cfg,
+        );
+        assert!(service.coalescer_enabled());
+        assert_eq!(
+            service.shutdown_tx.receiver_count(),
+            1,
+            "enable_coalescer on active unique Arc must spawn drain task subscribed to shutdown_tx"
+        );
+        let _ = service
+            .coalescer
+            .as_ref()
+            .expect("coalescer wired")
+            .observe("Wave50DrainTick", Severity::Low, || {
+                "wave50-tick-payload".to_string()
+            });
+
+        let mut tick_delivered = false;
+        for _ in 0..100 {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, req)| kind == "send" && req.contains("wave50-tick-payload"))
+            {
+                tick_delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            tick_delivered,
+            "coalescer background drain tick must deliver matured summary over loopback HTTP: {:?}",
+            log.lock().unwrap()
+        );
+        service.shutdown_flush().await;
+
+        // 2. shutdown_flush drains an unmatured coalescer bucket before exit and delivers it.
+        log.lock().unwrap().clear();
+        let long_cfg = CoalescerConfig {
+            window: Duration::from_secs(600),
+            flush_interval: Duration::from_secs(600),
+            market_hours_window: Duration::from_secs(600),
+        };
+        let flush_svc = NotificationService::enable_coalescer(
+            make_scripted_service(base_url.clone()),
+            long_cfg,
+        );
+        assert!(flush_svc.coalescer_enabled());
+        let _ = flush_svc
+            .coalescer
+            .as_ref()
+            .expect("coalescer wired")
+            .observe("Wave50ShutdownFlush", Severity::Low, || {
+                "wave50-shutdown-payload".to_string()
+            });
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "unmatured bucket must not have flushed before shutdown_flush"
+        );
+        flush_svc.shutdown_flush().await;
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|(kind, req)| kind == "send" && req.contains("wave50-shutdown-payload")),
+            "shutdown_flush must drain and deliver pending coalescer bucket over loopback HTTP: {:?}",
+            log.lock().unwrap()
+        );
+
+        // 3. enable_coalescer on a shared Active Arc refuses to wire or spawn a drain task.
+        let shared = make_scripted_service(base_url);
+        let sibling = Arc::clone(&shared);
+        let ptr_before = Arc::as_ptr(&shared);
+        let returned = NotificationService::enable_coalescer(shared, fast_cfg);
+        assert_eq!(Arc::as_ptr(&returned), ptr_before);
+        assert!(
+            !returned.coalescer_enabled(),
+            "enable_coalescer on shared Arc must leave coalescer unwired"
+        );
+        assert_eq!(
+            returned.shutdown_tx.receiver_count(),
+            0,
+            "enable_coalescer on shared Arc must not leak a background drain task"
+        );
+        drop(sibling);
+    }
+
+    #[test]
+    fn test_wave50_redact_e164_numbers_boundary_mutant_kills() {
+        // 1. Trailing '+' at EOF and leading zero ('+0...').
+        assert_eq!(redact_e164_numbers("+"), "+");
+        assert_eq!(redact_e164_numbers("err +"), "err +");
+        assert_eq!(
+            redact_e164_numbers(concat!("+0", "123456789")),
+            concat!("+0", "123456789")
+        );
+
+        // 2. Exact 6 vs 7 unseparated digits at EOF.
+        assert_eq!(
+            redact_e164_numbers(concat!("+123", "456")),
+            concat!("+123", "456")
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+123", "4567")),
+            "[REDACTED-E164]"
+        );
+
+        // 3. Exact 15-digit vs 16-digit at EOF.
+        assert_eq!(
+            redact_e164_numbers(concat!("+12345", "67890", "12345")),
+            "[REDACTED-E164]"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+12345", "67890", "123456")),
+            concat!("+12345", "67890", "123456")
+        );
+
+        // 4. Exact 6 vs 7 digits before '-' and ' ' (kills `digits >= 7` boundary mutants).
+        assert_eq!(
+            redact_e164_numbers(concat!("+123456", "-7890")),
+            "[REDACTED-E164]",
+            "6 digits before '-' must continue across '-' into remaining digits"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+123456", " 7890")),
+            "[REDACTED-E164]",
+            "6 digits before ' ' must continue across ' ' into remaining digits"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+1234567", "-8901")),
+            "[REDACTED-E164]-8901",
+            "7 unseparated digits before '-' must stop at '-' and preserve trailing token"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+1234567", " 2026")),
+            "[REDACTED-E164] 2026",
+            "7 unseparated digits before ' ' must stop at ' ' and preserve trailing token"
+        );
+
+        // 5. Consistent separator after 7 digits sets last_valid_boundary when total digits > 15;
+        //    mixed separator after 7 digits stops immediately.
+        assert_eq!(
+            redact_e164_numbers(concat!("+12-34567", "-890123456")),
+            "[REDACTED-E164]-890123456"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+12 34567", " 890123456")),
+            "[REDACTED-E164] 890123456"
+        );
+        assert_eq!(
+            redact_e164_numbers(concat!("+12-34567", " 2026")),
+            "[REDACTED-E164] 2026"
+        );
+    }
 }

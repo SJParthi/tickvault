@@ -233,20 +233,20 @@ pub async fn ensure_feed_gap_audit_table(questdb_config: &QuestDbConfig) -> bool
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
-                accepted = false;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                error!(
-                    code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                    stage = "feed_gap_ensure_ddl",
-                    %status,
-                    ddl = ddl.as_str(),
-                    body = %body.chars().take(200).collect::<String>(),
-                    "feed_gap_audit: DDL returned non-2xx (dedup may be missing — \
-                     duplicate-row window until a later ensure succeeds)"
-                );
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    accepted = false;
+                    error!(
+                        code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                        stage = "feed_gap_ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        ddl = ddl.as_str(),
+                        body = %rej.body_snippet,
+                        "feed_gap_audit: DDL returned non-2xx or error envelope (dedup may be missing — \
+                         duplicate-row window until a later ensure succeeds)"
+                    );
+                }
             }
             Err(err) => {
                 accepted = false;

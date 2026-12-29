@@ -252,3 +252,55 @@ fn test_wave43_flush_waiting_for_space_calls_writer_beat() {
         "flush_waiting_for_space must pulse wal_worker_watch::writer_beat()"
     );
 }
+
+/// 6. Wave 50: `shutdown_outcome(Duration::ZERO)` with a non-empty queue and
+///    stuck writer reports BOTH queued and unflushed records in `Abandoned`.
+#[test]
+fn test_wave50_shutdown_outcome_zero_budget_with_non_empty_queue() {
+    let dir = tmp_dir("w50-shutdown-zero-budget");
+    let dir_guard = lock_wal_dir(&dir).expect("fresh temp dir is never contended");
+    let (tx, _rx) = bounded::<WalRecord>(SPILL_CHANNEL_CAPACITY);
+    for seq in 1..=2_u64 {
+        tx.try_send(WalRecord {
+            ws_type: WsType::LiveFeed,
+            frame_seq: seq,
+            received_at_nanos: 1_700_000_000_000_000_000 + seq as i64,
+            endpoint: WalEndpoint::MainFeed,
+            frame: Bytes::from_static(b"wave50-queued"),
+        })
+        .expect("enqueue record");
+    }
+    let (release_tx, release_rx) = bounded::<()>(1);
+    let stuck = thread::spawn(move || {
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+    });
+    let spill = WsFrameSpill {
+        spill_tx: tx,
+        queued_bytes: Arc::new(AtomicU64::new(26)),
+        queue_budget_bytes: wal_queue_max_bytes(),
+        drop_critical: Arc::new(AtomicU64::new(0)),
+        persisted_total: Arc::new(AtomicU64::new(4)),
+        flushed_total: Arc::new(AtomicU64::new(1)),
+        drop_counters: SpillDropCounters::new(),
+        feed_health: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        writer: std::sync::Mutex::new(Some(stuck)),
+        syncer: Arc::new(WalSyncer::new()),
+        syncer_thread: std::sync::Mutex::new(None),
+        wal_dir: dir.clone(),
+        _dir_guard: dir_guard,
+        abort_drain: Arc::new(AbortDrain::default()),
+    };
+
+    let outcome = spill.shutdown_outcome(Duration::ZERO);
+    assert_eq!(
+        outcome,
+        WalShutdownOutcome::Abandoned {
+            queued: 2,
+            unflushed: 3
+        }
+    );
+    assert_eq!(outcome.lost_records(), 5);
+    let _ = release_tx.send(());
+    let _ = std::fs::remove_dir_all(&dir);
+}

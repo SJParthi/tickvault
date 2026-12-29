@@ -157,15 +157,18 @@ pub async fn ensure_token_event_audit_table(questdb: &QuestDbConfig) -> bool {
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() => {}
             Ok(r) => {
-                warn!(
-                    code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-                    status = %r.status(),
-                    %stmt,
-                    "token_event_audit: DDL refused"
-                );
-                return false;
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(r).await {
+                    warn!(
+                        code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        %stmt,
+                        "token_event_audit: DDL refused"
+                    );
+                    return false;
+                }
             }
             Err(err) => {
                 warn!(

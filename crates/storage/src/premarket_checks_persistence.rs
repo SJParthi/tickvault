@@ -105,15 +105,16 @@ pub async fn ensure_premarket_checks_table(questdb: &QuestDbConfig) -> anyhow::R
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
     let client = crate::http_client::shared_probe_client().context("no HTTP client")?;
     for ddl in premarket_checks_ddl_statements() {
-        let status = client
+        let resp = client
             .get(&url)
             .timeout(Duration::from_secs(DDL_TIMEOUT_SECS))
             .query(&[("query", ddl.as_str())])
             .send()
             .await
-            .context("QuestDB did not answer")?
-            .status();
-        ensure!(status.is_success(), "QuestDB answered {status} to `{ddl}`");
+            .context("QuestDB did not answer")?;
+        crate::http_client::check_questdb_ddl_response(resp)
+            .await
+            .with_context(|| format!("QuestDB rejected `{ddl}`"))?;
     }
     Ok(())
 }

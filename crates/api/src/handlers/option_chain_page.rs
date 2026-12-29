@@ -841,24 +841,31 @@ impl DrawnPages {
         }
     }
 
-    fn shed_locked(&self, inner: &mut DrawnPagesInner, generation: u64) {
+    fn shed_locked(
+        &self,
+        inner: &mut DrawnPagesInner,
+        generation: u64,
+    ) -> Option<(Vec<DrawnPage>, Vec<SnapshotEntry>)> {
         if generation > inner.shed_seen {
-            inner.pages.clear();
-            inner.pages.shrink_to_fit();
-            inner.snapshots.clear();
-            inner.snapshots.shrink_to_fit();
+            let pages = std::mem::take(&mut inner.pages);
+            let snapshots = std::mem::take(&mut inner.snapshots);
             inner.latest_snapshot = Weak::new();
             inner.shed_seen = generation;
             self.shed_seen.store(generation, Ordering::Release);
+            return Some((pages, snapshots));
         }
+        None
     }
 
     /// Empties and shrinks the page cache when `memory_watchdog::shed_generation()`
     /// advances strictly past the last observed generation.
     fn shed_if_signalled(&self, generation: u64) {
         if self.shed_seen.load(Ordering::Acquire) < generation {
-            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            self.shed_locked(&mut inner, generation);
+            let displaced = {
+                let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                self.shed_locked(&mut inner, generation)
+            };
+            drop(displaced);
         }
     }
 
@@ -871,32 +878,37 @@ impl DrawnPages {
         now: Instant,
         generation: u64,
     ) -> Option<Arc<str>> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        // Reject unsequenced or stale snapshots without mutating `latest_seq`
-        // so delayed older requests never lock out newer snapshot caching.
-        if publish_seq == 0 || publish_seq < inner.latest_seq {
-            return None;
-        }
-        if publish_seq > inner.latest_seq {
-            inner.latest_seq = publish_seq;
-            inner.latest_snapshot = Arc::downgrade(snapshot);
-            return None;
-        }
-        inner
-            .pages
-            .iter()
-            .zip(inner.snapshots.iter())
-            .find(|(p, s)| {
-                p.expiry_ymd == expiry_ymd
-                    && *p.name == *name
-                    && s.seq == publish_seq
-                    && s.snapshot
-                        .upgrade()
-                        .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
-            })
-            .filter(|(p, _)| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
-            .map(|(p, _)| Arc::clone(&p.body))
+        let (hit, displaced) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = self.shed_locked(&mut inner, generation);
+            // Reject unsequenced or stale snapshots without mutating `latest_seq`
+            // so delayed older requests never lock out newer snapshot caching.
+            let hit = if publish_seq == 0 || publish_seq < inner.latest_seq {
+                None
+            } else if publish_seq > inner.latest_seq {
+                inner.latest_seq = publish_seq;
+                inner.latest_snapshot = Arc::downgrade(snapshot);
+                None
+            } else {
+                inner
+                    .pages
+                    .iter()
+                    .zip(inner.snapshots.iter())
+                    .find(|(p, s)| {
+                        p.expiry_ymd == expiry_ymd
+                            && *p.name == *name
+                            && s.seq == publish_seq
+                            && s.snapshot
+                                .upgrade()
+                                .is_some_and(|alive| Arc::ptr_eq(&alive, snapshot))
+                    })
+                    .filter(|(p, _)| now.saturating_duration_since(p.drawn) < PAGE_KEPT_FOR)
+                    .map(|(p, _)| Arc::clone(&p.body))
+            };
+            (hit, displaced)
+        };
+        drop(displaced);
+        hit
     }
 
     fn put_locked(
@@ -955,12 +967,18 @@ impl DrawnPages {
         publish_seq: u64,
         generation: u64,
     ) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.shed_locked(&mut inner, generation);
-        if generation < inner.shed_seen {
-            return;
-        }
-        Self::put_locked(&mut inner, page, snapshot, publish_seq);
+        let (displaced, unused_page) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = self.shed_locked(&mut inner, generation);
+            if generation < inner.shed_seen {
+                (displaced, Some(page))
+            } else {
+                Self::put_locked(&mut inner, page, snapshot, publish_seq);
+                (displaced, None)
+            }
+        };
+        drop(unused_page);
+        drop(displaced);
     }
 
     #[cfg(test)]
@@ -1661,5 +1679,65 @@ mod wave42_tests {
         ];
         let svg2 = day_line(&non_monotonic);
         assert!(svg2.starts_with("<svg "), "{svg2}");
+    }
+
+    #[test]
+    fn test_wave50_drawn_pages_shed_returns_and_drops_displaced_outside_lock() {
+        let pages = DrawnPages::new_at(0);
+        let now = Instant::now();
+        let snap = empty_snapshot(1_000);
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<html>chain</html>"),
+            },
+            &snap,
+            1,
+            0,
+        );
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap, 1, now, 0)
+                .is_some()
+        );
+
+        let displaced = {
+            let mut inner = pages.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let displaced = pages.shed_locked(&mut inner, 1);
+            assert!(inner.pages.is_empty());
+            assert_eq!(inner.pages.capacity(), 0);
+            assert!(inner.snapshots.is_empty());
+            assert_eq!(inner.snapshots.capacity(), 0);
+            assert_eq!(inner.shed_seen, 1);
+            displaced
+        };
+        let (old_pages, old_snaps) = displaced.expect("shed returns displaced vectors");
+        assert_eq!(old_pages.len(), 1);
+        assert_eq!(old_snaps.len(), 1);
+        drop((old_pages, old_snaps));
+
+        {
+            let mut inner = pages.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(pages.shed_locked(&mut inner, 1).is_none());
+        }
+
+        pages.put_for_snapshot(
+            DrawnPage {
+                name: Arc::from("NIFTY"),
+                expiry_ymd: 20_261_229,
+                drawn: now,
+                body: Arc::from("<html>chain-2</html>"),
+            },
+            &snap,
+            1,
+            1,
+        );
+        assert!(
+            pages
+                .get_for_snapshot("NIFTY", 20_261_229, &snap, 1, now, 2)
+                .is_none()
+        );
     }
 }

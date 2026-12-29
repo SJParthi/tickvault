@@ -1603,4 +1603,126 @@ mod wave49_tests {
         assert_eq!(HaltSource::Rule.label(), "rule");
         assert_eq!(HaltSource::Operator.label(), "operator");
     }
+
+    #[test]
+    fn test_wave50_trading_for_resumed_early_and_first_quiet_second() {
+        let rules = HaltRules::from_config(&valid_rules_config()).expect("valid rules");
+        let mut machine = HaltMachine::new(Some(rules), 8, None);
+        let t_cross = ist_sec(10, 0, 0);
+
+        // Kills `trading_for` & `traded_since_stop` `delete -` (-1 vs +1) when trading_since is None.
+        assert_eq!(machine.trading_for(t_cross), -1);
+        assert_eq!(machine.traded_since_stop(t_cross), -1);
+
+        let calm = [
+            Some(IndexReading {
+                price_paise: 2_400_000,
+                close_paise: 2_400_000,
+            }),
+            None,
+        ];
+        let drop10 = [
+            Some(IndexReading {
+                price_paise: 2_150_000,
+                close_paise: 2_400_000,
+            }),
+            None,
+        ];
+
+        // Trigger a rule-based Halted state (45 min halt from 10:00:00).
+        machine.step(
+            &HaltInputs {
+                now: t_cross,
+                indices: drop10,
+                last_stock_trade: t_cross,
+                last_option_trade: t_cross,
+            },
+            None,
+        );
+        assert_eq!(machine.day().state, HaltState::Suspected);
+
+        machine.step(
+            &HaltInputs {
+                now: t_cross + HALT_CONFIRM_QUIET_SECS,
+                indices: drop10,
+                last_stock_trade: t_cross,
+                last_option_trade: t_cross,
+            },
+            None,
+        );
+        assert_eq!(machine.day().state, HaltState::Halted);
+        assert_eq!(machine.day().source, HaltSource::Rule);
+        // While halted and quiet, trading_since is cleared so both helpers return -1.
+        assert_eq!(machine.trading_for(t_cross + HALT_CONFIRM_QUIET_SECS), -1);
+        assert_eq!(
+            machine.traded_since_stop(t_cross + HALT_CONFIRM_QUIET_SECS),
+            -1
+        );
+
+        // Steady trading resumes well before the 45-minute `resume_at`: kills `resumed_early -> false`.
+        let t_live = t_cross + 300;
+        machine.step(
+            &HaltInputs {
+                now: t_live,
+                indices: calm,
+                last_stock_trade: t_live,
+                last_option_trade: t_live,
+            },
+            None,
+        );
+        assert!(!machine.resumed_early(t_live + EARLY_RESUME_TRADING_SECS - 1));
+        assert_eq!(machine.day().state, HaltState::Halted);
+
+        let t_before = t_live + EARLY_RESUME_TRADING_SECS - 1;
+        machine.step(
+            &HaltInputs {
+                now: t_before,
+                indices: calm,
+                last_stock_trade: t_before,
+                last_option_trade: t_before,
+            },
+            None,
+        );
+        assert_eq!(machine.day().state, HaltState::Halted);
+
+        let t_early = t_live + EARLY_RESUME_TRADING_SECS;
+        assert!(machine.resumed_early(t_early));
+        machine.step(
+            &HaltInputs {
+                now: t_early,
+                indices: calm,
+                last_stock_trade: t_early,
+                last_option_trade: t_early,
+            },
+            None,
+        );
+        assert_eq!(machine.day().state, HaltState::Open);
+
+        // `first_quiet_second`: `last == 0` on day 0 kills `last > 0` -> `>=` and `&&` -> `||`.
+        let zero_same_day = HaltInputs {
+            now: 100,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: 0,
+        };
+        assert_eq!(first_quiet_second(&zero_same_day), None);
+
+        // Yesterday's trade (> 0) with today's `now` kills `&&` -> `||`.
+        let prev_day = HaltInputs {
+            now: SECS_PER_DAY + 100,
+            indices: [None, None],
+            last_stock_trade: SECS_PER_DAY - 10,
+            last_option_trade: 0,
+        };
+        assert_eq!(first_quiet_second(&prev_day), None);
+
+        // Same-day positive trade returns `Some(last + 1)`.
+        let same_day = HaltInputs {
+            now: SECS_PER_DAY + 100,
+            indices: [None, None],
+            last_stock_trade: SECS_PER_DAY + 50,
+            last_option_trade: 0,
+        };
+        assert_eq!(first_quiet_second(&same_day), Some(SECS_PER_DAY + 51));
+    }
 }

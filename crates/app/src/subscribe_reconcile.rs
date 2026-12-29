@@ -120,6 +120,8 @@
 //! - Local `/metrics` only: no alarm, no page, no CloudWatch metric.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -255,6 +257,239 @@ const INSTRUMENT_OUTCOMES: [&str; 9] = [
     "refused_untracked",
 ];
 
+#[derive(Clone, Copy)]
+enum RoundMetricOutcome {
+    WouldResubscribe = 0,
+    Dispatched = 1,
+    QueueFull = 2,
+    SkippedSilentSocket = 3,
+    SkippedFeedSilent = 4,
+    Resubscribed = 5,
+    RefusedHalted805 = 6,
+    SendFailed = 7,
+    UnsubscribeSplit = 8,
+    UnsubscribeUnknown = 9,
+    SubscribeRetried = 10,
+    SubscribeUnknown = 11,
+    SplitCapReached = 12,
+    Lost = 13,
+    CanceledStale = 14,
+    RoundIdExhausted = 15,
+}
+
+#[derive(Clone, Copy)]
+enum InstrumentMetricOutcome {
+    Unplaceable = 0,
+    MissingFound = 1,
+    Resent = 2,
+    NotHeld = 3,
+    Recovered = 4,
+    Exhausted = 5,
+    Unknown = 6,
+    Lost = 7,
+    RefusedUntracked = 8,
+}
+
+#[cfg(not(test))]
+struct ReconcileMetrics {
+    missing: metrics::Gauge,
+    sweep_interrupted: metrics::Counter,
+    rounds: [metrics::Counter; ROUND_OUTCOMES.len()],
+    instruments: [metrics::Counter; INSTRUMENT_OUTCOMES.len()],
+}
+
+#[cfg(not(test))]
+impl ReconcileMetrics {
+    fn get() -> &'static Self {
+        static HANDLES: OnceLock<ReconcileMetrics> = OnceLock::new();
+        HANDLES.get_or_init(|| Self {
+            missing: gauge!(RECONCILE_MISSING_GAUGE),
+            sweep_interrupted: counter!(RECONCILE_SWEEP_INTERRUPTED_METRIC),
+            rounds: std::array::from_fn(
+                |i| counter!(RECONCILE_ROUNDS_METRIC, "outcome" => ROUND_OUTCOMES[i]),
+            ),
+            instruments: std::array::from_fn(
+                |i| counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => INSTRUMENT_OUTCOMES[i]),
+            ),
+        })
+    }
+}
+
+#[inline]
+fn set_reconcile_missing(value: f64) {
+    #[cfg(not(test))]
+    {
+        ReconcileMetrics::get().missing.set(value);
+    }
+    #[cfg(test)]
+    {
+        gauge!(RECONCILE_MISSING_GAUGE).set(value);
+    }
+}
+
+#[inline]
+fn inc_reconcile_sweep_interrupted(delta: u64) {
+    #[cfg(not(test))]
+    {
+        ReconcileMetrics::get().sweep_interrupted.increment(delta);
+    }
+    #[cfg(test)]
+    {
+        counter!(RECONCILE_SWEEP_INTERRUPTED_METRIC).increment(delta);
+    }
+}
+
+#[inline]
+fn inc_reconcile_round(outcome: RoundMetricOutcome, delta: u64) {
+    #[cfg(not(test))]
+    {
+        ReconcileMetrics::get().rounds[outcome as usize].increment(delta);
+    }
+    #[cfg(test)]
+    {
+        counter!(RECONCILE_ROUNDS_METRIC, "outcome" => ROUND_OUTCOMES[outcome as usize])
+            .increment(delta);
+    }
+}
+
+#[inline]
+fn inc_reconcile_instrument(outcome: InstrumentMetricOutcome, delta: u64) {
+    #[cfg(not(test))]
+    {
+        ReconcileMetrics::get().instruments[outcome as usize].increment(delta);
+    }
+    #[cfg(test)]
+    {
+        counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => INSTRUMENT_OUTCOMES[outcome as usize])
+            .increment(delta);
+    }
+}
+
+const EMPTY_INSTRUMENT: SubscribeInstrument = SubscribeInstrument {
+    security_id: 0,
+    segment: ExchangeSegment::IdxI,
+};
+
+/// One per-socket log event deferred until after `MutexGuard<Inner>` drops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketReport {
+    None,
+    Silent {
+        socket: usize,
+        missing: usize,
+    },
+    Planned {
+        socket: usize,
+        instruments: u64,
+        auto_resubscribe: bool,
+    },
+}
+
+/// Stack-allocated deferred log/report payload returned out of the book lock
+/// so `warn!`/`info!` formatting and sink writes never run while holding
+/// `MutexGuard<Inner>` (Wave 50). Zero heap allocation.
+#[derive(Debug, Clone, Copy)]
+struct DeferredReports {
+    feed_silent_missing: Option<u32>,
+    socket_reports: [SocketReport; RECONCILE_MAX_SOCKETS],
+    socket_reports_len: usize,
+    exhausted_count: u32,
+    exhausted_named: [SubscribeInstrument; NAMED_IN_LOG],
+    exhausted_named_len: usize,
+}
+
+impl Default for DeferredReports {
+    fn default() -> Self {
+        Self {
+            feed_silent_missing: None,
+            socket_reports: [SocketReport::None; RECONCILE_MAX_SOCKETS],
+            socket_reports_len: 0,
+            exhausted_count: 0,
+            exhausted_named: [EMPTY_INSTRUMENT; NAMED_IN_LOG],
+            exhausted_named_len: 0,
+        }
+    }
+}
+
+impl DeferredReports {
+    fn record_feed_silent(&mut self, missing: u32) {
+        self.feed_silent_missing = Some(missing);
+    }
+
+    fn record_socket_silent(&mut self, socket: usize, missing: usize) {
+        if let Some(slot) = self.socket_reports.get_mut(self.socket_reports_len) {
+            *slot = SocketReport::Silent { socket, missing };
+            self.socket_reports_len += 1;
+        }
+    }
+
+    fn record_socket_planned(&mut self, socket: usize, instruments: u64, auto_resubscribe: bool) {
+        if let Some(slot) = self.socket_reports.get_mut(self.socket_reports_len) {
+            *slot = SocketReport::Planned {
+                socket,
+                instruments,
+                auto_resubscribe,
+            };
+            self.socket_reports_len += 1;
+        }
+    }
+
+    fn capture_exhausted(&mut self, acc: &SweepAcc, exhausted_named: &[SubscribeInstrument]) {
+        self.exhausted_count = acc.exhausted;
+        let len = exhausted_named.len().min(NAMED_IN_LOG);
+        self.exhausted_named[..len].copy_from_slice(&exhausted_named[..len]);
+        self.exhausted_named_len = len;
+    }
+
+    fn emit(&self) {
+        if let Some(missing) = self.feed_silent_missing {
+            warn!(
+                missing,
+                "subscribe reconcile: no subscribed instrument is delivering now - this is a \
+                 halt or a dead feed, not a partial subscribe; nothing is resent"
+            );
+        }
+        for report in &self.socket_reports[..self.socket_reports_len] {
+            match *report {
+                SocketReport::None => {}
+                SocketReport::Silent { socket, missing } => {
+                    warn!(
+                        socket,
+                        missing,
+                        "subscribe reconcile: a socket delivers nothing now for any of its \
+                         instruments - left to the frame-silence redial, nothing is resent"
+                    );
+                }
+                SocketReport::Planned {
+                    socket,
+                    instruments,
+                    auto_resubscribe,
+                } => {
+                    info!(
+                        socket,
+                        instruments,
+                        auto_resubscribe,
+                        "subscribe reconcile: instruments subscribed over 120 s ago have sent nothing \
+                         while the socket delivers others"
+                    );
+                }
+            }
+        }
+        if self.exhausted_count > 0 {
+            let n = self.exhausted_count;
+            inc_reconcile_instrument(InstrumentMetricOutcome::Exhausted, u64::from(n));
+            warn!(
+                code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+                source = "subscribe_reconcile_exhausted",
+                instruments = n,
+                first = %NamedInstruments(&self.exhausted_named[..self.exhausted_named_len]),
+                "subscribe reconcile: instruments still sent nothing after the last resend round - \
+                 either they do not trade or the vendor is not serving them; not resent again today"
+            );
+        }
+    }
+}
+
 type Key = (u64, ExchangeSegment);
 
 /// The expected set. `ahash` rather than the default SipHash (2026-11-17): the
@@ -273,6 +508,10 @@ struct Expected {
     instrument: SubscribeInstrument,
     socket: u8,
     recorded_at: Instant,
+    /// Monotonic day-rollover generation matching [`Inner::day_generation`].
+    /// Any mismatch lazily resets the per-day round/log fields on access,
+    /// eliminating the O(expected) daily rollover loop under the book mutex.
+    day_generation: u64,
     /// Daily reserved or consumed rounds (shadow mode never spends one).
     rounds: u8,
     /// Unique reservation still queued/executing for this current ownership.
@@ -285,6 +524,22 @@ struct Expected {
     /// Invariant: when set, `cells[view_slot]` is valid and holds this key,
     /// this socket and this record time.
     view_slot: u32,
+}
+
+impl Expected {
+    /// Lazily resets per-day round/log state when [`Inner::day_generation`] has
+    /// advanced since this entry was last accessed. O(1).
+    #[inline]
+    fn sync_day(&mut self, day_generation: u64) {
+        if self.day_generation != day_generation {
+            self.day_generation = day_generation;
+            self.rounds = 0;
+            self.reserved_round = None;
+            self.missing_counted = false;
+            self.exhausted_reported = false;
+            self.recovered_reported = false;
+        }
+    }
 }
 
 /// One silence-detector slot's copy of the fields the sweep's fast path reads
@@ -316,6 +571,9 @@ struct Socket {
     /// a half sweep.
     pending_delivering: u32,
     candidates: Vec<SubscribeInstrument>,
+    /// Recycled pre-sized candidate buffer swapped with `candidates` on
+    /// auto-mode dispatch and returned by the executor when the round ends.
+    spare_candidates: Option<Vec<SubscribeInstrument>>,
     silent_reported: bool,
     /// Which main-feed connection this channel commands, once the dial said.
     global_index: Option<u8>,
@@ -355,6 +613,10 @@ struct Inner {
     /// sweep, so `note` never allocates; the full count is kept apart.
     exhausted_named: Vec<SubscribeInstrument>,
     ist_day: i64,
+    /// Monotonic counter incremented on every IST day rollover so per-entry
+    /// daily state resets lazily in O(1) on access instead of walking all
+    /// `expected` entries under the lock.
+    day_generation: u64,
     feed_silent_reported: bool,
     next_reservation: u64,
     /// The chunked sweep in progress, if any: its accumulators live here
@@ -472,14 +734,29 @@ impl SubscribeReconcile {
     /// is `[dhan_universe] subscribe_reconcile_auto_resubscribe`.
     #[must_use]
     pub fn new(auto_resubscribe: bool) -> (Arc<Self>, mpsc::Receiver<PlannedRound>) {
-        for outcome in ROUND_OUTCOMES {
-            counter!(RECONCILE_ROUNDS_METRIC, "outcome" => outcome).increment(0);
+        #[cfg(not(test))]
+        {
+            let metrics = ReconcileMetrics::get();
+            for c in &metrics.rounds {
+                c.increment(0);
+            }
+            for c in &metrics.instruments {
+                c.increment(0);
+            }
+            metrics.missing.set(0.0);
+            metrics.sweep_interrupted.increment(0);
         }
-        for outcome in INSTRUMENT_OUTCOMES {
-            counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => outcome).increment(0);
+        #[cfg(test)]
+        {
+            for outcome in ROUND_OUTCOMES {
+                counter!(RECONCILE_ROUNDS_METRIC, "outcome" => outcome).increment(0);
+            }
+            for outcome in INSTRUMENT_OUTCOMES {
+                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => outcome).increment(0);
+            }
+            gauge!(RECONCILE_MISSING_GAUGE).set(0.0);
+            counter!(RECONCILE_SWEEP_INTERRUPTED_METRIC).increment(0);
         }
-        gauge!(RECONCILE_MISSING_GAUGE).set(0.0);
-        counter!(RECONCILE_SWEEP_INTERRUPTED_METRIC).increment(0);
         let (rounds_tx, rounds_rx) = mpsc::channel(RECONCILE_EXECUTOR_QUEUE);
         let book = Self {
             inner: Mutex::new(Inner {
@@ -501,6 +778,7 @@ impl SubscribeReconcile {
                 fast_path_hits: 0,
                 exhausted_named: Vec::with_capacity(NAMED_IN_LOG),
                 ist_day: ist_day_now(),
+                day_generation: 0,
                 feed_silent_reported: false,
                 next_reservation: 0,
                 pending: None,
@@ -598,6 +876,9 @@ impl SubscribeReconcile {
                     // Pre-sized to the per-round cap, so `note` never grows
                     // it on the drain.
                     candidates: Vec::with_capacity(RECONCILE_MAX_PER_SOCKET_PER_ROUND),
+                    spare_candidates: self
+                        .auto_resubscribe
+                        .then(|| Vec::with_capacity(RECONCILE_MAX_PER_SOCKET_PER_ROUND)),
                     silent_reported: false,
                     global_index: None,
                     wire_slot: None,
@@ -606,13 +887,16 @@ impl SubscribeReconcile {
                 inner.sockets.len() - 1
             }
             None => {
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "refused_untracked")
-                    .increment(instruments.len() as u64);
+                inc_reconcile_instrument(
+                    InstrumentMetricOutcome::RefusedUntracked,
+                    instruments.len() as u64,
+                );
                 return;
             }
         };
         let socket = u8::try_from(socket).unwrap_or(u8::MAX);
         let mut refused: u64 = 0;
+        let day_generation = inner.day_generation;
         for instrument in instruments {
             let key = key_of(instrument);
             if let Some(entry) = inner.expected.get(&key) {
@@ -624,6 +908,7 @@ impl SubscribeReconcile {
                     expected, cells, ..
                 } = &mut *inner;
                 if previous_closed && let Some(entry) = expected.get_mut(&key) {
+                    entry.sync_day(day_generation);
                     entry.socket = socket;
                     entry.recorded_at = now;
                     entry.reserved_round = None;
@@ -643,6 +928,7 @@ impl SubscribeReconcile {
                     instrument: *instrument,
                     socket,
                     recorded_at: now,
+                    day_generation,
                     rounds: 0,
                     reserved_round: None,
                     missing_counted: false,
@@ -655,8 +941,7 @@ impl SubscribeReconcile {
         }
         self.published_epoch.store(inner.epoch, Ordering::Release);
         if refused > 0 {
-            counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "refused_untracked")
-                .increment(refused);
+            inc_reconcile_instrument(InstrumentMetricOutcome::RefusedUntracked, refused);
         }
     }
 
@@ -834,6 +1119,8 @@ impl SubscribeReconcile {
         entries.sort_by_key(|(k, _)| (k.0, k.1.as_str()));
         let mut out = String::new();
         for (k, e) in entries {
+            let mut e = *e;
+            e.sync_day(inner.day_generation);
             let _ = writeln!(
                 out,
                 "{k:?} s={} at={:?} r={} res={:?} m={} x={} rec={}",
@@ -921,7 +1208,7 @@ impl SubscribeReconcile {
         let acc = SweepAcc::new(now, inner.epoch);
         ReconcileSweep {
             book: self,
-            inner,
+            inner: Some(inner),
             acc,
         }
     }
@@ -945,20 +1232,21 @@ impl SubscribeReconcile {
         inner: &mut Inner,
         secs_of_day_ist: u32,
         ist_day: i64,
-    ) -> SweepSummary {
+    ) -> (SweepSummary, DeferredReports) {
         let Some(mut acc) = inner.pending.take() else {
-            return SweepSummary::default();
+            return (SweepSummary::default(), DeferredReports::default());
         };
         for socket in &mut inner.sockets {
             socket.delivering = std::mem::take(&mut socket.pending_delivering);
         }
         let plan_rounds = inner.epoch == acc.epoch_at_begin;
         if !plan_rounds && reconcile_window_open(secs_of_day_ist) {
-            counter!(RECONCILE_SWEEP_INTERRUPTED_METRIC).increment(1);
+            inc_reconcile_sweep_interrupted(1);
         }
-        let summary = finish_pass(self, inner, &mut acc, secs_of_day_ist, ist_day, plan_rounds);
-        report_exhausted(&acc, &inner.exhausted_named);
-        summary
+        let (summary, mut reports) =
+            finish_pass(self, inner, &mut acc, secs_of_day_ist, ist_day, plan_rounds);
+        reports.capture_exhausted(&acc, &inner.exhausted_named);
+        (summary, reports)
     }
 
     /// Non-blocking start of a chunked judging pass for the `SCHED_FIFO`
@@ -996,8 +1284,12 @@ impl SubscribeReconcile {
         secs_of_day_ist: u32,
         ist_day: i64,
     ) -> Option<SweepSummary> {
-        let mut guard = self.try_lock()?;
-        Some(self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day))
+        let (summary, reports) = {
+            let mut guard = self.try_lock()?;
+            self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day)
+        };
+        reports.emit();
+        Some(summary)
     }
 
     /// Non-blocking abandon of a pending chunked sweep for the `SCHED_FIFO`
@@ -1005,14 +1297,35 @@ impl SubscribeReconcile {
     /// blocking.
     #[must_use]
     pub fn try_abandon_chunked(&self) -> bool {
-        let Some(mut inner) = self.try_lock() else {
-            return false;
+        let reports = {
+            let Some(mut inner) = self.try_lock() else {
+                return false;
+            };
+            let mut reports = DeferredReports::default();
+            if let Some(acc) = inner.pending.take() {
+                reports.capture_exhausted(&acc, &inner.exhausted_named);
+            }
+            reports
         };
-        if let Some(acc) = inner.pending.take() {
-            report_exhausted(&acc, &inner.exhausted_named);
-        }
+        reports.emit();
         true
     }
+
+    /// Returns a finished round's pre-sized candidate buffer to its socket so
+    /// the next auto-mode dispatch swaps in O(1) without allocating.
+    fn recycle_candidates(&self, socket_index: u8, mut buf: Vec<SubscribeInstrument>) {
+        if buf.capacity() < RECONCILE_MAX_PER_SOCKET_PER_ROUND {
+            return;
+        }
+        buf.clear();
+        let mut inner = self.lock();
+        if let Some(slot) = inner.sockets.get_mut(usize::from(socket_index))
+            && slot.spare_candidates.is_none()
+        {
+            slot.spare_candidates = Some(buf);
+        }
+    }
+
     /// The executor's report that this reserved round is over: its socket may
     /// plan again [`RECONCILE_ROUND_INTERVAL_SECS`] from now, and the
     /// instruments in `refund` get their matching current-day reservation back.
@@ -1022,16 +1335,18 @@ impl SubscribeReconcile {
         // chunked sweep running across it plans no round.
         inner.epoch = inner.epoch.wrapping_add(1);
         let same_day = inner.ist_day == round.ist_day;
+        let day_generation = inner.day_generation;
         let Inner {
             sockets, expected, ..
         } = &mut *inner;
         if same_day {
-            refund_reservation(expected, refund, round.reservation);
+            refund_reservation(expected, day_generation, refund, round.reservation);
             for instrument in &round.instruments {
-                if let Some(entry) = expected.get_mut(&key_of(instrument))
-                    && entry.reserved_round == Some(round.reservation)
-                {
-                    entry.reserved_round = None;
+                if let Some(entry) = expected.get_mut(&key_of(instrument)) {
+                    entry.sync_day(day_generation);
+                    if entry.reserved_round == Some(round.reservation) {
+                        entry.reserved_round = None;
+                    }
                 }
             }
         }
@@ -1079,6 +1394,7 @@ impl SubscribeReconcile {
         let Some(socket) = inner.sockets.get(usize::from(round.socket)) else {
             return false;
         };
+        let day_generation = inner.day_generation;
         let current = socket.in_flight == Some(round.reservation)
             && socket.tx.same_channel(&round.tx)
             && !socket.tx.is_closed()
@@ -1089,6 +1405,7 @@ impl SubscribeReconcile {
                     .get(&key_of(instrument))
                     .is_some_and(|entry| {
                         entry.socket == round.socket
+                            && entry.day_generation == day_generation
                             && entry.reserved_round == Some(round.reservation)
                             && !entry.recovered_reported
                     })
@@ -1113,7 +1430,7 @@ fn reconcile_window_open(secs_of_day_ist: u32) -> bool {
 #[derive(Debug)]
 pub struct ReconcileSweep<'a> {
     book: &'a SubscribeReconcile,
-    inner: MutexGuard<'a, Inner>,
+    inner: Option<MutexGuard<'a, Inner>>,
     acc: SweepAcc,
 }
 
@@ -1122,12 +1439,10 @@ impl ReconcileSweep<'_> {
     /// whether the book expects the report's key (`false` only on a miss), so
     /// [`Self::note_at_slot`] skips its second probe for a key it never holds.
     pub fn note(&mut self, report: &SilenceReport) -> bool {
-        note_report(
-            &mut self.inner,
-            &mut self.acc,
-            report,
-            DeliverInto::Published,
-        )
+        let Some(inner) = self.inner.as_mut() else {
+            return false;
+        };
+        note_report(inner, &mut self.acc, report, DeliverInto::Published)
     }
 
     /// [`Self::note`] for a report the silence detector handed out with its
@@ -1159,13 +1474,9 @@ impl ReconcileSweep<'_> {
     ///
     /// No allocation on either path (the candidate list is pre-sized).
     pub fn note_at_slot(&mut self, slot: u32, report: &SilenceReport) {
-        note_report_at_slot(
-            &mut self.inner,
-            &mut self.acc,
-            slot,
-            report,
-            DeliverInto::Published,
-        );
+        if let Some(inner) = self.inner.as_mut() {
+            note_report_at_slot(inner, &mut self.acc, slot, report, DeliverInto::Published);
+        }
     }
 
     /// Ends the pass at the wall clock, with the trading-calendar session gate
@@ -1178,14 +1489,23 @@ impl ReconcileSweep<'_> {
     /// Ends the pass at `secs_of_day_ist` on IST day `ist_day`.
     pub fn finish_at(mut self, secs_of_day_ist: u32, ist_day: i64) -> SweepSummary {
         let book = self.book;
-        finish_pass(
-            book,
-            &mut self.inner,
-            &mut self.acc,
-            secs_of_day_ist,
-            ist_day,
-            true,
-        )
+        let (summary, reports) = if let Some(mut inner) = self.inner.take() {
+            let (summary, mut reports) = finish_pass(
+                book,
+                &mut inner,
+                &mut self.acc,
+                secs_of_day_ist,
+                ist_day,
+                true,
+            );
+            reports.capture_exhausted(&self.acc, &inner.exhausted_named);
+            drop(inner);
+            (summary, reports)
+        } else {
+            (SweepSummary::default(), DeferredReports::default())
+        };
+        reports.emit();
+        summary
     }
 }
 
@@ -1193,7 +1513,12 @@ impl Drop for ReconcileSweep<'_> {
     /// Reports instruments that used their last round, once each, whether or
     /// not the pass reached `finish` (a skipped gate must not hide them).
     fn drop(&mut self) {
-        report_exhausted(&self.acc, &self.inner.exhausted_named);
+        let mut reports = DeferredReports::default();
+        if let Some(inner) = self.inner.take() {
+            reports.capture_exhausted(&self.acc, &inner.exhausted_named);
+            drop(inner);
+        }
+        reports.emit();
     }
 }
 
@@ -1252,9 +1577,11 @@ fn note_report(
     into: DeliverInto,
 ) -> bool {
     let now = acc.now;
+    let day_generation = inner.day_generation;
     let Some(entry) = inner.expected.get_mut(&report.key) else {
         return false;
     };
+    entry.sync_day(day_generation);
     let Some(socket) = inner.sockets.get_mut(usize::from(entry.socket)) else {
         return true;
     };
@@ -1431,7 +1758,8 @@ fn finish_pass(
     secs_of_day_ist: u32,
     ist_day: i64,
     plan_rounds: bool,
-) -> SweepSummary {
+) -> (SweepSummary, DeferredReports) {
+    let mut reports = DeferredReports::default();
     inner.fast_path_hits = inner
         .fast_path_hits
         .saturating_add(u64::from(acc.fast_hits));
@@ -1440,21 +1768,16 @@ fn finish_pass(
         newly_exhausted: acc.exhausted,
         ..SweepSummary::default()
     };
-    gauge!(RECONCILE_MISSING_GAUGE).set(f64::from(acc.missing));
+    set_reconcile_missing(f64::from(acc.missing));
     if inner.ist_day != ist_day {
-        // A new session: every instrument gets its rounds back. O(expected),
-        // once a day. A round still in flight keeps its socket's flag; the
+        // A new session: every instrument gets its rounds back in O(1) via a
+        // monotonic day_generation; per-entry round/log flags reset lazily on
+        // next access. A round still in flight keeps its socket's flag; the
         // executor clears it.
         inner.ist_day = ist_day;
+        inner.day_generation = inner.day_generation.wrapping_add(1);
         inner.feed_silent_reported = false;
         inner.rounds_any = false;
-        for entry in inner.expected.values_mut() {
-            entry.rounds = 0;
-            entry.reserved_round = None;
-            entry.missing_counted = false;
-            entry.exhausted_reported = false;
-            entry.recovered_reported = false;
-        }
         for socket in &mut inner.sockets {
             socket.last_round_at = None;
             socket.silent_reported = false;
@@ -1466,25 +1789,22 @@ fn finish_pass(
     // The continuous session, and not its first 120 s: an instrument that has
     // not traded since the open is not yet a lost subscription.
     if !reconcile_window_open(secs_of_day_ist) {
-        return summary;
+        return (summary, reports);
     }
     let feed_delivering: u64 = inner.sockets.iter().map(|s| u64::from(s.delivering)).sum();
     if feed_delivering == 0 {
         if summary.missing > 0 && !inner.feed_silent_reported {
             inner.feed_silent_reported = true;
-            counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "skipped_feed_silent").increment(1);
-            warn!(
-                missing = summary.missing,
-                "subscribe reconcile: no subscribed instrument is delivering now - this is a \
-                 halt or a dead feed, not a partial subscribe; nothing is resent"
-            );
+            inc_reconcile_round(RoundMetricOutcome::SkippedFeedSilent, 1);
+            reports.record_feed_silent(summary.missing);
         }
-        return summary;
+        return (summary, reports);
     }
     inner.feed_silent_reported = false;
     let interval = Duration::from_secs(RECONCILE_ROUND_INTERVAL_SECS);
     let auto = book.auto_resubscribe;
     let now = acc.now;
+    let day_generation = inner.day_generation;
     let Inner {
         sockets,
         expected,
@@ -1500,14 +1820,8 @@ fn finish_pass(
         if socket.delivering == 0 {
             if !socket.silent_reported {
                 socket.silent_reported = true;
-                counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "skipped_silent_socket")
-                    .increment(1);
-                warn!(
-                    socket = index,
-                    missing = socket.candidates.len(),
-                    "subscribe reconcile: a socket delivers nothing now for any of its \
-                     instruments - left to the frame-silence redial, nothing is resent"
-                );
+                inc_reconcile_round(RoundMetricOutcome::SkippedSilentSocket, 1);
+                reports.record_socket_silent(index, socket.candidates.len());
             }
             continue;
         }
@@ -1524,21 +1838,32 @@ fn finish_pass(
         {
             continue;
         }
-        // `drain` keeps the pre-sized buffer for the next sweep; the round
-        // takes one allocation, cold, at most once per socket per 120 s.
-        let instruments: Vec<SubscribeInstrument> = socket.candidates.drain(..).collect();
-        let count = instruments.len() as u64;
-        let first_seen = count_missing_once(expected, &instruments);
-        counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "missing_found").increment(first_seen);
+        let count = socket.candidates.len() as u64;
+        let first_seen = count_missing_once(expected, day_generation, &socket.candidates);
+        inc_reconcile_instrument(InstrumentMetricOutcome::MissingFound, first_seen);
         if auto {
             // One round spent per member, one hash probe each; refunded by
             // the executor for any member it did not actually resend.
             let Some(reservation) = next_reservation.checked_add(1) else {
-                counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "round_id_exhausted").increment(1);
+                socket.candidates.clear();
+                inc_reconcile_round(RoundMetricOutcome::RoundIdExhausted, 1);
                 continue;
             };
             *next_reservation = reservation;
-            reserve_round(expected, rounds_any, &instruments, reservation);
+            reserve_round(
+                expected,
+                day_generation,
+                rounds_any,
+                &socket.candidates,
+                reservation,
+            );
+            // Swap the pre-sized candidates Vec with the socket's recycled
+            // spare buffer so steady-state dispatches perform zero allocations.
+            let replacement = socket
+                .spare_candidates
+                .take()
+                .unwrap_or_else(|| Vec::with_capacity(RECONCILE_MAX_PER_SOCKET_PER_ROUND));
+            let instruments = std::mem::replace(&mut socket.candidates, replacement);
             let round = PlannedRound {
                 tx: socket.tx.clone(),
                 socket: u8::try_from(index).unwrap_or(u8::MAX),
@@ -1550,56 +1875,38 @@ fn finish_pass(
                 Ok(()) => {
                     socket.in_flight = Some(reservation);
                     summary.dispatched = summary.dispatched.saturating_add(1);
-                    counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "dispatched").increment(1);
+                    inc_reconcile_round(RoundMetricOutcome::Dispatched, 1);
                 }
                 Err(
-                    mpsc::error::TrySendError::Full(round)
-                    | mpsc::error::TrySendError::Closed(round),
+                    mpsc::error::TrySendError::Full(mut round)
+                    | mpsc::error::TrySendError::Closed(mut round),
                 ) => {
-                    // Not a spent round: the instruments get theirs back
-                    // and the socket keeps its spacing.
-                    refund_reservation(expected, &round.instruments, reservation);
-                    counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "queue_full").increment(1);
+                    // Not a spent round: the instruments get theirs back, the
+                    // buffer is recycled, and the socket keeps its spacing.
+                    refund_reservation(expected, day_generation, &round.instruments, reservation);
+                    round.instruments.clear();
+                    if socket.spare_candidates.is_none()
+                        && round.instruments.capacity() >= RECONCILE_MAX_PER_SOCKET_PER_ROUND
+                    {
+                        socket.spare_candidates = Some(round.instruments);
+                    }
+                    inc_reconcile_round(RoundMetricOutcome::QueueFull, 1);
                     continue;
                 }
             }
         } else {
+            socket.candidates.clear();
             // Shadow: spacing only, so the counter reads one decision per
             // socket per 120 s; no round is spent.
             socket.last_round_at = Some(now);
             summary.would_resubscribe = summary.would_resubscribe.saturating_add(1);
-            counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "would_resubscribe").increment(1);
+            inc_reconcile_round(RoundMetricOutcome::WouldResubscribe, 1);
         }
-        info!(
-            socket = index,
-            instruments = count,
-            auto_resubscribe = auto,
-            "subscribe reconcile: instruments subscribed over 120 s ago have sent nothing \
-             while the socket delivers others"
-        );
+        reports.record_socket_planned(index, count, auto);
     }
-    summary
+    (summary, reports)
 }
 
-/// Reports instruments that used their last round in one sweep, once each:
-/// the exhausted counter and one warn naming the first [`NAMED_IN_LOG`].
-/// Run by the one-go sweep's drop and by the chunked sweep's finish, after
-/// the finish's own logs. Nothing when none were exhausted.
-fn report_exhausted(acc: &SweepAcc, exhausted_named: &[SubscribeInstrument]) {
-    if acc.exhausted == 0 {
-        return;
-    }
-    let n = acc.exhausted;
-    counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "exhausted").increment(u64::from(n));
-    warn!(
-        code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-        source = "subscribe_reconcile_exhausted",
-        instruments = n,
-        first = %NamedInstruments(exhausted_named),
-        "subscribe reconcile: instruments still sent nothing after the last resend round - \
-         either they do not trade or the vendor is not serving them; not resent again today"
-    );
-}
 /// Empties the cell `entry` is cached in, if any, and clears its slot. Called
 /// under the book's lock wherever an entry's socket or record time changes or
 /// the entry leaves the expected set, so no cell ever serves a stale copy.
@@ -1622,13 +1929,14 @@ fn release_cell(cells: &mut [SlotCell], entry: &mut Expected) {
 fn mark_recovered(entry: &mut Expected) {
     if entry.rounds > 0 && !entry.recovered_reported {
         entry.recovered_reported = true;
-        counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "recovered").increment(1);
+        inc_reconcile_instrument(InstrumentMetricOutcome::Recovered, 1);
     }
 }
 
 /// Reserves one of the daily rounds for this unique queued operation.
 fn reserve_round(
     expected: &mut ExpectedMap,
+    day_generation: u64,
     rounds_any: &mut bool,
     instruments: &[SubscribeInstrument],
     reservation: u64,
@@ -1638,6 +1946,7 @@ fn reserve_round(
     *rounds_any = true;
     for instrument in instruments {
         if let Some(entry) = expected.get_mut(&key_of(instrument)) {
+            entry.sync_day(day_generation);
             entry.rounds = entry.rounds.saturating_add(1).min(RECONCILE_MAX_ROUNDS);
             entry.reserved_round = Some(reservation);
         }
@@ -1648,28 +1957,35 @@ fn reserve_round(
 /// verifies its IST day; forget/rebind/day-reset invalidate the identity.
 fn refund_reservation(
     expected: &mut ExpectedMap,
+    day_generation: u64,
     instruments: &[SubscribeInstrument],
     reservation: u64,
 ) {
     for instrument in instruments {
-        if let Some(entry) = expected.get_mut(&key_of(instrument))
-            && entry.reserved_round == Some(reservation)
-        {
-            entry.rounds = entry.rounds.saturating_sub(1);
-            entry.reserved_round = None;
+        if let Some(entry) = expected.get_mut(&key_of(instrument)) {
+            entry.sync_day(day_generation);
+            if entry.reserved_round == Some(reservation) {
+                entry.rounds = entry.rounds.saturating_sub(1);
+                entry.reserved_round = None;
+            }
         }
     }
 }
 
 /// Marks instruments as counted missing today; returns how many were new.
-fn count_missing_once(expected: &mut ExpectedMap, instruments: &[SubscribeInstrument]) -> u64 {
+fn count_missing_once(
+    expected: &mut ExpectedMap,
+    day_generation: u64,
+    instruments: &[SubscribeInstrument],
+) -> u64 {
     let mut fresh = 0u64;
     for instrument in instruments {
-        if let Some(entry) = expected.get_mut(&key_of(instrument))
-            && !entry.missing_counted
-        {
-            entry.missing_counted = true;
-            fresh = fresh.saturating_add(1);
+        if let Some(entry) = expected.get_mut(&key_of(instrument)) {
+            entry.sync_day(day_generation);
+            if !entry.missing_counted {
+                entry.missing_counted = true;
+                fresh = fresh.saturating_add(1);
+            }
         }
     }
     fresh
@@ -1897,8 +2213,8 @@ where
         oneshot::Sender<ResubscribeOutcome>,
     ) -> bool,
 {
-    let count_round = |outcome: &'static str| {
-        counter!(RECONCILE_ROUNDS_METRIC, "outcome" => outcome).increment(1);
+    let count_round = |outcome: RoundMetricOutcome| {
+        inc_reconcile_round(outcome, 1);
     };
     let mut half = UnsubscribeHalf::default();
     let mut work: Vec<Vec<SubscribeInstrument>> = vec![instruments];
@@ -1908,7 +2224,7 @@ where
         if half.halted || commands >= RECONCILE_MAX_UNSUBSCRIBE_COMMANDS {
             if !half.halted && !cap_reported {
                 cap_reported = true;
-                count_round("split_cap_reached");
+                count_round(RoundMetricOutcome::SplitCapReached);
             }
             half.untouched.extend(batch);
             continue;
@@ -1947,7 +2263,7 @@ where
                 if batch.len() == 1 {
                     half.not_held.extend(batch);
                 } else {
-                    count_round("unsubscribe_split");
+                    count_round(RoundMetricOutcome::UnsubscribeSplit);
                     let mut low = batch;
                     let high = low.split_off(low.len() / 2);
                     work.push(high);
@@ -1961,7 +2277,7 @@ where
                 half.untouched.extend(batch);
             }
             Some(None) => {
-                count_round("unsubscribe_unknown");
+                count_round(RoundMetricOutcome::UnsubscribeUnknown);
                 half.unknown.extend(batch);
             }
         }
@@ -1976,21 +2292,24 @@ where
 /// forgotten/recreated entry does not inherit a previous reservation refund.
 async fn execute_round_with_clock<C>(
     book: &SubscribeReconcile,
-    round: PlannedRound,
+    mut round: PlannedRound,
     clock: &mut C,
 ) -> RoundOutcome
 where
     C: FnMut() -> (u32, i64),
 {
-    execute_round_on_checked(
+    let work_instruments = round.instruments.clone();
+    let outcome = execute_round_on_checked(
         &round.tx,
-        round.instruments.clone(),
+        work_instruments,
         |refund| book.round_finished(&round, refund, Instant::now()),
         |instruments, kind, permit, ack| {
             book.send_round_change(&round, instruments, kind, permit, ack, clock)
         },
     )
-    .await
+    .await;
+    book.recycle_candidates(round.socket, std::mem::take(&mut round.instruments));
+    outcome
 }
 
 #[cfg(test)]
@@ -2024,8 +2343,8 @@ where
         oneshot::Sender<ResubscribeOutcome>,
     ) -> bool,
 {
-    let count_round = |outcome: &'static str| {
-        counter!(RECONCILE_ROUNDS_METRIC, "outcome" => outcome).increment(1);
+    let count_round = |outcome: RoundMetricOutcome| {
+        inc_reconcile_round(outcome, 1);
     };
     let half = unsubscribe_half(tx, instruments, &mut checked_send).await;
     if half.canceled
@@ -2033,19 +2352,19 @@ where
         && half.unknown.is_empty()
         && half.not_held.is_empty()
     {
-        count_round("canceled_stale");
+        count_round(RoundMetricOutcome::CanceledStale);
         finished(&half.untouched);
         return RoundOutcome::Canceled;
     }
     if half.unreachable && half.removed.is_empty() && half.unknown.is_empty() {
-        count_round("send_failed");
+        count_round(RoundMetricOutcome::SendFailed);
         let mut refund = half.untouched;
         refund.extend(half.not_held);
         finished(&refund);
         return RoundOutcome::SendFailed;
     }
     if half.halted && half.removed.is_empty() && half.unknown.is_empty() {
-        count_round("refused_halted_805");
+        count_round(RoundMetricOutcome::RefusedHalted805);
         let mut refund = half.untouched;
         refund.extend(half.not_held);
         finished(&refund);
@@ -2055,7 +2374,7 @@ where
     }
     let not_held_list = half.not_held;
     let not_held = not_held_list.len();
-    counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "not_held").increment(not_held as u64);
+    inc_reconcile_instrument(InstrumentMetricOutcome::NotHeld, not_held as u64);
     // Three subscribe phases, so a group that may need room nobody freed never
     // fails one that freed its own:
     // 1. `removed`: this round took them off, each freed its own slot, so they
@@ -2085,13 +2404,14 @@ where
             SubscribeEnd::Done => Vec::new(),
             SubscribeEnd::Remaining(remaining) | SubscribeEnd::Canceled(remaining) => remaining,
             SubscribeEnd::Unknown(mut unanswered) => {
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "resent")
-                    .increment(removed_len.saturating_sub(unanswered.len()) as u64);
+                inc_reconcile_instrument(
+                    InstrumentMetricOutcome::Resent,
+                    removed_len.saturating_sub(unanswered.len()) as u64,
+                );
                 // Nothing after phase one was tried: the not-held ones get their
                 // round back; the unknown ones may be off the socket, so they are
                 // reported with the unanswered ones.
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "unknown")
-                    .increment(unknown_len as u64);
+                inc_reconcile_instrument(InstrumentMetricOutcome::Unknown, unknown_len as u64);
                 unanswered.extend(half.unknown);
                 refund.extend(not_held_list);
                 finished(&refund);
@@ -2108,8 +2428,7 @@ where
             SubscribeEnd::Done => Vec::new(),
             SubscribeEnd::Remaining(remaining) | SubscribeEnd::Canceled(remaining) => {
                 uncertain_refused = true;
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "unknown")
-                    .increment(remaining.len() as u64);
+                inc_reconcile_instrument(InstrumentMetricOutcome::Unknown, remaining.len() as u64);
                 remaining
             }
             SubscribeEnd::Unknown(unanswered) => unanswered,
@@ -2136,13 +2455,12 @@ where
                 unplaced = remaining.len();
                 resent = resent.saturating_add(not_held.saturating_sub(unplaced));
                 refund.extend(remaining);
-                count_round("canceled_stale");
+                count_round(RoundMetricOutcome::CanceledStale);
             }
             SubscribeEnd::Remaining(remaining) => {
                 unplaced = remaining.len();
                 resent = resent.saturating_add(not_held.saturating_sub(unplaced));
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "unplaceable")
-                    .increment(unplaced as u64);
+                inc_reconcile_instrument(InstrumentMetricOutcome::Unplaceable, unplaced as u64);
                 warn!(
                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                     source = "subscribe_reconcile_unplaceable",
@@ -2153,7 +2471,8 @@ where
                 );
             }
             SubscribeEnd::Unknown(unanswered) => {
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "resent").increment(
+                inc_reconcile_instrument(
+                    InstrumentMetricOutcome::Resent,
                     resent.saturating_add(not_held.saturating_sub(unanswered.len())) as u64,
                 );
                 finished(&refund);
@@ -2161,7 +2480,7 @@ where
             }
         }
     }
-    counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "resent").increment(resent as u64);
+    inc_reconcile_instrument(InstrumentMetricOutcome::Resent, resent as u64);
     finished(&refund);
     if placement_canceled && resent == 0 && removed_len == 0 && unknown_len == 0 {
         RoundOutcome::Canceled
@@ -2178,16 +2497,16 @@ where
                  that lost others - they may be off the socket; the next sweep judges them again"
             );
         }
-        count_round("lost");
-        counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "lost").increment(lost.len() as u64);
+        count_round(RoundMetricOutcome::Lost);
+        inc_reconcile_instrument(InstrumentMetricOutcome::Lost, lost.len() as u64);
         RoundOutcome::Lost(lost)
     } else if !uncertain.is_empty() {
         if uncertain_refused {
-            count_round("subscribe_unknown");
+            count_round(RoundMetricOutcome::SubscribeUnknown);
         }
         RoundOutcome::Unknown(uncertain)
     } else {
-        count_round("resubscribed");
+        count_round(RoundMetricOutcome::Resubscribed);
         RoundOutcome::Resubscribed {
             resent,
             not_held,
@@ -2231,7 +2550,7 @@ where
     }
     for attempt in 0..RECONCILE_SUBSCRIBE_ATTEMPTS {
         if attempt > 0 {
-            counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "subscribe_retried").increment(1);
+            inc_reconcile_round(RoundMetricOutcome::SubscribeRetried, 1);
             tokio::time::sleep(Duration::from_secs(RECONCILE_SUBSCRIBE_RETRY_SECS)).await;
         }
         let reply = match dispatch_reconcile_checked(tx, &pending, kind, checked_send).await {
@@ -2249,9 +2568,8 @@ where
                 }
             }
             Some(None) => {
-                counter!(RECONCILE_ROUNDS_METRIC, "outcome" => "subscribe_unknown").increment(1);
-                counter!(RECONCILE_INSTRUMENTS_METRIC, "outcome" => "unknown")
-                    .increment(pending.len() as u64);
+                inc_reconcile_round(RoundMetricOutcome::SubscribeUnknown, 1);
+                inc_reconcile_instrument(InstrumentMetricOutcome::Unknown, pending.len() as u64);
                 return SubscribeEnd::Unknown(pending);
             }
             // Refused (over cap: another change filled the room) or not handed
@@ -2288,16 +2606,25 @@ impl SubscribeReconcile {
 
     /// Test-only blocking wrapper around `finish_chunked_inner`.
     pub(crate) fn finish_chunked_at(&self, secs_of_day_ist: u32, ist_day: i64) -> SweepSummary {
-        let mut guard = self.lock();
-        self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day)
+        let (summary, reports) = {
+            let mut guard = self.lock();
+            self.finish_chunked_inner(&mut guard, secs_of_day_ist, ist_day)
+        };
+        reports.emit();
+        summary
     }
 
     /// Test-only blocking abandon for a pending chunked sweep.
     pub(crate) fn abandon_chunked(&self) {
-        let mut inner = self.lock();
-        if let Some(acc) = inner.pending.take() {
-            report_exhausted(&acc, &inner.exhausted_named);
-        }
+        let reports = {
+            let mut inner = self.lock();
+            let mut reports = DeferredReports::default();
+            if let Some(acc) = inner.pending.take() {
+                reports.capture_exhausted(&acc, &inner.exhausted_named);
+            }
+            reports
+        };
+        reports.emit();
     }
 }
 
@@ -2389,7 +2716,10 @@ mod tests {
     }
 
     fn entry(book: &SubscribeReconcile, id: u64) -> Expected {
-        book.lock().expected[&(id, ExchangeSegment::NseFno)]
+        let inner = book.lock();
+        let mut e = inner.expected[&(id, ExchangeSegment::NseFno)];
+        e.sync_day(inner.day_generation);
+        e
     }
 
     #[test]
@@ -4301,7 +4631,11 @@ mod slot_cell_tests {
         for slot in [past, past + 1, u32::MAX] {
             let mut sweep = book.sweep_at(t0);
             sweep.note_at_slot(slot, &report(1, SilenceVerdict::Live));
-            assert_eq!(sweep.inner.sockets[0].delivering, 1, "slot {slot} probed");
+            assert_eq!(
+                sweep.inner.as_ref().expect("held").sockets[0].delivering,
+                1,
+                "slot {slot} probed"
+            );
             drop(sweep);
             assert_eq!(book.cached_cells(), 0, "slot {slot} caches nothing");
         }
@@ -4499,6 +4833,8 @@ mod slot_cell_tests {
             .expected
             .iter()
             .map(|(k, e)| {
+                let mut e = *e;
+                e.sync_day(inner.day_generation);
                 (
                     *k,
                     e.socket,
@@ -4676,7 +5012,7 @@ mod slot_cell_tests {
                     },
                 );
                 let slot = u32::try_from(id).unwrap_or(0);
-                if sb.inner.cells[id as usize].socket != CELL_EMPTY {
+                if sb.inner.as_ref().expect("held").cells[id as usize].socket != CELL_EMPTY {
                     hits += 1;
                 }
                 sa.note(&r);
@@ -5057,7 +5393,10 @@ mod slot_cell_tests {
     }
 
     fn entry_counted(book: &SubscribeReconcile, id: u64) -> bool {
-        book.lock().expected[&(id, ExchangeSegment::NseFno)].missing_counted
+        let inner = book.lock();
+        let mut e = inner.expected[&(id, ExchangeSegment::NseFno)];
+        e.sync_day(inner.day_generation);
+        e.missing_counted
     }
 
     /// A forget that removes nothing changes nothing, so it does not
@@ -5525,6 +5864,184 @@ mod slot_cell_tests {
                 Some(0.0),
                 "an abandon is no interrupt"
             );
+        });
+    }
+
+    #[test]
+    fn test_wave50_reconcile_lazy_day_rollover_and_deferred_reports() {
+        let (recorder, handle) = local_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let (book, mut rounds) = SubscribeReconcile::new(true);
+            let (tx_a, _rx_a) = socket();
+            let (tx_b, _rx_b) = socket();
+            let t0 = Instant::now();
+            book.record_subscribed_at(&tx_a, &[si(1), si(2), si(3)], t0);
+            book.record_subscribed_at(&tx_b, &[si(4)], t0);
+
+            // 1. Feed-silent report is deferred in stack-allocated DeferredReports
+            //    so warn! runs only after dropping MutexGuard<Inner>.
+            let mut at = t0 + delta();
+            assert!(book.begin_chunked_at(at));
+            {
+                let mut chunk = book.chunk().expect("pending"); // APPROVED: test
+                chunk.note_at_slot(2, &report(2, SilenceVerdict::NeverTicked));
+            }
+            let (summary_silent, reports_silent) = {
+                let mut guard = book.lock();
+                book.finish_chunked_inner(&mut guard, IN_SESSION, DAY)
+            };
+            assert_eq!(summary_silent.missing, 1);
+            assert_eq!(reports_silent.feed_silent_missing, Some(1));
+            assert_eq!(reports_silent.socket_reports_len, 0);
+            assert_eq!(reports_silent.exhausted_count, 0);
+            reports_silent.emit();
+
+            // 2. Socket-planned + silent-socket reports are deferred in socket order,
+            //    and auto-mode dispatches recycle the pre-sized candidates Vec via swap.
+            at += Duration::from_secs(30);
+            assert!(book.begin_chunked_at(at));
+            {
+                let mut chunk = book.chunk().expect("pending"); // APPROVED: test
+                chunk.note_at_slot(1, &report(1, SilenceVerdict::Live));
+                chunk.note_at_slot(2, &report(2, SilenceVerdict::NeverTicked));
+                chunk.note_at_slot(4, &report(4, SilenceVerdict::NeverTicked));
+            }
+            let (summary_plan, reports_plan) = {
+                let mut guard = book.lock();
+                book.finish_chunked_inner(&mut guard, IN_SESSION, DAY)
+            };
+            assert_eq!(summary_plan.dispatched, 1);
+            assert_eq!(reports_plan.feed_silent_missing, None);
+            assert_eq!(reports_plan.socket_reports_len, 2);
+            assert_eq!(
+                reports_plan.socket_reports[0],
+                SocketReport::Planned {
+                    socket: 0,
+                    instruments: 1,
+                    auto_resubscribe: true,
+                }
+            );
+            assert_eq!(
+                reports_plan.socket_reports[1],
+                SocketReport::Silent {
+                    socket: 1,
+                    missing: 1,
+                }
+            );
+            reports_plan.emit();
+
+            let r1 = rounds.try_recv().expect("round 1"); // APPROVED: test
+            let ptr1 = r1.instruments.as_ptr();
+            book.round_finished(&r1, &[], at);
+            book.recycle_candidates(r1.socket, r1.instruments);
+            assert_eq!(
+                book.lock().sockets[0]
+                    .spare_candidates
+                    .as_ref()
+                    .map(Vec::as_ptr),
+                Some(ptr1),
+                "recycled buffer returned to socket spare slot"
+            );
+
+            let sweep_on = |at: Instant, day: i64| {
+                let mut sweep = book.sweep_at(at);
+                sweep.note(&report(1, SilenceVerdict::Live));
+                sweep.note(&report(2, SilenceVerdict::NeverTicked));
+                sweep.finish_at(IN_SESSION, day)
+            };
+
+            // Round 2 swaps into spare (ptr1 becomes active candidates); round 3
+            // hands ptr1 back out with zero allocation.
+            at += delta();
+            let s2 = sweep_on(at, DAY);
+            assert_eq!(s2.dispatched, 1);
+            let r2 = rounds.try_recv().expect("round 2"); // APPROVED: test
+            book.round_finished(&r2, &[], at);
+            book.recycle_candidates(r2.socket, r2.instruments);
+
+            at += delta();
+            let s3 = sweep_on(at, DAY);
+            assert_eq!(s3.dispatched, 1);
+            let r3 = rounds.try_recv().expect("round 3"); // APPROVED: test
+            assert_eq!(
+                r3.instruments.as_ptr(),
+                ptr1,
+                "third dispatch reuses the recycled candidates Vec without reallocating"
+            );
+            book.round_finished(&r3, &[], at);
+            book.recycle_candidates(r3.socket, r3.instruments);
+
+            // 3. Exhausted instruments are captured into fixed stack storage and
+            //    emitted after unlock.
+            at += delta();
+            assert!(book.begin_chunked_at(at));
+            {
+                let mut chunk = book.chunk().expect("pending"); // APPROVED: test
+                chunk.note_at_slot(1, &report(1, SilenceVerdict::Live));
+                chunk.note_at_slot(2, &report(2, SilenceVerdict::NeverTicked));
+            }
+            let (summary_exh, reports_exh) = {
+                let mut guard = book.lock();
+                book.finish_chunked_inner(&mut guard, IN_SESSION, DAY)
+            };
+            assert_eq!(summary_exh.newly_exhausted, 1);
+            assert_eq!(reports_exh.exhausted_count, 1);
+            assert_eq!(reports_exh.exhausted_named_len, 1);
+            assert_eq!(reports_exh.exhausted_named[0], si(2));
+            reports_exh.emit();
+            assert!(
+                handle
+                    .render()
+                    .contains("tv_subscribe_reconcile_instruments_total{outcome=\"exhausted\"} 1")
+            );
+
+            // 4. Lazy O(1) day rollover bumps day_generation without walking
+            //    inner.expected, yet resets per-entry round/log state on next access.
+            let gen_before = book.lock().day_generation;
+            at += Duration::from_secs(30);
+            assert_eq!(book.try_begin_chunked_at(at), Some(true));
+            {
+                let TryChunk::Ready(mut chunk) = book.try_chunk() else {
+                    panic!("expected ready chunk");
+                };
+                // Only note si(1); leave si(2) untouched during rollover.
+                chunk.note_at_slot(1, &report(1, SilenceVerdict::Live));
+            }
+            let rollover = book
+                .try_finish_chunked_at(IN_SESSION, DAY + 1)
+                .expect("rollover finish"); // APPROVED: test
+            assert_eq!(rollover.dispatched, 0);
+            let logical = {
+                let inner = book.lock();
+                assert_eq!(inner.day_generation, gen_before + 1);
+                let raw = inner.expected[&key_of(&si(2))];
+                assert_eq!(
+                    raw.day_generation, gen_before,
+                    "untouched entry is not walked eagerly at rollover"
+                );
+                assert_eq!(raw.rounds, RECONCILE_MAX_ROUNDS);
+                let mut synced = raw;
+                synced.sync_day(inner.day_generation);
+                synced
+            };
+            assert_eq!(logical.rounds, 0);
+            assert!(!logical.missing_counted);
+            assert!(!logical.exhausted_reported);
+            assert!(!logical.recovered_reported);
+            assert!(logical.reserved_round.is_none());
+
+            // Next sweep on DAY + 1 lazily syncs si(2) and dispatches fresh round 1.
+            at += Duration::from_secs(30);
+            let next_day = sweep_on(at, DAY + 1);
+            assert_eq!(next_day.dispatched, 1);
+            {
+                let inner = book.lock();
+                let raw = inner.expected[&key_of(&si(2))];
+                assert_eq!(raw.day_generation, gen_before + 1);
+                assert_eq!(raw.rounds, 1);
+                assert!(raw.missing_counted);
+                assert!(!raw.exhausted_reported);
+            }
         });
     }
 }

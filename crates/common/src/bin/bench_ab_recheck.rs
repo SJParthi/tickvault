@@ -1651,4 +1651,97 @@ mod tests {
         assert!(write_change_estimate(&blocker_root, 0.01, -0.01, 0.02).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_wave50_exceeds_regression_threshold_and_normalized_cleared_estimate() {
+        // Exact threshold equality must NOT exceed (`>`, not `>=`).
+        assert!(!exceeds_regression_threshold(
+            &ChangeEstimate {
+                point: 0.10,
+                lower_bound: Some(0.05),
+                upper_bound: Some(0.15),
+            },
+            0.05,
+        ));
+        assert!(!exceeds_regression_threshold(
+            &ChangeEstimate {
+                point: 0.05,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            0.05,
+        ));
+        assert!(exceeds_regression_threshold(
+            &ChangeEstimate {
+                point: 0.10,
+                lower_bound: Some(0.0501),
+                upper_bound: Some(0.15),
+            },
+            0.05,
+        ));
+        assert!(exceeds_regression_threshold(
+            &ChangeEstimate {
+                point: 0.0501,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            0.05,
+        ));
+
+        // `normalized_cleared_estimate`: finite interior, negative point (-0.5 kills
+        // `delete -` on `.max(-1.0)`), below -1.0 clamping, inverted bounds, and non-finite.
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: 0.25,
+            lower_bound: Some(0.10),
+            upper_bound: Some(0.40),
+        });
+        assert!((p - 0.25).abs() < 1e-12);
+        assert!((lb - 0.10).abs() < 1e-12);
+        assert!((ub - 0.40).abs() < 1e-12);
+
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: -0.5,
+            lower_bound: None,
+            upper_bound: None,
+        });
+        assert!((p - (-0.5)).abs() < 1e-12);
+        assert!((lb - (-0.5)).abs() < 1e-12);
+        assert!((ub - (-0.5)).abs() < 1e-12);
+
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: -2.5,
+            lower_bound: Some(-3.0),
+            upper_bound: Some(0.2),
+        });
+        assert!((p - (-1.0)).abs() < 1e-12);
+        assert!((lb - (-1.0)).abs() < 1e-12);
+        assert!((ub - 0.2).abs() < 1e-12);
+
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: 0.05,
+            lower_bound: Some(0.2),
+            upper_bound: Some(0.4),
+        });
+        assert!((p - 0.2).abs() < 1e-12);
+        assert!((lb - 0.2).abs() < 1e-12);
+        assert!((ub - 0.4).abs() < 1e-12);
+
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: 0.5,
+            lower_bound: Some(0.2),
+            upper_bound: Some(0.1),
+        });
+        assert!((p - 0.2).abs() < 1e-12);
+        assert!((lb - 0.2).abs() < 1e-12);
+        assert!((ub - 0.2).abs() < 1e-12);
+
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: f64::INFINITY,
+            lower_bound: Some(f64::NAN),
+            upper_bound: Some(f64::NEG_INFINITY),
+        });
+        assert!(p.abs() < 1e-12);
+        assert!(lb.abs() < 1e-12);
+        assert!(ub.abs() < 1e-12);
+    }
 }

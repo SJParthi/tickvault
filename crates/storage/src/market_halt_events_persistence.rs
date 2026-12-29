@@ -129,10 +129,17 @@ pub async fn ensure_market_halt_events_table(questdb: &QuestDbConfig) -> bool {
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
     for stmt in market_halt_events_ddl_statements() {
         match client.get(&url).query(&[("query", &stmt)]).send().await {
-            Ok(r) if r.status().is_success() => {}
             Ok(r) => {
-                warn!(status = %r.status(), %stmt, "market_halt_events: DDL refused");
-                return false;
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(r).await {
+                    warn!(
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        %stmt,
+                        "market_halt_events: DDL refused"
+                    );
+                    return false;
+                }
             }
             Err(err) => {
                 warn!(?err, "market_halt_events: DDL request failed");
