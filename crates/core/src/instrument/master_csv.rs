@@ -237,6 +237,18 @@ impl MasterRow {
     pub fn is_nse_cash_equity(&self) -> bool {
         self.exch_id == "NSE" && self.segment == "E" && self.series == "EQ"
     }
+
+    /// NSE cash-equity trading ticker: `underlying_symbol` on Dhan's live
+    /// detailed master (where `symbol_name` holds the company name), or
+    /// `symbol_name` on minimal fixtures that omit `UNDERLYING_SYMBOL`. O(1).
+    #[must_use]
+    pub fn nse_equity_ticker(&self) -> &str {
+        if self.underlying_symbol.is_empty() {
+            self.symbol_name.as_str()
+        } else {
+            self.underlying_symbol.as_str()
+        }
+    }
 }
 
 /// Why a master CSV was rejected outright.
@@ -847,18 +859,74 @@ pub struct Constituent {
 /// a linear scan, so the build degenerates to Θ(n²) on a master with many
 /// colliding ISINs — minutes of CPU on the boot path, with no timeout above
 /// it. A `HashSet` makes both loops honestly linear.
+/// Whether `isin` is well formed with a valid ISO-6166 check digit (twelve
+/// ASCII characters: two uppercase letters first, letters expanded as 10..35,
+/// then Luhn double-add-double mod-10). Callers upper-case first. Pure, O(1).
+#[must_use]
+pub fn isin_check_digit_ok(isin: &str) -> bool {
+    let Ok(bytes) = <[u8; 12]>::try_from(isin.as_bytes()) else {
+        return false;
+    };
+    if !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_uppercase() {
+        return false;
+    }
+    let check = bytes[11];
+    if !check.is_ascii_digit() {
+        return false;
+    }
+    let mut sum = 0_u32;
+    let mut double = true;
+    let mut add = |digit: u32| {
+        let value = if double { digit * 2 } else { digit };
+        sum += if value >= 10 { value - 9 } else { value };
+        double = !double;
+    };
+    for &byte in bytes[..11].iter().rev() {
+        match byte {
+            b'0'..=b'9' => add(u32::from(byte - b'0')),
+            b'A'..=b'Z' => {
+                let value = u32::from(byte - b'A') + 10;
+                add(value % 10);
+                add(value / 10);
+            }
+            _ => return false,
+        }
+    }
+    (10 - sum % 10) % 10 == u32::from(check - b'0')
+}
+
 #[derive(Debug, Default)]
 pub struct IsinIndex {
     by_isin: HashMap<String, (u64, ExchangeSegment)>,
     /// ISINs seen on more than one NSE cash-equity row, excluded from lookup.
     pub ambiguous: std::collections::HashSet<String>,
+    /// Unambiguous NSE `EQ` trading symbol -> `(security_id, NseEquity, master_isin)`
+    /// for stock-split ISIN-rollover fallback (when the exchange assigns a new
+    /// ISIN in Dhan's master while NSE index CSVs still carry the old ISIN).
+    by_symbol: HashMap<String, (u64, ExchangeSegment, String)>,
+    /// NSE `EQ` trading symbols seen on conflicting rows, excluded from fallback.
+    pub ambiguous_symbols: std::collections::HashSet<String>,
+    /// ISINs present on NSE equity (`segment == "E"`) in a non-`EQ` series
+    /// (e.g. `BE`, `BZ`, `SM`, `ST`): never cross-matched onto an `EQ` symbol.
+    other_series_isins: std::collections::HashSet<String>,
 }
 
 impl IsinIndex {
-    /// O(1) average lookup.
+    /// O(1) average lookup by ISIN.
     #[must_use]
     pub fn get(&self, isin: &str) -> Option<(u64, ExchangeSegment)> {
         self.by_isin.get(isin).copied()
+    }
+
+    /// O(1) average lookup by normalized NSE `EQ` trading symbol for
+    /// `IsinNotInMaster` stock-split fallback. Returns `(security_id, segment,
+    /// master_isin)` only when the symbol maps to a single unambiguous NSE `EQ`
+    /// row with a non-zero `security_id` and non-empty `master_isin`.
+    #[must_use]
+    pub fn get_by_symbol(&self, symbol: &str) -> Option<(u64, ExchangeSegment, &str)> {
+        self.by_symbol
+            .get(symbol)
+            .map(|(id, seg, isin)| (*id, *seg, isin.as_str()))
     }
 
     /// True when this ISIN was EXCLUDED for matching more than one row.
@@ -869,6 +937,13 @@ impl IsinIndex {
     #[must_use]
     pub fn is_ambiguous(&self, isin: &str) -> bool {
         self.ambiguous.contains(isin)
+    }
+
+    /// True when `isin` exists in Dhan's master on an NSE equity row in a
+    /// non-`EQ` series (e.g. `BE`, `BZ`, `SM`, `ST`). O(1) average.
+    #[must_use]
+    pub fn is_in_other_series(&self, isin: &str) -> bool {
+        self.other_series_isins.contains(isin)
     }
 
     /// Number of resolvable ISINs.
@@ -885,50 +960,102 @@ impl IsinIndex {
     }
 }
 
-/// Builds the ISIN index from a parsed master, per §31.1 item 3.
+/// Builds the ISIN index (plus O(1) NSE `EQ` symbol fallback and non-`EQ`
+/// series exclusion tables) from a parsed master in a single linear pass, per
+/// §31.1 item 3 and the 2026-12-29 stock-split rollover fallback.
 ///
-/// Filters to NSE cash equity (all three conditions — see
+/// Filters primary lookups to NSE cash equity (all three conditions — see
 /// [`MasterRow::is_nse_cash_equity`]) and skips empty ISINs: a derivative row
 /// carries no ISIN, and an empty-string key would collide every one of them
 /// onto a single entry.
 ///
 /// # Complexity
 ///
-/// O(master rows) once — one hash probe per row, including the
-/// already-proven-ambiguous check (see [`IsinIndex`] on why that set is not a
-/// `Vec`). Every subsequent constituent lookup is O(1) average — this is the
-/// whole point of building an index rather than scanning the master per
-/// constituent, which would be O(constituents × master rows).
+/// O(master rows) once — bounded O(1) hash probes per row, including the
+/// already-proven-ambiguous checks (see [`IsinIndex`] on why those sets are
+/// not `Vec`s). Every subsequent constituent lookup is O(1) average.
 #[must_use]
 pub fn build_isin_index(master: &[MasterRow]) -> IsinIndex {
     let mut by_isin: HashMap<String, (u64, ExchangeSegment)> = HashMap::new();
     let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for row in master.iter().filter(|r| r.is_nse_cash_equity()) {
-        if row.isin.is_empty() {
+    let mut by_symbol: HashMap<String, (u64, ExchangeSegment, String)> = HashMap::new();
+    let mut ambiguous_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut other_series_isins: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
+    for row in master {
+        if row.exch_id != "NSE" || row.segment != "E" {
             continue;
         }
-        match by_isin.get(&row.isin) {
-            Some(&(existing_id, _)) if existing_id == row.security_id => {
-                // The identical row twice is a duplicate, not a conflict. The
-                // master has carried exact-duplicate lines before; treating
-                // that as ambiguity would reject healthy days.
+        if !row.is_nse_cash_equity() {
+            if !row.isin.is_empty() {
+                other_series_isins.insert(row.isin.clone());
+            }
+            continue;
+        }
+
+        if !row.isin.is_empty() {
+            match by_isin.get(&row.isin) {
+                Some(&(existing_id, _)) if existing_id == row.security_id => {
+                    // The identical row twice is a duplicate, not a conflict. The
+                    // master has carried exact-duplicate lines before; treating
+                    // that as ambiguity would reject healthy days.
+                }
+                Some(_) => {
+                    by_isin.remove(&row.isin);
+                    ambiguous.insert(row.isin.clone());
+                }
+                None => {
+                    if !ambiguous.contains(&row.isin) {
+                        by_isin.insert(
+                            row.isin.clone(),
+                            (row.security_id, ExchangeSegment::NseEquity),
+                        );
+                    }
+                }
+            }
+        }
+
+        let ticker = row.nse_equity_ticker().trim().to_uppercase();
+        if ticker.is_empty() || ambiguous_symbols.contains(&ticker) {
+            continue;
+        }
+        if row.security_id == 0 || row.isin.is_empty() {
+            // A malformed EQ row sharing a live ticker poisons symbol fallback
+            // unconditionally regardless of row order in the CSV.
+            by_symbol.remove(&ticker);
+            ambiguous_symbols.insert(ticker);
+            continue;
+        }
+        match by_symbol.get(&ticker) {
+            Some((existing_id, _, existing_isin))
+                if *existing_id == row.security_id && *existing_isin == row.isin =>
+            {
+                // Exact duplicate EQ line: keep.
             }
             Some(_) => {
-                by_isin.remove(&row.isin);
-                ambiguous.insert(row.isin.clone());
+                by_symbol.remove(&ticker);
+                ambiguous_symbols.insert(ticker);
             }
             None => {
-                if ambiguous.contains(&row.isin) {
-                    continue;
-                }
-                by_isin.insert(
-                    row.isin.clone(),
-                    (row.security_id, ExchangeSegment::NseEquity),
+                by_symbol.insert(
+                    ticker,
+                    (
+                        row.security_id,
+                        ExchangeSegment::NseEquity,
+                        row.isin.clone(),
+                    ),
                 );
             }
         }
     }
-    IsinIndex { by_isin, ambiguous }
+    IsinIndex {
+        by_isin,
+        ambiguous,
+        by_symbol,
+        ambiguous_symbols,
+        other_series_isins,
+    }
 }
 
 /// Why a single constituent failed to resolve. Every one is NAMED, never a
@@ -966,6 +1093,25 @@ pub struct ResolvedConstituent {
     pub isin: String,
     pub security_id: u64,
     pub exchange_segment: ExchangeSegment,
+    /// `true` when matched by primary ISIN; `false` when matched via the
+    /// NSE `EQ` symbol fallback after `IsinNotInMaster` (e.g. stock-split day).
+    pub via_isin: bool,
+}
+
+/// Audit record of a constituent whose listed ISIN was absent from Dhan's
+/// master (e.g. stock-split ISIN rollover: KMEW 6 Nov, BOSCHLTD 23 Dec,
+/// STYLAMIND 8 Jan) and that resolved unambiguously by symbol in NSE series
+/// `EQ`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolFallback {
+    pub index_name: String,
+    pub symbol: String,
+    /// Old ISIN carried by the NSE index CSV.
+    pub listed_isin: String,
+    /// Live new ISIN carried by Dhan's NSE `EQ` master row.
+    pub master_isin: String,
+    pub security_id: u64,
+    pub exchange_segment: ExchangeSegment,
 }
 
 /// The outcome of a full join.
@@ -975,6 +1121,9 @@ pub struct JoinOutcome {
     pub resolved: Vec<ResolvedConstituent>,
     /// Every failure, named. Never summarised away.
     pub unresolved: Vec<Unresolved>,
+    /// Constituents resolved via the NSE `EQ` symbol fallback after
+    /// `IsinNotInMaster` (logged and recorded for auditability).
+    pub symbol_fallbacks: Vec<SymbolFallback>,
 }
 
 impl JoinOutcome {
@@ -1004,34 +1153,31 @@ pub const NSE_MEMBERSHIP_TOLERANCE: f64 = 0.02;
 
 /// Joins index constituents to master instruments. §31.1 items 1–6.
 ///
-/// ISIN is the only key. The symbol never produces a hit and never rejects
-/// one here; the app compares it afterwards and reports a difference by name
-/// (`coverage_names`). Symbol-alone is banned as a key: tickers are reused
-/// and renamed, so a symbol join can map to a different company's `security_id`
-/// and look completely healthy doing it.
-///
-/// CORRECTED 2026-12-24: this said the symbol is a cross-check that can reject
-/// a hit. It never was: the symbol is copied from the index list and compared
-/// with nothing, so after a ticker change a resolved row can carry the old
-/// ticker beside the right id. The contract attach covers that with the
-/// master's own F&O tickers (`add_master_tickers` in the app's
-/// `symbol_map_fallback`).
+/// Primary key is ISIN. When a constituent carries a valid ISO-6166 ISIN that
+/// is absent from Dhan's master (neither in `EQ` nor in another NSE equity
+/// series like `BE`/`BZ`/`SM`/`ST` and not ambiguous — the stock-split ex-date
+/// shape where Dhan already carries the new ISIN while NSE index CSVs carry
+/// the old ISIN), falls back to matching the share unambiguously by normalized
+/// symbol in NSE series `EQ`, stamps `via_isin = false`, carries the master's
+/// live ISIN on `ResolvedConstituent`, and appends a [`SymbolFallback`] audit
+/// record so the caller logs and persists the fallback.
 ///
 /// Dedup is on the I-P1-11 composite `(security_id, exchange_segment)` WITHIN
 /// an index — the same security legitimately appears in many indices, and
 /// collapsing across indices would destroy the membership data this exists to
-/// produce.
+/// produce. If a primary ISIN row arrives later in the same index for a key
+/// previously resolved via fallback, the resolved row upgrades to `via_isin =
+/// true` and its fallback audit record is removed so primary ISIN always wins.
 ///
 /// # Complexity
 ///
-/// O(constituents) — per constituent: one O(1) index lookup, one O(1)
-/// dedup-set probe, and (on a miss only) one O(1) ambiguous-set probe. Two
-/// `String` allocations per constituent for the uppercased key and symbol.
+/// O(constituents) — bounded O(1) hash probes per constituent.
 #[must_use]
 pub fn join_constituents(constituents: &[Constituent], index: &IsinIndex) -> JoinOutcome {
     let mut out = JoinOutcome::default();
-    let mut seen: std::collections::HashSet<(String, u64, ExchangeSegment)> =
-        std::collections::HashSet::new();
+    let mut seen: HashMap<(String, u64, ExchangeSegment), (usize, Option<usize>)> =
+        HashMap::with_capacity(constituents.len());
+    let mut fallback_slots: Vec<Option<SymbolFallback>> = Vec::new();
 
     for c in constituents {
         let isin = c.isin.trim().to_uppercase();
@@ -1046,32 +1192,75 @@ pub fn join_constituents(constituents: &[Constituent], index: &IsinIndex) -> Joi
             });
             continue;
         }
-        let Some((security_id, segment)) = index.get(&isin) else {
-            let reason = if index.is_ambiguous(&isin) {
-                UnresolvedReason::AmbiguousIsin
+        let (security_id, segment, resolved_isin, via_isin, fallback_listed_isin) =
+            if let Some((security_id, segment)) = index.get(&isin) {
+                (security_id, segment, isin, true, None)
+            } else if index.is_ambiguous(&isin) {
+                out.unresolved.push(Unresolved {
+                    index_name: c.index_name.clone(),
+                    symbol,
+                    isin,
+                    reason: UnresolvedReason::AmbiguousIsin,
+                });
+                continue;
+            } else if !symbol.is_empty()
+                && isin_check_digit_ok(&isin)
+                && !index.is_in_other_series(&isin)
+                && let Some((security_id, segment, master_isin)) = index.get_by_symbol(&symbol)
+                && !index.is_ambiguous(master_isin)
+            {
+                (
+                    security_id,
+                    segment,
+                    master_isin.to_owned(),
+                    false,
+                    Some(isin),
+                )
             } else {
-                UnresolvedReason::IsinNotInMaster
+                out.unresolved.push(Unresolved {
+                    index_name: c.index_name.clone(),
+                    symbol,
+                    isin,
+                    reason: UnresolvedReason::IsinNotInMaster,
+                });
+                continue;
             };
-            out.unresolved.push(Unresolved {
-                index_name: c.index_name.clone(),
-                symbol,
-                isin,
-                reason,
-            });
-            continue;
-        };
-        // I-P1-11 dedup, scoped to the index. Cheap probe before the push.
-        if !seen.insert((c.index_name.clone(), security_id, segment)) {
+
+        // I-P1-11 dedup, scoped to the index. Primary ISIN always wins in O(1)
+        // over an earlier fallback row for the same `(index_name, security_id, segment)`.
+        let key = (c.index_name.clone(), security_id, segment);
+        if let Some(&mut (existing_idx, ref mut fallback_slot)) = seen.get_mut(&key) {
+            if via_isin && let Some(slot) = fallback_slot.take() {
+                out.resolved[existing_idx].via_isin = true;
+                out.resolved[existing_idx].isin = resolved_isin;
+                fallback_slots[slot] = None;
+            }
             continue;
         }
+        let fallback_slot = fallback_listed_isin.map(|listed_isin| {
+            let slot = fallback_slots.len();
+            fallback_slots.push(Some(SymbolFallback {
+                index_name: c.index_name.clone(),
+                symbol: symbol.clone(),
+                listed_isin,
+                master_isin: resolved_isin.clone(),
+                security_id,
+                exchange_segment: segment,
+            }));
+            slot
+        });
+        let idx = out.resolved.len();
+        seen.insert(key, (idx, fallback_slot));
         out.resolved.push(ResolvedConstituent {
             index_name: c.index_name.clone(),
             symbol,
-            isin,
+            isin: resolved_isin,
             security_id,
             exchange_segment: segment,
+            via_isin,
         });
     }
+    out.symbol_fallbacks = fallback_slots.into_iter().flatten().collect();
     out
 }
 
@@ -2025,6 +2214,7 @@ mod tests {
                 isin: format!("INE{i:09}"),
                 security_id: i,
                 exchange_segment: ExchangeSegment::NseEquity,
+                via_isin: true,
             });
         }
         for i in 0..5u64 {
@@ -2062,6 +2252,317 @@ mod tests {
         assert!(
             NSE_MEMBERSHIP_TOLERANCE > MAX_BAD_ROW_FRACTION,
             "the membership tolerance must stay looser than the parse tolerance"
+        );
+    }
+
+    #[test]
+    fn test_isin_check_digit_ok_validates_iso_6166() {
+        // Real NSE & international ISINs: RELIANCE, HDFCBANK, BOSCHLTD, STYLAMIND,
+        // Apple (digit at index 2), and doubled-5->10 boundary (`INE002A01059`).
+        assert!(isin_check_digit_ok("INE002A01018"));
+        assert!(isin_check_digit_ok("INE040A01034"));
+        assert!(isin_check_digit_ok("INE323A01026"));
+        assert!(isin_check_digit_ok("INE239C01020"));
+        assert!(isin_check_digit_ok("US0378331005"));
+        assert!(isin_check_digit_ok("INE002A01059"));
+        // Valid-Luhn bad-shape inputs kill every length/prefix mutant cleanly:
+        assert!(!isin_check_digit_ok("INE002A0100")); // len 11, valid Luhn
+        assert!(!isin_check_digit_ok("INE002A010182")); // len 13, valid Luhn
+        assert!(!isin_check_digit_ok("1NE002A01017")); // bad byte 0, valid Luhn
+        assert!(!isin_check_digit_ok("I1E002A01016")); // bad byte 1, valid Luhn
+        // Invalid check digit, lowercase, non-digit check, garbage, empty.
+        assert!(!isin_check_digit_ok("INE002A01019"));
+        assert!(!isin_check_digit_ok("ine002a01018"));
+        assert!(!isin_check_digit_ok("INE002A0101X"));
+        assert!(!isin_check_digit_ok("INE002-01018"));
+        assert!(!isin_check_digit_ok(""));
+    }
+
+    #[test]
+    fn test_nse_equity_ticker_prefers_underlying_symbol_over_company_name() {
+        let mut live = row(2181, "INE323A01034", "BOSCH LIMITED");
+        live.underlying_symbol = "BOSCHLTD".to_owned();
+        assert_eq!(live.nse_equity_ticker(), "BOSCHLTD");
+
+        let legacy = row(2181, "INE323A01034", "BOSCHLTD");
+        assert_eq!(legacy.nse_equity_ticker(), "BOSCHLTD");
+    }
+
+    #[test]
+    fn test_get_by_symbol_and_is_in_other_series_index_nse_eq_unambiguously() {
+        let mut styla = row(18_942, "INE239C01038", "STYLAM INDUSTRIES LTD");
+        styla.underlying_symbol = "STYLAMIND".to_owned();
+        // Exact duplicate line is tolerated, not ambiguous.
+        let styla_dup = styla.clone();
+        // Conflicting symbol across 3 rows: ambiguity MUST stay sticky on the 3rd row.
+        let conflict_a = row(101, "INE002A01018", "CONFLICT");
+        let conflict_b = row(102, "INE040A01034", "CONFLICT");
+        let conflict_c = row(103, "INE239C01020", "CONFLICT");
+        // Partial conflicts (same id + different isin, OR different id + same isin) MUST poison.
+        let same_id_a = row(401, "INE323A01026", "SAMEID");
+        let same_id_b = row(401, "INE323A01034", "SAMEID");
+        let same_isin_a = row(402, "INE777A01010", "SAMEISIN");
+        let same_isin_b = row(403, "INE777A01010", "SAMEISIN");
+        // Malformed EQ rows poison regardless of CSV order AND when standalone:
+        let zero_after_a = row(201, "INE002A01018", "ZEROPOISON");
+        let zero_after_b = row(0, "INE002A01018", "ZEROPOISON");
+        let zero_before_a = row(0, "INE002A01018", "ZEROFIRST");
+        let zero_before_b = row(203, "INE002A01018", "ZEROFIRST");
+        let empty_isin_before_a = row(204, "", "EMPTYISINFIRST");
+        let empty_isin_before_b = row(205, "INE002A01018", "EMPTYISINFIRST");
+        let only_zero = row(0, "INE002A01018", "ONLYZERO");
+        let only_empty_isin = row(206, "", "NOISIN");
+        let empty_ticker = row(207, "INE002A01018", "");
+        // Non-EQ NSE equity rows: with ISIN -> other_series_isins; empty ISIN -> ignored.
+        let mut be_row = row(301, "INE040A01034", "INBEONLY");
+        be_row.series = "BE".to_owned();
+        let mut be_empty_isin = row(302, "", "INBENOISIN");
+        be_empty_isin.series = "BE".to_owned();
+        // BSE segment E and NSE segment D rows with unique ISINs must be skipped completely.
+        let mut bse_eq = row(500_325, "INE555A01011", "BSEONLY");
+        bse_eq.exch_id = "BSE".to_owned();
+        let mut nse_fo = row(600_001, "INE666A01015", "NSEFOONLY");
+        nse_fo.segment = "D".to_owned();
+
+        let idx = build_isin_index(&[
+            styla,
+            styla_dup,
+            conflict_a,
+            conflict_b,
+            conflict_c,
+            same_id_a,
+            same_id_b,
+            same_isin_a,
+            same_isin_b,
+            zero_after_a,
+            zero_after_b,
+            zero_before_a,
+            zero_before_b,
+            empty_isin_before_a,
+            empty_isin_before_b,
+            only_zero,
+            only_empty_isin,
+            empty_ticker,
+            be_row,
+            be_empty_isin,
+            bse_eq,
+            nse_fo,
+        ]);
+
+        assert_eq!(
+            idx.get_by_symbol("STYLAMIND"),
+            Some((18_942, ExchangeSegment::NseEquity, "INE239C01038"))
+        );
+        for poisoned in [
+            "CONFLICT",
+            "SAMEID",
+            "SAMEISIN",
+            "ZEROPOISON",
+            "ZEROFIRST",
+            "EMPTYISINFIRST",
+            "ONLYZERO",
+            "NOISIN",
+        ] {
+            assert_eq!(
+                idx.get_by_symbol(poisoned),
+                None,
+                "{poisoned} must be excluded from symbol fallback"
+            );
+            assert!(
+                idx.ambiguous_symbols.contains(poisoned),
+                "{poisoned} must be recorded in ambiguous_symbols"
+            );
+        }
+        assert_eq!(idx.get_by_symbol(""), None);
+        assert_eq!(idx.get_by_symbol("INBEONLY"), None);
+        assert_eq!(idx.get_by_symbol("BSEONLY"), None);
+        assert_eq!(idx.get_by_symbol("NSEFOONLY"), None);
+        assert!(idx.is_in_other_series("INE040A01034"));
+        assert!(!idx.is_in_other_series(""));
+        assert!(!idx.is_in_other_series("INE239C01038"));
+        assert!(!idx.is_in_other_series("INE555A01011"));
+        assert!(!idx.is_in_other_series("INE666A01015"));
+    }
+
+    #[test]
+    fn test_regression_stock_split_isin_not_in_master_resolves_via_nse_eq_symbol_and_guards_all_rejects()
+     {
+        // Real stock-split shape (KMEW 6 Nov, BOSCHLTD 23 Dec, STYLAMIND 8 Jan):
+        // Dhan's detailed master already carries the NEW ISIN with ticker in
+        // UNDERLYING_SYMBOL and company name in SYMBOL_NAME; NSE index CSVs
+        // still carry the OLD valid ISO-6166 ISIN.
+        let mut bosch_master = row(2181, "INE323A01034", "BOSCH LIMITED");
+        bosch_master.underlying_symbol = "BOSCHLTD".to_owned();
+        let mut styla_master = row(18_942, "INE239C01038", "STYLAM INDUSTRIES LTD");
+        styla_master.underlying_symbol = "STYLAMIND".to_owned();
+        // Stock whose old ISIN lives in NSE series BE while an EQ row shares the name:
+        // must NOT cross-match onto EQ.
+        let eq_twin = row(701, "INE002A01018", "TWIN");
+        let mut be_twin = row(702, "INE040A01034", "TWIN");
+        be_twin.series = "BE".to_owned();
+        // Ambiguous symbol: two NSE EQ rows for DUPNAME.
+        let dup_a = row(801, "INE101A01026", "DUPNAME");
+        let dup_b = row(802, "INE917I01010", "DUPNAME");
+        // Master row whose own ISIN is ambiguous across two rows:
+        let amb_isin_1 = row(901, "INE009A01021", "AMBSYM1");
+        let amb_isin_2 = row(902, "INE009A01021", "AMBSYM2");
+
+        let index = build_isin_index(&[
+            bosch_master,
+            styla_master,
+            eq_twin,
+            be_twin,
+            dup_a,
+            dup_b,
+            amb_isin_1,
+            amb_isin_2,
+        ]);
+
+        let out = join_constituents(
+            &[
+                // 1) Stock-split rollover across two indices -> resolves via EQ symbol fallback!
+                con("Nifty Total Market", "boschltd", "INE323A01026"),
+                con("Nifty Next 50", "BOSCHLTD", "INE323A01026"),
+                // Duplicate old-ISIN row in same index -> deduped cleanly, 1 fallback record per index.
+                con("Nifty Next 50", "BOSCHLTD", "INE323A01026"),
+                // 2) STYLAMIND in a second index (Microcap 250) BEFORE NTM upgrades, so upgrading
+                // NTM MUST remove ONLY NTM's fallback record and leave Microcap 250 untouched.
+                con("Nifty Microcap 250", "STYLAMIND", "INE239C01020"),
+                // 3) STYLAMIND split (Fri 8 Jan 2027) -> old ISIN first, then new ISIN in same index:
+                // primary ISIN MUST win in O(1) and upgrade via_isin to true!
+                con("Nifty Total Market", "STYLAMIND", "INE239C01020"),
+                con("Nifty Total Market", "STYLAMIND", "INE239C01038"),
+                // Duplicate primary-ISIN row after upgrade -> stays via_isin=true with no panic.
+                con("Nifty Total Market", "STYLAMIND", "INE239C01038"),
+                // 4) Invalid ISO-6166 check digit (typo) -> MUST stay IsinNotInMaster!
+                con("Nifty Total Market", "BOSCHLTD", "INE323A01027"),
+                // 5) Empty ISIN -> MUST stay NoIsin!
+                con("Nifty Total Market", "BOSCHLTD", ""),
+                // 6) Constituent ISIN present in NSE BE series -> MUST stay IsinNotInMaster!
+                con("Nifty Total Market", "TWIN", "INE040A01034"),
+                // 7) Ambiguous symbol in NSE EQ -> MUST stay IsinNotInMaster!
+                con("Nifty Total Market", "DUPNAME", "INE323A01026"),
+                // 8) Ambiguous constituent ISIN -> MUST stay AmbiguousIsin!
+                con("Nifty Total Market", "AMBSYM1", "INE009A01021"),
+                // 9) Candidate EQ row's own master ISIN is ambiguous -> MUST stay IsinNotInMaster!
+                con("Nifty Total Market", "AMBSYM1", "INE323A01026"),
+                // 10) Blank symbol -> MUST stay IsinNotInMaster!
+                con("Nifty Total Market", "   ", "INE323A01026"),
+            ],
+            &index,
+        );
+
+        // Resolved rows: BOSCHLTD (NTM, Next 50), STYLAMIND (Microcap 250 via_isin=false, NTM upgraded via_isin=true).
+        assert_eq!(out.resolved.len(), 4, "resolved={:?}", out.resolved);
+        assert!(
+            out.resolved
+                .iter()
+                .any(|r| r.index_name == "Nifty Total Market"
+                    && r.symbol == "BOSCHLTD"
+                    && r.isin == "INE323A01034"
+                    && r.security_id == 2181
+                    && !r.via_isin)
+        );
+        assert!(out.resolved.iter().any(|r| r.index_name == "Nifty Next 50"
+            && r.symbol == "BOSCHLTD"
+            && r.isin == "INE323A01034"
+            && r.security_id == 2181
+            && !r.via_isin));
+        assert!(
+            out.resolved
+                .iter()
+                .any(|r| r.index_name == "Nifty Total Market"
+                    && r.symbol == "STYLAMIND"
+                    && r.isin == "INE239C01038"
+                    && r.security_id == 18_942
+                    && r.via_isin)
+        );
+        assert!(
+            out.resolved
+                .iter()
+                .any(|r| r.index_name == "Nifty Microcap 250"
+                    && r.symbol == "STYLAMIND"
+                    && r.isin == "INE239C01038"
+                    && r.security_id == 18_942
+                    && !r.via_isin)
+        );
+
+        // Exact fallback audit membership: BOSCHLTD (NTM + Next 50) and STYLAMIND (Microcap 250 only;
+        // STYLAMIND NTM was upgraded to primary ISIN so its fallback record was removed).
+        let fb_keys: Vec<(&str, &str, &str, &str, u64)> = out
+            .symbol_fallbacks
+            .iter()
+            .map(|f| {
+                (
+                    f.index_name.as_str(),
+                    f.symbol.as_str(),
+                    f.listed_isin.as_str(),
+                    f.master_isin.as_str(),
+                    f.security_id,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fb_keys,
+            vec![
+                (
+                    "Nifty Total Market",
+                    "BOSCHLTD",
+                    "INE323A01026",
+                    "INE323A01034",
+                    2181,
+                ),
+                (
+                    "Nifty Next 50",
+                    "BOSCHLTD",
+                    "INE323A01026",
+                    "INE323A01034",
+                    2181,
+                ),
+                (
+                    "Nifty Microcap 250",
+                    "STYLAMIND",
+                    "INE239C01020",
+                    "INE239C01038",
+                    18_942,
+                ),
+            ]
+        );
+
+        // All 7 reject shapes stay unresolved with their exact reason.
+        assert_eq!(out.unresolved.len(), 7, "unresolved={:?}", out.unresolved);
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.isin == "INE323A01027" && u.reason == UnresolvedReason::IsinNotInMaster)
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.isin.is_empty() && u.reason == UnresolvedReason::NoIsin)
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.symbol == "TWIN" && u.reason == UnresolvedReason::IsinNotInMaster)
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.symbol == "DUPNAME" && u.reason == UnresolvedReason::IsinNotInMaster)
+        );
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.symbol == "AMBSYM1" && u.reason == UnresolvedReason::AmbiguousIsin)
+        );
+        assert!(out.unresolved.iter().any(|u| u.symbol == "AMBSYM1"
+            && u.isin == "INE323A01026"
+            && u.reason == UnresolvedReason::IsinNotInMaster));
+        assert!(
+            out.unresolved
+                .iter()
+                .any(|u| u.symbol.is_empty() && u.reason == UnresolvedReason::IsinNotInMaster)
         );
     }
 }

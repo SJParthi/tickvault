@@ -234,43 +234,7 @@ pub fn judge_lists<'a>(
         .collect()
 }
 
-/// Whether `isin` is well formed with a right check digit (ISO 6166: twelve
-/// characters, two letters first, letters read as 10 to 35, then the mod-10
-/// double-add-double sum). Case is not forgiven: callers upper-case first.
-/// Pure, a fixed twelve characters.
-#[must_use]
-pub fn isin_check_digit_ok(isin: &str) -> bool {
-    let bytes = isin.as_bytes();
-    if bytes.len() != 12 || !bytes.iter().take(2).all(u8::is_ascii_uppercase) {
-        return false;
-    }
-    let Some((check, body)) = bytes.split_last() else {
-        return false;
-    };
-    if !check.is_ascii_digit() {
-        return false;
-    }
-    let mut sum = 0_u32;
-    // The digit next to the check digit is doubled, then every other one.
-    let mut double = true;
-    let mut add = |digit: u32| {
-        let value = if double { digit * 2 } else { digit };
-        sum += value / 10 + value % 10;
-        double = !double;
-    };
-    for byte in body.iter().rev() {
-        match byte {
-            b'0'..=b'9' => add(u32::from(byte - b'0')),
-            b'A'..=b'Z' => {
-                let value = u32::from(byte - b'A') + 10;
-                add(value % 10);
-                add(value / 10);
-            }
-            _ => return false,
-        }
-    }
-    (10 - sum % 10) % 10 == u32::from(check - b'0')
-}
+pub use tickvault_core::instrument::master_csv::isin_check_digit_ok;
 
 /// What the Dhan file says about stocks, borrowed from its rows.
 #[derive(Default)]

@@ -165,6 +165,7 @@ mod tests {
             isin: format!("ISIN{id}"),
             security_id: id,
             exchange_segment: ExchangeSegment::NseEquity,
+            via_isin: true,
         };
         let rows = [
             row("A", "", 7),
