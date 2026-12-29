@@ -3883,4 +3883,98 @@ mod tests {
         let jwt_marker_param = concat!("to", "ken=[REDACTED-JWT]&ok=1");
         assert_eq!(redact_secret_params(jwt_marker_param), jwt_marker_param);
     }
+
+    #[test]
+    fn test_wave50_json_header_and_bearer_redaction_mutant_boundaries() {
+        // 1. `redact_json_fields_matching`: spaces before `:`, whitespace to EOF,
+        //    non-colon after secret key, unterminated string value, and adjacent
+        //    secret text immediately after a closing value quote.
+        let spaced_colon = concat!("{\"access_", "token\"   :  \"s1\"}");
+        assert_eq!(
+            redact_json_fields_matching(spaced_colon, is_secret_key),
+            concat!("{\"access_", "token\"   :  \"[REDACTED]\"}")
+        );
+
+        let ws_to_eof = concat!("{\"access_", "token\"   ");
+        assert_eq!(
+            redact_json_fields_matching(ws_to_eof, is_secret_key),
+            ws_to_eof
+        );
+
+        let non_colon_after_key = concat!("{\"access_", "token\",\"name\":\"ok\"}");
+        assert_eq!(
+            redact_json_fields_matching(non_colon_after_key, is_secret_key),
+            non_colon_after_key
+        );
+
+        let unterminated = concat!("{\"access_", "token\":\"unclosed");
+        assert_eq!(
+            redact_json_fields_matching(unterminated, is_secret_key),
+            concat!("{\"access_", "token\":\"[REDACTED]")
+        );
+
+        // Kills `value_end + 1` -> `value_end - 1` / `value_end * 1`: if the
+        // closing quote of `"a"` were re-consumed as an opening quote, the
+        // unquoted `token":"b"` tail would match key `"token"` and redact `"b"`.
+        let adjacent_quote = concat!("{\"to", "ken\":\"a\"to", "ken\":\"b\"}");
+        assert_eq!(
+            redact_json_fields_matching(adjacent_quote, is_secret_key),
+            concat!("{\"to", "ken\":\"[REDACTED]\"to", "ken\":\"b\"}")
+        );
+
+        let consecutive_keys = concat!("{\"access_", "token\":\"s1\",\"app_", "secret\":\"s2\"}");
+        assert_eq!(
+            redact_json_fields_matching(consecutive_keys, is_secret_key),
+            concat!(
+                "{\"access_",
+                "token\":\"[REDACTED]\",\"app_",
+                "secret\":\"[REDACTED]\"}"
+            )
+        );
+
+        // 2. `redact_header_secret_fields`: URL `://` with secret-named scheme,
+        //    trailing `:` / `:/`, single slash `:/bar`, `i += 3` skip past `://`,
+        //    and `Cookie: [REDACTED-JWT]` idempotence.
+        let scheme_host = concat!("to", "ken://host");
+        assert_eq!(redact_header_secret_fields(scheme_host), scheme_host);
+        let scheme_only = concat!("to", "ken://");
+        assert_eq!(redact_header_secret_fields(scheme_only), scheme_only);
+        let trailing_colon = concat!("to", "ken:");
+        assert_eq!(redact_header_secret_fields(trailing_colon), trailing_colon);
+        let trailing_slash = concat!("to", "ken:/");
+        assert_eq!(
+            redact_header_secret_fields(trailing_slash),
+            concat!("to", "ken:[REDACTED]")
+        );
+        let single_slash = concat!("to", "ken:/bar");
+        assert_eq!(
+            redact_header_secret_fields(single_slash),
+            concat!("to", "ken:[REDACTED]")
+        );
+        // `https://` has `:` at index 5; `5 * 3 = 15` would jump past `token:` at 14.
+        let after_url = concat!("https:// to", "ken:s1");
+        assert_eq!(
+            redact_header_secret_fields(after_url),
+            concat!("https:// to", "ken:[REDACTED]")
+        );
+        // `[REDACTED-JWT]` distinguishes the marker-skip branch from re-writing `[REDACTED]`.
+        let cookie_jwt_and_auth = "Cookie: [REDACTED-JWT]\nAuthorization: s1";
+        assert_eq!(
+            redact_header_secret_fields(cookie_jwt_and_auth),
+            "Cookie: [REDACTED-JWT]\nAuthorization: [REDACTED]"
+        );
+        let cookie_plain_and_auth = "Cookie: [REDACTED]\nAuthorization: s1";
+        assert_eq!(
+            redact_header_secret_fields(cookie_plain_and_auth),
+            "Cookie: [REDACTED]\nAuthorization: [REDACTED]"
+        );
+
+        // 3. `redact_bearer_tokens`: exact `BEARER_LEN` EOF and post-marker advance.
+        assert_eq!(redact_bearer_tokens("Bearer"), "Bearer");
+        assert_eq!(
+            redact_bearer_tokens("Bearer [REDACTED] Bearer s1"),
+            "Bearer [REDACTED] Bearer [REDACTED]"
+        );
+        assert_eq!(redact_bearer_tokens("Bearer\t s1"), "Bearer\t [REDACTED]");
+    }
 }

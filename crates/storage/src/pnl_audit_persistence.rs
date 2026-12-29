@@ -249,32 +249,31 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
     statements.push(format!(
         "ALTER TABLE {PNL_AUDIT_TABLE} DEDUP ENABLE UPSERT KEYS({DEDUP_KEY_PNL_AUDIT});"
     ));
-    let dedup_index = statements.len().saturating_sub(1);
-    let mut keyed = false;
     let mut all_ok = true;
-    for (index, ddl) in statements.iter().enumerate() {
+    for ddl in &statements {
         match client
             .get(&base_url)
             .query(&[("query", ddl.as_str())])
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => keyed |= index == dedup_index,
             Ok(resp) => {
-                all_ok = false;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                metrics::counter!("tv_pnl_audit_persist_errors_total", "stage" => "ensure_ddl")
-                    .increment(1);
-                // SEC-2: bounded DDL prefix (our own static statement — the
-                // prefix identifies it; the full ~600-char CREATE would
-                // exceed the ≤300-char error-payload house bound).
-                error!(code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-                    stage = "ensure_ddl",
-                    %status, ddl = %ddl.chars().take(80).collect::<String>(),
-                    body = %body.chars().take(200).collect::<String>(),
-                    "STORAGE-GAP-03: pnl_audit DDL returned non-2xx (dedup may be \
-                     missing — duplicate-row window until a later ensure succeeds)");
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    all_ok = false;
+                    metrics::counter!("tv_pnl_audit_persist_errors_total", "stage" => "ensure_ddl")
+                        .increment(1);
+                    // SEC-2: bounded DDL prefix (our own static statement — the
+                    // prefix identifies it; the full ~600-char CREATE would
+                    // exceed the ≤300-char error-payload house bound).
+                    error!(code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                        stage = "ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        ddl = %ddl.chars().take(80).collect::<String>(),
+                        body = %rej.body_snippet,
+                        "STORAGE-GAP-03: pnl_audit DDL returned non-2xx or error envelope (dedup may be \
+                         missing — duplicate-row window until a later ensure succeeds)");
+                }
             }
             Err(err) => {
                 all_ok = false;
@@ -291,7 +290,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
             }
         }
     }
-    all_ok && keyed
+    all_ok
 }
 
 /// ILP-over-HTTP conf — per-flush server ACK (the 2026-07-05

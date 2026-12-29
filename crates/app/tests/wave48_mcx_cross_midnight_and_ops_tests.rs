@@ -664,6 +664,15 @@ fn test_wave48_p0_safety_nets_and_evening_mcx_wiring_pins() {
 
     let order_rec_src = include_str!("../src/order_records_boot.rs");
     assert!(order_rec_src.contains("export_window_open_on(date, info, secs)"));
+    let run_daily_body = order_rec_src
+        .split("async fn run_daily(")
+        .nth(1)
+        .and_then(|rest| rest.split("#[cfg(test)]").next())
+        .expect("run_daily body");
+    assert!(
+        run_daily_body.contains("records_window_open_at("),
+        "run_daily must gate on records_window_open_at("
+    );
 
     let order_rt_src = include_str!("../src/order_runtime.rs");
     assert!(order_rt_src.contains("Some(Seg::McxComm) => (\"MCX\", \"M\")"));

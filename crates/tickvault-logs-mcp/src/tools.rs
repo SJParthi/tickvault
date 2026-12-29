@@ -31,7 +31,7 @@ use crate::legacy_compat::{
 use crate::signature::signature_hash;
 use crate::sigv4::{
     AmzNow, build_cloudwatch_sigv4_request_paged, filter_and_trim_portal_events,
-    parse_cloudwatch_events_value, parse_portal_logs_raw, tail_limit,
+    parse_cloudwatch_events_unsorted, parse_portal_logs_raw,
 };
 
 pub const ERRORS_JSONL_PREFIX: &str = "errors.jsonl";
@@ -1405,7 +1405,24 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
         Err(e) => return json!({"ok": false, "query": query, "sent_query": sent, "error": e}),
     };
     match serde_json::from_str::<Value>(&body) {
-        Ok(parsed) => json!({"ok": true, "query": query, "sent_query": sent, "response": parsed}),
+        Ok(parsed) => {
+            if let Some(err_val) = parsed.get("error").filter(|v| !v.is_null()) {
+                let err_msg = match err_val.as_str() {
+                    Some("") => "QuestDB returned an error envelope".to_owned(),
+                    Some(s) => s.to_owned(),
+                    None => err_val.to_string(),
+                };
+                json!({
+                    "ok": false,
+                    "query": query,
+                    "sent_query": sent,
+                    "error": err_msg,
+                    "response": parsed,
+                })
+            } else {
+                json!({"ok": true, "query": query, "sent_query": sent, "response": parsed})
+            }
+        }
         Err(e) => {
             // legacy JSONDecodeError text differs — documented deviation.
             json!({"ok": false, "query": query, "sent_query": sent, "error": e.to_string()})
@@ -2184,6 +2201,7 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             let Ok((prev_bytes, prev_read_start, prev_cut)) =
                 read_tail_capped(&candidate, remaining_bytes)
             else {
+                truncated = true;
                 break;
             };
             let prev_slice = &prev_bytes[prev_read_start..];
@@ -2698,6 +2716,49 @@ where
     )
 }
 
+struct CwHeapEntry {
+    ts_ms: f64,
+    seq: u64,
+    event: Value,
+}
+
+impl PartialEq for CwHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.ts_ms.total_cmp(&other.ts_ms) == std::cmp::Ordering::Equal && self.seq == other.seq
+    }
+}
+
+impl Eq for CwHeapEntry {}
+
+impl Ord for CwHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ts_ms
+            .total_cmp(&other.ts_ms)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for CwHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn finalize_cw_events(
+    mut heap: std::collections::BinaryHeap<std::cmp::Reverse<CwHeapEntry>>,
+    mut unbounded: Vec<CwHeapEntry>,
+) -> Vec<Value> {
+    if !heap.is_empty() {
+        let mut out = Vec::with_capacity(heap.len());
+        while let Some(std::cmp::Reverse(entry)) = heap.pop() {
+            out.push(entry.event);
+        }
+        return out;
+    }
+    unbounded.sort();
+    unbounded.into_iter().map(|entry| entry.event).collect()
+}
+
 fn paginate_cloudwatch_pages_with_deadline<F>(
     limit: i64,
     deadline: Duration,
@@ -2707,7 +2768,15 @@ where
     F: FnMut(Option<&str>, Duration) -> Result<Value, CloudWatchPageError>,
 {
     let started = std::time::Instant::now();
-    let mut buffer: Vec<Value> = Vec::new();
+    let keep = if limit > 0 {
+        Some(usize::try_from(limit).unwrap_or(usize::MAX))
+    } else {
+        None
+    };
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<CwHeapEntry>> =
+        std::collections::BinaryHeap::with_capacity(keep.map_or(0, |k| k.min(1_024)));
+    let mut unbounded: Vec<CwHeapEntry> = Vec::new();
+    let mut seq: u64 = 0;
     let mut next_token: Option<String> = None;
     let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for page in 0..MAX_CW_PAGES {
@@ -2718,7 +2787,7 @@ where
         let parsed = match fetch_page(next_token.as_deref(), remaining) {
             Ok(parsed) => parsed,
             Err(CloudWatchPageError::PageTimeout(_)) if page > 0 => {
-                return Ok((buffer, true));
+                return Ok((finalize_cw_events(heap, unbounded), true));
             }
             Err(CloudWatchPageError::PageTimeout(err) | CloudWatchPageError::Fatal(err)) => {
                 return Err(err);
@@ -2729,15 +2798,20 @@ where
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let page_events = parse_cloudwatch_events_value(parsed, limit);
-        if !page_events.is_empty() {
-            buffer.extend(page_events);
-            buffer.sort_by(|a, b| {
-                let ka = a.get("ts_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                let kb = b.get("ts_ms").and_then(Value::as_f64).unwrap_or(0.0);
-                ka.total_cmp(&kb)
-            });
-            buffer = tail_limit(buffer, limit);
+        for (ts_ms, event) in parse_cloudwatch_events_unsorted(parsed) {
+            let entry = CwHeapEntry { ts_ms, seq, event };
+            seq = seq.saturating_add(1);
+            if let Some(k) = keep {
+                if heap.len() < k {
+                    heap.push(std::cmp::Reverse(entry));
+                } else if let Some(mut min_entry) = heap.peek_mut()
+                    && entry > min_entry.0
+                {
+                    min_entry.0 = entry;
+                }
+            } else {
+                unbounded.push(entry);
+            }
         }
         let Some(tok) = page_next_token else {
             next_token = None;
@@ -2753,7 +2827,7 @@ where
             seen_tokens.insert(prev);
         }
     }
-    Ok((buffer, next_token.is_some()))
+    Ok((finalize_cw_events(heap, unbounded), next_token.is_some()))
 }
 
 /// Scrub AWS access keys, SigV4 authorization headers, signatures, session
@@ -3681,6 +3755,7 @@ fn run_test_script(script: &str, cwd: &Path, timeout: Duration) -> Result<ProcRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sigv4::parse_cloudwatch_events_value;
 
     /// Run `run_with_timeout` on a helper thread so a REGRESSION fails this
     /// test instead of hanging it.
@@ -6779,5 +6854,104 @@ mod failure_arm_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave50_paginate_cloudwatch_multi_page_matches_sorted_tail_limit() {
+        let pages: Vec<Value> = vec![
+            json!({
+                "events": [
+                    {"timestamp": 500, "logStreamName": "s0", "message": "p0-500-a\n"},
+                    {"timestamp": 100, "logStreamName": "s0", "message": "p0-100"},
+                    {"timestamp": 800, "logStreamName": "s0", "message": "p0-800\n\n"}
+                ],
+                "nextToken": "tok-1"
+            }),
+            json!({
+                "events": [
+                    {"timestamp": 500, "logStreamName": "s1", "message": "p1-500-b"},
+                    {"timestamp": 300, "logStreamName": "s1", "message": "p1-300"},
+                    {"logStreamName": "s1", "message": "p1-null-ts"}
+                ],
+                "nextToken": "tok-2"
+            }),
+            json!({
+                "events": [
+                    {"timestamp": 900, "logStreamName": "s2", "message": "p2-900"},
+                    {"timestamp": 500, "logStreamName": "s2", "message": "p2-500-c"},
+                    {"timestamp": 200, "logStreamName": "s2", "message": "p2-200"}
+                ],
+                "nextToken": "tok-3"
+            }),
+            json!({
+                "events": [
+                    {"timestamp": 700, "logStreamName": "s3", "message": "p3-700"},
+                    {"timestamp": 500, "logStreamName": "s3", "message": "p3-500-d"}
+                ]
+            }),
+        ];
+
+        for limit in [1_i64, 3, 5, 8, 100, 0] {
+            let mut idx = 0usize;
+            let (got, truncated) = paginate_cloudwatch_pages(limit, |tok| {
+                if idx == 0 {
+                    assert!(tok.is_none());
+                } else {
+                    assert_eq!(tok, Some(format!("tok-{idx}").as_str()));
+                }
+                let page = pages[idx].clone();
+                idx += 1;
+                Ok(page)
+            })
+            .expect("pagination succeeds");
+            assert!(!truncated);
+            assert_eq!(idx, pages.len());
+
+            let mut oracle_keyed: Vec<(f64, Value)> = Vec::new();
+            for page in &pages {
+                oracle_keyed.extend(parse_cloudwatch_events_unsorted(page.clone()));
+            }
+            oracle_keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let oracle = crate::sigv4::tail_limit(
+                oracle_keyed.into_iter().map(|(_, ev)| ev).collect(),
+                limit,
+            );
+            assert_eq!(got, oracle, "mismatch for limit={limit}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_wave50_app_log_tail_marks_truncated_when_older_hourly_file_unreadable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv-mcp-wave50-hourly-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let machine_dir = dir.join("data/logs/machine");
+        std::fs::create_dir_all(&machine_dir).unwrap();
+        let newer = machine_dir.join("app.2026-12-28-10");
+        let older = machine_dir.join("app.2026-12-28-09");
+        std::fs::write(&newer, "line-1\nline-2\n").unwrap();
+        std::fs::write(&older, "older-1\nolder-2\n").unwrap();
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let ctx = Ctx {
+            repo_root: dir.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        let res = tool_app_log_tail(&ctx, 10, Some("2026-12-28"));
+
+        std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["truncated"], json!(true));
+        assert_eq!(res["lines"], json!(["line-1", "line-2"]));
     }
 }

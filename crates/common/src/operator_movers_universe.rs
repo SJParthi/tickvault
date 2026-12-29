@@ -2201,4 +2201,72 @@ mod tests {
         );
         assert!(json.is_none());
     }
+
+    #[test]
+    fn test_wave50_change_against_select_page_and_valid_priced_fields() {
+        // 1. `change_against`: every non-positive or non-finite input yields (None, None).
+        assert_eq!(change_against(0.0, Some(100.0)), (None, None));
+        assert_eq!(change_against(-10.0, Some(100.0)), (None, None));
+        assert_eq!(change_against(100.0, Some(-10.0)), (None, None));
+        assert_eq!(change_against(100.0, Some(0.0)), (None, None));
+        assert_eq!(change_against(f64::NAN, Some(100.0)), (None, None));
+        assert_eq!(change_against(100.0, Some(f64::NAN)), (None, None));
+        assert_eq!(change_against(f64::INFINITY, Some(100.0)), (None, None));
+        assert_eq!(change_against(100.0, Some(f64::INFINITY)), (None, None));
+        assert_eq!(change_against(100.0, None), (None, None));
+        let (chg, pct) = change_against(110.0, Some(100.0));
+        assert!((chg.expect("finite change") - 10.0).abs() < 1e-12);
+        assert!((pct.expect("finite pct") - 10.0).abs() < 1e-12);
+
+        // 2. `select_page` with non-zero offset = 3 over scrambled candidates.
+        let scrambled = [
+            (1_u64, "S1", 1.0_f64),
+            (8_u64, "S8", 8.0_f64),
+            (3_u64, "S3", 3.0_f64),
+            (6_u64, "S6", 6.0_f64),
+            (2_u64, "S2", 2.0_f64),
+            (7_u64, "S7", 7.0_f64),
+            (4_u64, "S4", 4.0_f64),
+            (5_u64, "S5", 5.0_f64),
+        ];
+        let candidates: Vec<PageCandidate<'_>> = scrambled
+            .iter()
+            .map(|&(id, name, pct_val)| PageCandidate {
+                security_id: id,
+                name,
+                ltp: 100.0 + pct_val,
+                prev_close: Some(100.0),
+                change: Some(pct_val),
+                change_pct: Some(pct_val),
+                volume: Some(1_000),
+                ts_ist_secs: ist(OBSERVED) - 5,
+            })
+            .collect();
+        let page_filter = Filter {
+            offset: 3,
+            ..Filter::default()
+        };
+        let page = select_page(candidates, &page_filter);
+        let ids: Vec<u64> = page.iter().map(|c| c.security_id).collect();
+        assert_eq!(ids, vec![5, 4, 3, 2, 1]);
+
+        // 3. `valid_priced_fields`: exact `ltp == 0.0` must be rejected (`>`, not `>=`).
+        let zero_ltp = PricedStock {
+            qualifies: true,
+            security_id: 10,
+            name: "RELIANCE",
+            ltp: 0.0,
+            prev_close: None,
+            change: None,
+            change_pct: None,
+            volume: None,
+            ts_ist_secs: ist(OBSERVED),
+        };
+        assert!(!valid_priced_fields(&zero_ltp));
+        let pos_ltp = PricedStock {
+            ltp: 0.01,
+            ..zero_ltp
+        };
+        assert!(valid_priced_fields(&pos_ltp));
+    }
 }

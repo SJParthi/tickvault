@@ -1320,14 +1320,26 @@ fn marker_records_current_version(content: &str) -> bool {
 /// marker only when every DROP was answered (audit PR53).
 async fn run_drop_ddl(client: &Client, base_url: &str, object: &str, ddl: &str) -> bool {
     match client.get(base_url).query(&[("query", ddl)]).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            info!(object, "legacy candle object dropped (or already absent)");
-            true
-        }
-        Ok(resp) => {
-            warn!(object, status = %resp.status(), "legacy candle DROP non-2xx");
-            drop_status_counts_as_answered(Some(resp.status().as_u16()))
-        }
+        Ok(resp) => match crate::http_client::check_questdb_ddl_response(resp).await {
+            Ok(()) => {
+                info!(object, "legacy candle object dropped (or already absent)");
+                true
+            }
+            Err(rej) if rej.error_envelope || rej.body_unreadable => {
+                warn!(
+                    object,
+                    status = %rej.status,
+                    error_envelope = rej.error_envelope,
+                    body = %rej.body_snippet,
+                    "legacy candle DROP rejected via error envelope or unreadable body"
+                );
+                false
+            }
+            Err(rej) => {
+                warn!(object, status = %rej.status, "legacy candle DROP non-2xx");
+                drop_status_counts_as_answered(Some(rej.status.as_u16()))
+            }
+        },
         Err(err) => {
             error!(
                 code =
@@ -1374,14 +1386,22 @@ fn drop_status_counts_as_answered(status: Option<u16>) -> bool {
 /// statements are self-heal for older schemas and stay best-effort.
 async fn run_ddl(client: &Client, base_url: &str, table: &str, ddl: &str) -> bool {
     match client.get(base_url).query(&[("query", ddl)]).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            info!(table, "candle table ready");
-            true
-        }
-        Ok(resp) => {
-            warn!(table, status = %resp.status(), "DDL non-2xx");
-            false
-        }
+        Ok(resp) => match crate::http_client::check_questdb_ddl_response(resp).await {
+            Ok(()) => {
+                info!(table, "candle table ready");
+                true
+            }
+            Err(rej) => {
+                warn!(
+                    table,
+                    status = %rej.status,
+                    error_envelope = rej.error_envelope,
+                    body = %rej.body_snippet,
+                    "DDL non-2xx or error envelope"
+                );
+                false
+            }
+        },
         Err(err) => {
             error!(
                 code =
@@ -2161,5 +2181,60 @@ mod tests {
             "temp file must be renamed away cleanly"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod wave50_ddl_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_wave50_run_drop_ddl_and_run_ddl_reject_http_200_error_envelope() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let body = r#"{"error":"table suspended"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let reply_bytes = reply.as_bytes().to_vec();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(&reply_bytes).await;
+                });
+            }
+        });
+        let client = crate::http_client::build_probe_client(2).expect("client");
+        let base_url = format!("http://127.0.0.1:{port}/exec");
+        assert!(
+            !run_drop_ddl(
+                &client,
+                &base_url,
+                "candles_1m",
+                "DROP TABLE IF EXISTS candles_1m;"
+            )
+            .await,
+            "run_drop_ddl must fail closed on HTTP 200 error envelope"
+        );
+        assert!(
+            !run_ddl(
+                &client,
+                &base_url,
+                "candles_1m",
+                "ALTER TABLE candles_1m DEDUP ENABLE UPSERT KEYS(ts);"
+            )
+            .await,
+            "run_ddl must fail closed on HTTP 200 error envelope"
+        );
     }
 }

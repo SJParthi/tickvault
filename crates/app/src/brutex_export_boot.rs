@@ -98,7 +98,7 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::market_hours::SessionDayInfo;
 use tickvault_storage::partition_archive::daily_export::{
     DailyExporter, ExportOptions, ExportOutcome, StopReason, arrival_open_from,
-    export_time_left_now, export_window_open_now, ist_now, session_info,
+    export_time_left_now, export_window_open_at, export_window_open_now, ist_now, session_info,
 };
 pub use tickvault_storage::partition_archive::daily_export::{
     EXPORT_FORBIDDEN_FROM_SECS_IST, EXPORT_OPEN_SECS_IST, MUHURAT_END_GRACE_SECS, export_open_secs,
@@ -1106,6 +1106,30 @@ async fn report_days_left_window(
     all_checked
 }
 
+/// Whether an unopened session day (`is_today && ssecs < open`) should set
+/// `session_pending = true` so catch-up days do not preempt it before its
+/// export window opens (Wave 50 defense-in-depth for winter `00:00..00:00:59
+/// D+1`, where `ssecs` is `86_400..86_459 < 86_460`): `true` only once the
+/// session day has entered `[EXPORT_FORBIDDEN_FROM_SECS_IST, open)` (so
+/// `07:30..08:29` morning catch-up before today's session starts is never
+/// blocked) and the day is not already held, sealed, or given up. Pure, O(1).
+fn session_preopen_holds_catchup(
+    is_today: bool,
+    ssecs: u32,
+    open: u32,
+    held: bool,
+    state: DayState,
+    marker_exists: bool,
+) -> bool {
+    is_today
+        && ssecs >= EXPORT_FORBIDDEN_FROM_SECS_IST
+        && ssecs < open
+        && !held
+        && !state.sealed
+        && !state.gave_up
+        && !marker_exists
+}
+
 async fn run_export_loop(
     questdb: QuestDbConfig,
     cfg: PartitionRetentionConfig,
@@ -1129,7 +1153,7 @@ async fn run_export_loop(
     loop {
         ticker.tick().await;
         let (date, secs) = ist_now();
-        if !export_window_open_on(date, session_info(date), secs) {
+        if !export_window_open_at(date, secs) {
             EXPORT_PENDING.store(false, Ordering::Relaxed);
             continue;
         }
@@ -1179,6 +1203,14 @@ async fn run_export_loop(
             };
             let is_today = day == session_day;
             if is_today && ssecs < open {
+                let held = tickvault_storage::off_worker::off_worker(|| held_days.is_held(day));
+                let state = days.get(&day).copied().unwrap_or_default();
+                let marker_exists =
+                    crate::daily_task_marker::daily_marker_exists(EXPORT_MARKER_TASK, day);
+                if session_preopen_holds_catchup(is_today, ssecs, open, held, state, marker_exists)
+                {
+                    session_pending = true;
+                }
                 continue;
             }
             // Quote 63: a held day is skipped before anything is counted: no
@@ -2283,8 +2315,9 @@ mod tests {
             .and_then(|rest| rest.split("#[cfg(test)]").next())
             .expect("loop body");
         for want in [
-            "export_window_open_on(",
+            "export_window_open_at(",
             "export_open_secs_on(",
+            "session_preopen_holds_catchup(",
             "today_reasons(ex, &exec_url, day, ssecs)",
             "past_reasons(ex, day)",
             "past_day_forced(eligible, session_day)",
@@ -2471,5 +2504,102 @@ mod tests {
             post_mcx_export_due(tue_winter, 35 * 60),
             (mon_winter, SCHEDULED_DAILY_STOP_SESSION_SECS_IST, true)
         );
+    }
+
+    #[test]
+    fn test_wave50_winter_preopen_holds_catchup_and_closes_0000_0059_leak() {
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let winter_tue = mk(2026, 12, 15);
+        let winter_sat = mk(2026, 12, 19);
+        let winter_open = 86_460_u32; // 00:01 D+1 IST
+
+        // Primary gate blocks winter 00:00:30 on Tue & Sat and opens at 00:01:00.
+        assert!(!export_window_open_at(winter_tue, 30));
+        assert!(export_window_open_at(winter_tue, 60));
+        assert!(!export_window_open_at(winter_sat, 30));
+        assert!(export_window_open_at(winter_sat, 60));
+
+        // Defense-in-depth: during winter 00:00:30 (ssecs=86_430 < 86_460), an
+        // unsealed/unheld/active session day marks session_pending = true so
+        // non-last-chance catch-up days yield instead of preempting day D.
+        let active = DayState::default();
+        assert!(session_preopen_holds_catchup(
+            true,
+            86_430,
+            winter_open,
+            false,
+            active,
+            false
+        ));
+        let past_step = past_day_step(DayState::default(), 0, true, false, false);
+        assert_eq!(past_step, DayStep::Run);
+        assert_eq!(yield_to_session_day(past_step, true, false), DayStep::Wait);
+
+        // Held, sealed, gave_up, or already-marked session day does NOT hold catch-up.
+        assert!(!session_preopen_holds_catchup(
+            true,
+            86_430,
+            winter_open,
+            true,
+            active,
+            false
+        ));
+        assert!(!session_preopen_holds_catchup(
+            true,
+            86_430,
+            winter_open,
+            false,
+            DayState {
+                sealed: true,
+                ..DayState::default()
+            },
+            false
+        ));
+        assert!(!session_preopen_holds_catchup(
+            true,
+            86_430,
+            winter_open,
+            false,
+            DayState {
+                gave_up: true,
+                ..DayState::default()
+            },
+            false
+        ));
+        assert!(!session_preopen_holds_catchup(
+            true,
+            86_430,
+            winter_open,
+            false,
+            active,
+            true
+        ));
+
+        // Pre-market morning catch-up (07:45 IST < 08:30) and post-open (86_460)
+        // never trigger pre-open hold.
+        assert!(!session_preopen_holds_catchup(
+            true,
+            7 * 3_600 + 45 * 60,
+            winter_open,
+            false,
+            active,
+            false
+        ));
+        assert!(!session_preopen_holds_catchup(
+            true,
+            winter_open,
+            winter_open,
+            false,
+            active,
+            false
+        ));
+        assert!(!session_preopen_holds_catchup(
+            false,
+            86_430,
+            winter_open,
+            false,
+            active,
+            false
+        ));
     }
 }

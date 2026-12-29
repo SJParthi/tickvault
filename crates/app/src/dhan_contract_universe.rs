@@ -428,14 +428,17 @@ fn store_artifact(
 ) -> std::sync::Arc<Vec<ContractRow>> {
     let shared = std::sync::Arc::new(rows);
     let Some(stamp) = stamp else { return shared };
-    let mut guard = CONTRACT_ARTIFACT_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some((
+    let entry = (
         date_ist.to_owned(),
         Some(stamp),
         std::sync::Arc::clone(&shared),
-    ));
+    );
+    let mut guard = CONTRACT_ARTIFACT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let displaced = guard.replace(entry);
+    drop(guard);
+    drop(displaced);
     shared
 }
 
@@ -2453,14 +2456,17 @@ fn store_symbol_map(
 ) -> std::sync::Arc<HashMap<String, (u64, u8)>> {
     let shared = std::sync::Arc::new(map);
     let Some(stamp) = stamp else { return shared };
-    let mut guard = SYMBOL_MAP_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some((
+    let entry = (
         date_ist.to_owned(),
         Some(stamp),
         std::sync::Arc::clone(&shared),
-    ));
+    );
+    let mut guard = SYMBOL_MAP_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let displaced = guard.replace(entry);
+    drop(guard);
+    drop(displaced);
     shared
 }
 
@@ -4443,6 +4449,43 @@ mod tests {
             super::cached_symbol_map("2026-08-22", None).is_none(),
             "a file we cannot stat is one we cannot prove unchanged"
         );
+    }
+
+    #[test]
+    fn test_wave50_store_artifact_and_symbol_map_replace_displaced_entries() {
+        let _g = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stamp1 = Some((100_u64, 1_700_000_000_000_000_001_i128));
+        let stamp2 = Some((200_u64, 1_700_000_000_000_000_002_i128));
+
+        let first_art = super::store_artifact("2026-12-29", stamp1, vec![crow(1), crow(2)]);
+        let weak_art = std::sync::Arc::downgrade(&first_art);
+        drop(first_art);
+        assert_eq!(weak_art.strong_count(), 1, "cache holds the sole Arc");
+        let second_art = super::store_artifact("2026-12-29", stamp2, vec![crow(3)]);
+        assert!(
+            weak_art.upgrade().is_none(),
+            "replacing artifact must drop the displaced Arc"
+        );
+        let hit_art = super::cached_artifact("2026-12-29", stamp2).expect("new artifact hits");
+        assert!(std::sync::Arc::ptr_eq(&hit_art, &second_art));
+
+        let mut map1 = HashMap::new();
+        map1.insert("RELIANCE".to_owned(), (2885, 1));
+        let first_map = super::store_symbol_map("2026-12-29", stamp1, map1);
+        let weak_map = std::sync::Arc::downgrade(&first_map);
+        drop(first_map);
+        assert_eq!(weak_map.strong_count(), 1, "cache holds the sole map Arc");
+        let mut map2 = HashMap::new();
+        map2.insert("TCS".to_owned(), (11536, 1));
+        let second_map = super::store_symbol_map("2026-12-29", stamp2, map2);
+        assert!(
+            weak_map.upgrade().is_none(),
+            "replacing symbol map must drop the displaced Arc"
+        );
+        let hit_map = super::cached_symbol_map("2026-12-29", stamp2).expect("new map hits");
+        assert!(std::sync::Arc::ptr_eq(&hit_map, &second_map));
     }
 
     use super::*;

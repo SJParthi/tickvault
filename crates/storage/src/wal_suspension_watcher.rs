@@ -3952,4 +3952,34 @@ mod tests {
             TWO_GIB
         );
     }
+
+    #[tokio::test]
+    async fn test_wave50_attempt_auto_resume_empty_in_flight_and_loopback_stub() {
+        use crate::wal_auto_resume::ResumeLedger;
+
+        let (cfg, seen) = mock_questdb(Some(REPLY_OK)).await;
+        let mut ledger = ResumeLedger::new();
+
+        // 1. Empty / healthy-only rows return immediately with zero HTTP calls.
+        attempt_auto_resume(&cfg, &[], &mut ledger).await;
+        attempt_auto_resume(&cfg, &[row("ticks", false)], &mut ledger).await;
+        assert!(seen.lock().expect("log").is_empty());
+
+        // 2. While `RESUME_PROBE_IN_FLIGHT` is held, `attempt_auto_resume` skips
+        //    spawning a duplicate blocking probe and treats disk evidence as Unknown.
+        {
+            let _in_flight = BlockingInFlightGuard::try_acquire(&RESUME_PROBE_IN_FLIGHT)
+                .expect("acquire RESUME_PROBE_IN_FLIGHT");
+            attempt_auto_resume(&cfg, &[row("ticks", true)], &mut ledger).await;
+        }
+        assert!(
+            seen.lock().expect("log").is_empty(),
+            "probe_in_flight must yield DiskEvidence::Unknown and send no RESUME WAL"
+        );
+
+        // 3. With the gate released, `attempt_auto_resume` runs the real blocking
+        //    `statvfs` probe and routes through `resume_suspended_tables` against the
+        //    loopback mock stub cleanly without panicking.
+        attempt_auto_resume(&cfg, &[row("ticks", true)], &mut ledger).await;
+    }
 }

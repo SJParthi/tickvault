@@ -909,29 +909,33 @@ pub async fn ensure_dhan_live_crossverify_tables(questdb_config: &QuestDbConfig)
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
-                keyed &= !key_bearing;
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                metrics::counter!(
-                    "tv_dhan_live_xverify_query_failures_total",
-                    "stage" => "ensure_ddl"
-                )
-                .increment(1);
-                error!(
-                    code = ErrorCode::DhanLiveXverify01RunDegraded.code_str(),
-                    comparator = "dhan_live_vs_dhan_rest",
-                    stage = "ensure_ddl",
-                    %status,
-                    ddl = ddl.as_str(),
-                    body = %body.chars().take(200).collect::<String>(),
-                    "dhan_live_crossverify: DDL returned non-2xx (dedup may be \
-                     missing; the writer refuses to post until a later ensure succeeds)"
-                );
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    if key_bearing {
+                        keyed = false;
+                    }
+                    metrics::counter!(
+                        "tv_dhan_live_xverify_query_failures_total",
+                        "stage" => "ensure_ddl"
+                    )
+                    .increment(1);
+                    error!(
+                        code = ErrorCode::DhanLiveXverify01RunDegraded.code_str(),
+                        comparator = "dhan_live_vs_dhan_rest",
+                        stage = "ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        ddl = ddl.as_str(),
+                        body = %rej.body_snippet,
+                        "dhan_live_crossverify: DDL returned non-2xx or error envelope (dedup may be \
+                         missing; the writer refuses to post until a later ensure succeeds)"
+                    );
+                }
             }
             Err(err) => {
-                keyed &= !key_bearing;
+                if key_bearing {
+                    keyed = false;
+                }
                 metrics::counter!(
                     "tv_dhan_live_xverify_query_failures_total",
                     "stage" => "ensure_ddl"

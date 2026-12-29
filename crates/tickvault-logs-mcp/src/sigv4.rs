@@ -217,12 +217,12 @@ pub fn parse_cloudwatch_events(stdout: &str, limit: i64) -> Vec<serde_json::Valu
     parse_cloudwatch_events_value(payload, limit)
 }
 
-/// Extract, sort by `ts_ms`, and trim CloudWatch events from an already-parsed
-/// JSON `Value` (avoids re-parsing up-to-8 MiB replies after shape validation).
-pub(crate) fn parse_cloudwatch_events_value(
+/// Extract CloudWatch events from an already-parsed JSON `Value`, returning
+/// `(ts_ms, formatted_event)` pairs without sorting or trimming so multi-page
+/// callers can select the newest `limit` events in a single pass.
+pub(crate) fn parse_cloudwatch_events_unsorted(
     payload: serde_json::Value,
-    limit: i64,
-) -> Vec<serde_json::Value> {
+) -> Vec<(f64, serde_json::Value)> {
     let events = match payload {
         serde_json::Value::Object(mut map) => match map.remove("events") {
             Some(serde_json::Value::Array(arr)) => arr,
@@ -230,11 +230,13 @@ pub(crate) fn parse_cloudwatch_events_value(
         },
         _ => Vec::new(),
     };
-    let mut out: Vec<serde_json::Value> = Vec::with_capacity(events.len());
+    let mut out: Vec<(f64, serde_json::Value)> = Vec::with_capacity(events.len());
     for ev in events {
         let serde_json::Value::Object(mut obj) = ev else {
             continue;
         };
+        let ts_val = obj.remove("timestamp").unwrap_or(serde_json::Value::Null);
+        let ts_ms = ts_val.as_f64().unwrap_or(0.0);
         let message = match obj.remove("message") {
             Some(serde_json::Value::String(mut s)) => {
                 let trimmed_len = s.trim_end_matches('\n').len();
@@ -243,35 +245,38 @@ pub(crate) fn parse_cloudwatch_events_value(
             }
             _ => String::new(),
         };
-        out.push(serde_json::json!({
-            "ts_ms": obj.remove("timestamp").unwrap_or(serde_json::Value::Null),
-            "stream": obj.remove("logStreamName").unwrap_or(serde_json::Value::Null),
-            "message": message,
-        }));
+        out.push((
+            ts_ms,
+            serde_json::json!({
+                "ts_ms": ts_val,
+                "stream": obj.remove("logStreamName").unwrap_or(serde_json::Value::Null),
+                "message": message,
+            }),
+        ));
     }
-    out.sort_by(|a, b| {
-        let ka = a
-            .get("ts_ms")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
-        let kb = b
-            .get("ts_ms")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
-        ka.total_cmp(&kb)
-    });
+    out
+}
+
+/// Extract, sort by `ts_ms`, and trim CloudWatch events from an already-parsed
+/// JSON `Value` (avoids re-parsing up-to-8 MiB replies after shape validation).
+pub(crate) fn parse_cloudwatch_events_value(
+    payload: serde_json::Value,
+    limit: i64,
+) -> Vec<serde_json::Value> {
+    let mut keyed = parse_cloudwatch_events_unsorted(payload);
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let out: Vec<serde_json::Value> = keyed.into_iter().map(|(_, ev)| ev).collect();
     tail_limit(out, limit)
 }
 
 /// legacy `out[-int(limit):] if limit > 0 else out`.
-pub fn tail_limit(v: Vec<serde_json::Value>, limit: i64) -> Vec<serde_json::Value> {
+pub fn tail_limit(mut v: Vec<serde_json::Value>, limit: i64) -> Vec<serde_json::Value> {
     if limit > 0 {
         let len = v.len();
         let keep = (limit as usize).min(len);
-        v.into_iter().skip(len - keep).collect()
-    } else {
-        v
+        v.drain(..len - keep);
     }
+    v
 }
 
 /// legacy `parse_portal_logs_raw` — ERR_BEGIN/ERR_END + APP_BEGIN/APP_END
@@ -647,5 +652,30 @@ mod tests {
         let unfiltered = filter_and_trim_portal_events(events, None, 2);
         assert_eq!(unfiltered.len(), 2);
         assert_eq!(unfiltered[0]["message"], "two ERR");
+    }
+
+    #[test]
+    fn test_wave50_parse_cloudwatch_events_unsorted_preserves_order_and_trims_newlines() {
+        let payload = serde_json::json!({
+            "events": [
+                {"timestamp": 300, "logStreamName": "s3", "message": "third\n\n"},
+                "not-an-object",
+                {"timestamp": 100, "logStreamName": "s1", "message": "first\n"},
+                {"message": 42}
+            ]
+        });
+        let out = parse_cloudwatch_events_unsorted(payload);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, 300.0);
+        assert_eq!(out[0].1["message"], "third");
+        assert_eq!(out[0].1["stream"], "s3");
+        assert_eq!(out[1].0, 100.0);
+        assert_eq!(out[1].1["message"], "first");
+        assert_eq!(out[2].0, 0.0);
+        assert_eq!(out[2].1["message"], "");
+        assert!(out[2].1["stream"].is_null());
+
+        assert!(parse_cloudwatch_events_unsorted(serde_json::json!(null)).is_empty());
+        assert!(parse_cloudwatch_events_unsorted(serde_json::json!({"events": "bad"})).is_empty());
     }
 }

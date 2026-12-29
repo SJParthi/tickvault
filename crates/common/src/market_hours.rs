@@ -369,8 +369,8 @@ const fn pack_own_session(ist_day: u32, session: Option<(u32, u32)>) -> Option<u
     }
     Some(
         (day << (2 * OWN_SESSION_FIELD_BITS))
-            | ((start as u64) << OWN_SESSION_FIELD_BITS)
-            | end as u64,
+            + ((start as u64) << OWN_SESSION_FIELD_BITS)
+            + end as u64,
     )
 }
 
@@ -2148,6 +2148,87 @@ mod tests {
                 17 * 3_600 + 10 * 60
             );
         }
+    }
+
+    #[test]
+    fn test_wave50_pack_own_session_and_open_boundary_helpers() {
+        // Kills `pack_own_session` `(start | end) >> 17 != 0` (`|` -> `^`):
+        // when BOTH start and end set bit 17, XOR cancels to 0 while OR stays non-zero.
+        let bit17 = 1_u32 << OWN_SESSION_FIELD_BITS;
+        assert_eq!(pack_own_session(20_000, Some((bit17, bit17))), None);
+        assert_eq!(pack_own_session(20_000, Some((bit17, 0))), None);
+        assert_eq!(pack_own_session(20_000, Some((0, bit17))), None);
+
+        // Round-trip pins disjoint-bit addition in `pack_own_session`.
+        let packed = pack_own_session(20_000, Some((33_300, 55_800))).expect("valid");
+        assert_eq!(
+            unpack_own_session(packed, 20_000),
+            Some(Some((33_300, 55_800)))
+        );
+        assert_eq!(unpack_own_session(packed, 20_001), None);
+        let none_packed = pack_own_session(20_000, None).expect("valid none");
+        assert_eq!(unpack_own_session(none_packed, 20_000), Some(None));
+
+        // Exact open boundary for `secs_until_market_open_from`.
+        assert_eq!(
+            secs_until_market_open_from(TICK_PERSIST_START_SECS_OF_DAY_IST),
+            0
+        );
+        assert_eq!(
+            secs_until_market_open_from(TICK_PERSIST_START_SECS_OF_DAY_IST - 1),
+            1
+        );
+
+        // `secs_until_next_trading_session_open_with` at exact 15:45 / m_start / 16:00.
+        let cfg = crate::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:45:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![crate::config::MuhuratTradingEntry {
+                date: "2026-06-17".to_owned(),
+                name: "Synthetic Post-Close Muhurat".to_owned(),
+                session_start_ist: "15:50".to_owned(),
+                session_end_ist: "16:30".to_owned(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+        // 15:45:00 on 2026-06-17 wakes at 15:50:00 (300s).
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 6, 17, 15, 45, 0),
+            ),
+            300
+        );
+        // At exact m_start (15:50:00), already inside Muhurat -> 0.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 6, 17, 15, 50, 0),
+            ),
+            0
+        );
+        // Ordinary day 2026-06-18 at exact 15:45:00 and 16:00:00.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 6, 18, 15, 45, 0),
+            ),
+            17 * 3_600 + 15 * 60
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 6, 18, 16, 0, 0),
+            ),
+            17 * 3_600
+        );
     }
 }
 

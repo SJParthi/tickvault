@@ -83,17 +83,32 @@ fn kept_or_read(
     now: i64,
     read: impl FnOnce() -> Result<FreezeMorning, String>,
 ) -> Result<FreezeMorning, String> {
-    let mut kept = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((of, at, answer)) = &*kept
-        && *of == day
-        && (0..FREEZE_KEPT_SECS).contains(&(now - at))
     {
-        return Ok(answer.clone());
+        let guard = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((of, at, answer)) = &*guard
+            && *of == day
+            && (0..FREEZE_KEPT_SECS).contains(&(now - at))
+        {
+            return Ok(answer.clone());
+        }
     }
     let answer = read()?;
-    *kept = Some((day, now, answer.clone()));
+    let displaced = {
+        let mut guard = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_none_or(|(of, at, _)| (*of, *at) <= (day, now))
+        {
+            guard.replace((day, now, answer.clone()))
+        } else {
+            None
+        }
+    };
+    drop(displaced);
     Ok(answer)
 }
 

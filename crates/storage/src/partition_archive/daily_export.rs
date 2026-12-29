@@ -337,6 +337,35 @@ pub fn export_window_open_on(date: NaiveDate, info: SessionDayInfo, secs: u32) -
     }
 }
 
+/// Whether the export may run at IST `(date, secs_of_day)` (its real calendar
+/// date, not the session day) under Choice B (Wave 47, RT3-C3; Wave 50 winter
+/// post-midnight closure):
+///
+/// 1. Today's own [`export_window_open_on`] must allow `secs_of_day`.
+/// 2. If yesterday (`prev = date - 1 day`) had a cross-midnight export open
+///    (`prev_open > 86_400`, e.g., winter trading day opening at `00:01 D+1`
+///    = `86_460`), `secs_of_day` must be at least `prev_open - 86_400` (`60`
+///    = `00:01:00` IST) — closing the winter `00:00:00..00:00:59 D+1` leak on
+///    both weekdays (Tue–Fri) and Saturday after Friday winter MCX.
+///
+/// Pure modulo calendar lookup (`session_info`), O(1).
+#[must_use]
+pub fn export_window_open_at(date: NaiveDate, secs_of_day: u32) -> bool {
+    if !export_window_open_on(date, session_info(date), secs_of_day) {
+        return false;
+    }
+    if let Some(prev_open) = date
+        .pred_opt()
+        .and_then(|prev| export_open_secs_on(prev, session_info(prev)))
+    {
+        let carry = prev_open.saturating_sub(tickvault_common::constants::SECONDS_PER_DAY);
+        if secs_of_day < carry {
+            return false;
+        }
+    }
+    true
+}
+
 /// A date's sessions: the installed calendar, else Monday to Friday. O(1).
 #[must_use]
 // TEST-EXEMPT: covered by test_export_open_secs_per_kind_of_day
@@ -360,12 +389,13 @@ pub fn ist_now() -> (NaiveDate, u32) {
 
 /// Whether the export may run right now (re-checked before every table and
 /// partition, so a long run stops at 08:30 instead of reading on into the
-/// session, and never runs during live MCX evening capture). O(1).
+/// session, and never runs during live MCX evening capture or winter
+/// `00:00:00..00:00:59 D+1`). O(1).
 #[must_use]
-// TEST-EXEMPT: the clock read over export_window_open_on, covered by test_export_window_open_on_blocks_live_mcx_summer_and_winter
+// TEST-EXEMPT: the clock read over export_window_open_at, covered by test_wave50_export_window_open_at_closes_winter_post_midnight_leak
 pub fn export_window_open_now() -> bool {
     let (date, secs) = ist_now();
-    export_window_open_on(date, session_info(date), secs)
+    export_window_open_at(date, secs)
 }
 
 /// Seconds left at IST `secs` of a day with `info` before that day's 08:30
@@ -497,10 +527,15 @@ const SECS_PER_HOUR: u32 = 3_600;
 
 /// The first instant of `day` whose arrival-time hour may still take rows
 /// when the export runs at IST `now_date`, `now_secs` (2026-11-14 third
-/// review): the start of the hour [`ARRIVAL_SETTLE_SECS`] ago, while the
-/// clock is still on `day`'s date; `None` once the clock has passed `day`
-/// (every hour of `day` has ended; receipt time is never earlier). A clock
-/// before `day` reads every hour open. Pure, O(1).
+/// review; Wave 50 post-midnight settle grace):
+/// - While `now_date == day`: the start of the hour [`ARRIVAL_SETTLE_SECS`]
+///   ago (`(now_secs.saturating_sub(ARRIVAL_SETTLE_SECS) / 3600).min(23)`).
+/// - On `now_date == day + 1` (including `Dec 31 -> Jan 1`) while
+///   `now_secs < ARRIVAL_SETTLE_SECS`: `day` `23:00:00` so the `{D}T23`
+///   partition finishes its 120-second arrival settle window before closing.
+/// - Once past that settle grace (or `now_date > day + 1`): `None` (every
+///   hour of `day` has settled; receipt time is never earlier).
+/// - When `now_date < day`: `day` `00:00:00` (every hour open). Pure, O(1).
 #[must_use]
 pub fn arrival_open_from(
     day: NaiveDate,
@@ -509,7 +544,13 @@ pub fn arrival_open_from(
 ) -> Option<chrono::NaiveDateTime> {
     use std::cmp::Ordering as Cmp;
     match now_date.cmp(&day) {
-        Cmp::Greater => None,
+        Cmp::Greater => {
+            if day.succ_opt() == Some(now_date) && now_secs < ARRIVAL_SETTLE_SECS {
+                day.and_hms_opt(23, 0, 0)
+            } else {
+                None
+            }
+        }
         Cmp::Less => day.and_hms_opt(0, 0, 0),
         Cmp::Equal => {
             let hour = now_secs.saturating_sub(ARRIVAL_SETTLE_SECS) / SECS_PER_HOUR;
@@ -4055,5 +4096,97 @@ mod tests {
             rendered.contains("ticks,431002,MCX_COMM,dhan,1\n"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn test_wave50_export_window_open_at_closes_winter_post_midnight_leak() {
+        let mk = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+        // Winter Tue (prev Mon 2026-12-14 opens at 00:01 D+1 = 86_460).
+        let winter_tue = mk(2026, 12, 15);
+        assert!(!export_window_open_at(winter_tue, 0));
+        assert!(!export_window_open_at(winter_tue, 30));
+        assert!(!export_window_open_at(winter_tue, 59));
+        assert!(export_window_open_at(winter_tue, 60));
+        assert!(export_window_open_at(
+            winter_tue,
+            EXPORT_FORBIDDEN_FROM_SECS_IST - 1
+        ));
+        assert!(!export_window_open_at(
+            winter_tue,
+            EXPORT_FORBIDDEN_FROM_SECS_IST
+        ));
+
+        // Winter Sat (prev Fri 2026-12-18 opens at 00:01 D+1 = 86_460; Sat itself has no session).
+        let winter_sat = mk(2026, 12, 19);
+        assert!(!export_window_open_at(winter_sat, 0));
+        assert!(!export_window_open_at(winter_sat, 30));
+        assert!(!export_window_open_at(winter_sat, 59));
+        assert!(export_window_open_at(winter_sat, 60));
+
+        // Winter Sun & Mon (prev Sat / Sun have no session -> open immediately at 00:00:00).
+        let winter_sun = mk(2026, 12, 20);
+        let winter_mon = mk(2026, 12, 21);
+        assert!(export_window_open_at(winter_sun, 0));
+        assert!(export_window_open_at(winter_sun, 30));
+        assert!(export_window_open_at(winter_mon, 0));
+        assert!(export_window_open_at(winter_mon, 30));
+
+        // Year boundary: Thu 2026-12-31 (winter trading) -> Fri 2027-01-01.
+        let jan1 = mk(2027, 1, 1);
+        assert!(!export_window_open_at(jan1, 0));
+        assert!(!export_window_open_at(jan1, 59));
+        assert!(export_window_open_at(jan1, 60));
+
+        // Summer Tue (prev Mon 2026-07-13 opens at 23:36 = 84_960 <= 86_400 -> open at 00:00:00).
+        let summer_tue = mk(2026, 7, 14);
+        assert!(export_window_open_at(summer_tue, 0));
+        assert!(export_window_open_at(summer_tue, 30));
+        assert!(!export_window_open_at(
+            summer_tue,
+            EXPORT_FORBIDDEN_FROM_SECS_IST
+        ));
+        assert!(export_window_open_at(summer_tue, 23 * 3_600 + 36 * 60));
+    }
+
+    #[test]
+    fn test_wave50_arrival_open_from_holds_t23_during_post_midnight_settle_grace() {
+        let mk = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).expect("valid date");
+        let dec31 = mk(2026, 12, 31);
+        let jan1 = mk(2027, 1, 1);
+        let dec30 = mk(2026, 12, 30);
+
+        // Dec 31 -> Jan 1 year rollover: {D}T23 stays open for now_secs in [0, 120).
+        assert_eq!(
+            arrival_open_from(dec31, jan1, 0),
+            dec31.and_hms_opt(23, 0, 0)
+        );
+        assert_eq!(
+            arrival_open_from(dec31, jan1, ARRIVAL_SETTLE_SECS - 1),
+            dec31.and_hms_opt(23, 0, 0)
+        );
+        assert_eq!(arrival_open_from(dec31, jan1, ARRIVAL_SETTLE_SECS), None);
+        assert_eq!(
+            arrival_open_from(dec31, jan1, ARRIVAL_SETTLE_SECS + 1),
+            None
+        );
+
+        // Two calendar days later (Dec 30 when clock is Jan 1 00:00:00): always closed.
+        assert_eq!(arrival_open_from(dec30, jan1, 0), None);
+        assert_eq!(
+            arrival_open_from(dec30, jan1, ARRIVAL_SETTLE_SECS - 1),
+            None
+        );
+
+        // `left_out_as_open` agrees: Dec 31 T23 is still open at Jan 1 00:01:59 and closed at 00:02:00.
+        assert!(left_out_as_open(
+            "tick_quotes",
+            "2026-12-31T23",
+            arrival_open_from(dec31, jan1, ARRIVAL_SETTLE_SECS - 1),
+        ));
+        assert!(!left_out_as_open(
+            "tick_quotes",
+            "2026-12-31T23",
+            arrival_open_from(dec31, jan1, ARRIVAL_SETTLE_SECS),
+        ));
     }
 }

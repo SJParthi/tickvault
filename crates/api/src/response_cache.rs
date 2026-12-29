@@ -267,42 +267,29 @@ impl BoundedCacheInner {
         self.tail = Some(idx);
     }
 
-    fn remove_slot(&mut self, idx: usize) {
+    fn remove_slot(&mut self, idx: usize) -> Option<CacheNode> {
         self.unlink(idx);
-        if let Some(slot) = self.nodes.get_mut(idx)
-            && let Some(node) = slot.take()
-        {
-            self.map.remove(&node.key);
-            self.free.push(idx);
-        }
+        let node = self.nodes.get_mut(idx)?.take()?;
+        self.map.remove(&node.key);
+        self.free.push(idx);
+        Some(node)
     }
 
     /// Strict O(1) eviction of the single oldest entry if expired.
     /// Because all entries share one fixed `ttl` and every insert/overwrite
     /// appends to `tail`, `head` is always the earliest-expiring entry.
-    fn evict_one_expired_head(&mut self, ttl: Duration) {
-        let Some(head_idx) = self.head else {
-            return;
-        };
+    fn evict_one_expired_head(&mut self, ttl: Duration) -> Option<CacheNode> {
+        let head_idx = self.head?;
         let expired = self
             .nodes
             .get(head_idx)
             .and_then(Option::as_ref)
             .is_some_and(|n| n.stored_at.elapsed() >= ttl);
         if expired {
-            self.remove_slot(head_idx);
+            self.remove_slot(head_idx)
+        } else {
+            None
         }
-    }
-
-    fn clear_and_shrink(&mut self) {
-        self.map.clear();
-        self.map.shrink_to_fit();
-        self.nodes.clear();
-        self.nodes.shrink_to_fit();
-        self.free.clear();
-        self.free.shrink_to_fit();
-        self.head = None;
-        self.tail = None;
     }
 }
 
@@ -335,13 +322,14 @@ impl BoundedTtlCache {
 
     /// Returns the cached body for `key` when fresh. Lazily evicts an
     /// expired entry for that key in strict O(1) so dead entries free their slot.
-    /// Lock hold is O(1) (`Arc::clone` only; any `String` copy happens outside the lock).
+    /// Lock hold is O(1) (`Arc::clone` only; any `String` copy or displaced drop
+    /// happens outside the lock).
     pub fn get(&self, key: QuoteCacheKey) -> Option<String> {
-        let hit = {
+        let (hit, displaced_shed, displaced_node) = {
             let mut guard = lock_recovering(&self.inner);
-            self.shed_if_signalled(&mut guard);
+            let displaced_shed = self.shed_if_signalled(&mut guard);
             let idx = guard.map.get(&key).copied();
-            match idx {
+            let (hit, displaced_node) = match idx {
                 Some(i) => {
                     let fresh = guard
                         .nodes
@@ -350,15 +338,17 @@ impl BoundedTtlCache {
                         .filter(|n| n.stored_at.elapsed() < self.ttl)
                         .map(|n| Arc::clone(&n.body));
                     if fresh.is_some() {
-                        fresh
+                        (fresh, None)
                     } else {
-                        guard.remove_slot(i);
-                        None
+                        (None, guard.remove_slot(i))
                     }
                 }
-                None => None,
-            }
+                None => (None, None),
+            };
+            (hit, displaced_shed, displaced_node)
         };
+        drop(displaced_node);
+        drop(displaced_shed);
         hit.map(|arc| (*arc).to_owned())
     }
 
@@ -366,59 +356,77 @@ impl BoundedTtlCache {
     /// overwrites in place and moves to the newest tail with zero extra nodes.
     /// At cap, if the oldest head entry has expired it is evicted in O(1); if
     /// all entries are still fresh, a new key skip-inserts immediately in O(1).
+    /// Any shed arena, evicted node, or overwritten body is dropped after
+    /// releasing `self.inner`.
     pub fn put(&self, key: QuoteCacheKey, body: String) {
         if self.max_entries == 0 {
             return;
         }
         let arc: Arc<str> = Arc::from(body);
-        let mut guard = lock_recovering(&self.inner);
-        let now = Instant::now();
-        self.shed_if_signalled(&mut guard);
-        if let Some(&idx) = guard.map.get(&key) {
-            guard.unlink(idx);
-            if let Some(node) = guard.nodes.get_mut(idx).and_then(Option::as_mut) {
-                node.stored_at = now;
-                node.body = arc;
+        let (displaced_shed, displaced_body, displaced_evicted, unused_arc) = {
+            let mut guard = lock_recovering(&self.inner);
+            let now = Instant::now();
+            let displaced_shed = self.shed_if_signalled(&mut guard);
+            if let Some(&idx) = guard.map.get(&key) {
+                guard.unlink(idx);
+                let displaced_body =
+                    guard
+                        .nodes
+                        .get_mut(idx)
+                        .and_then(Option::as_mut)
+                        .map(|node| {
+                            node.stored_at = now;
+                            std::mem::replace(&mut node.body, arc)
+                        });
+                guard.push_tail(idx);
+                (displaced_shed, displaced_body, None, None)
+            } else {
+                let mut displaced_evicted = None;
+                if guard.map.len() >= self.max_entries {
+                    displaced_evicted = guard.evict_one_expired_head(self.ttl);
+                }
+                if guard.map.len() >= self.max_entries {
+                    (displaced_shed, None, displaced_evicted, Some(arc))
+                } else {
+                    let node = CacheNode {
+                        key,
+                        stored_at: now,
+                        body: arc,
+                        prev: None,
+                        next: None,
+                    };
+                    let idx = if let Some(free_idx) = guard.free.pop() {
+                        if let Some(slot) = guard.nodes.get_mut(free_idx) {
+                            *slot = Some(node);
+                        }
+                        free_idx
+                    } else {
+                        let new_idx = guard.nodes.len();
+                        guard.nodes.push(Some(node));
+                        new_idx
+                    };
+                    guard.map.insert(key, idx);
+                    guard.push_tail(idx);
+                    (displaced_shed, None, displaced_evicted, None)
+                }
             }
-            guard.push_tail(idx);
-            return;
-        }
-        if guard.map.len() >= self.max_entries {
-            guard.evict_one_expired_head(self.ttl);
-            if guard.map.len() >= self.max_entries {
-                return;
-            }
-        }
-        let node = CacheNode {
-            key,
-            stored_at: now,
-            body: arc,
-            prev: None,
-            next: None,
         };
-        let idx = if let Some(free_idx) = guard.free.pop() {
-            if let Some(slot) = guard.nodes.get_mut(free_idx) {
-                *slot = Some(node);
-            }
-            free_idx
-        } else {
-            let new_idx = guard.nodes.len();
-            guard.nodes.push(Some(node));
-            new_idx
-        };
-        guard.map.insert(key, idx);
-        guard.push_tail(idx);
+        drop(unused_arc);
+        drop(displaced_evicted);
+        drop(displaced_body);
+        drop(displaced_shed);
     }
 
-    /// Empties the map and frees its table when the memory watchdog has sent
-    /// a shed signal since the last look (plan item 4). One relaxed load per
-    /// call; the clear is O(entries) and runs at most once per signal.
-    fn shed_if_signalled(&self, inner: &mut BoundedCacheInner) {
+    /// Swaps out the arena in O(1) when the memory watchdog has sent a shed
+    /// signal since the last look (plan item 4), returning the displaced
+    /// [`BoundedCacheInner`] to be dropped after releasing `self.inner`.
+    fn shed_if_signalled(&self, inner: &mut BoundedCacheInner) -> Option<BoundedCacheInner> {
         let generation = tickvault_storage::memory_watchdog::shed_generation();
         if self.shed_seen.load(Ordering::Relaxed) != generation {
             self.shed_seen.store(generation, Ordering::Relaxed);
-            inner.clear_and_shrink();
+            return Some(std::mem::replace(inner, BoundedCacheInner::new()));
         }
+        None
     }
 
     /// Current entry count (tests + observability).
@@ -892,5 +900,62 @@ mod tests {
         short.put((60, NSE_EQ), "f".to_string());
         assert_eq!(short.get((60, NSE_EQ)).as_deref(), Some("f"));
         assert!(short.get((30, NSE_EQ)).is_none());
+    }
+
+    #[test]
+    fn test_wave50_bounded_cache_shed_and_overwrite_displace_outside_lock() {
+        let cache = BoundedTtlCache::new(Duration::from_secs(60), 4);
+        cache.put((1, NSE_EQ), "first".to_string());
+        cache.put((2, NSE_EQ), "second".to_string());
+
+        // Overwrite replaces the stored Arc<str> and releases the displaced allocation.
+        let old_weak = {
+            let guard = lock_recovering(&cache.inner);
+            let idx = guard.map[&(1, NSE_EQ)];
+            Arc::downgrade(&guard.nodes[idx].as_ref().expect("node").body)
+        };
+        assert_eq!(old_weak.strong_count(), 1);
+        cache.put((1, NSE_EQ), "updated".to_string());
+        assert!(
+            old_weak.upgrade().is_none(),
+            "overwritten Arc<str> must be dropped"
+        );
+        assert_eq!(cache.get((1, NSE_EQ)).as_deref(), Some("updated"));
+
+        // Shed signal swaps out the entire populated arena via std::mem::replace,
+        // leaving a fresh zero-capacity BoundedCacheInner under the lock.
+        let seen = cache.shed_seen.load(Ordering::Relaxed);
+        cache
+            .shed_seen
+            .store(seen.wrapping_add(1), Ordering::Relaxed);
+        let displaced = {
+            let mut guard = lock_recovering(&cache.inner);
+            let displaced = cache.shed_if_signalled(&mut guard);
+            assert!(guard.map.is_empty());
+            assert_eq!(guard.map.capacity(), 0);
+            assert!(guard.nodes.is_empty());
+            assert_eq!(guard.nodes.capacity(), 0);
+            displaced
+        };
+        let displaced = displaced.expect("shed returns displaced arena");
+        assert_eq!(displaced.map.len(), 2);
+        drop(displaced);
+
+        // Second call at same generation is a no-op returning None.
+        {
+            let mut guard = lock_recovering(&cache.inner);
+            assert!(cache.shed_if_signalled(&mut guard).is_none());
+        }
+
+        // Shed triggered via put() replaces cleanly and stores the new entry.
+        cache.put((3, NSE_EQ), "v3".to_string());
+        let seen2 = cache.shed_seen.load(Ordering::Relaxed);
+        cache
+            .shed_seen
+            .store(seen2.wrapping_add(1), Ordering::Relaxed);
+        cache.put((4, NSE_EQ), "v4".to_string());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get((3, NSE_EQ)).is_none());
+        assert_eq!(cache.get((4, NSE_EQ)).as_deref(), Some("v4"));
     }
 }

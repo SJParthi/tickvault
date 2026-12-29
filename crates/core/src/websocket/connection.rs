@@ -589,6 +589,222 @@ pub const SUBSCRIBE_FAILED_METRIC: &str = "tv_dhan_ws_subscribe_failed_total";
 /// `reason="oversize"` is the frame-cap refusal — the hostile-input signal.
 pub const FRAME_REFUSED_METRIC: &str = "tv_dhan_ws_frame_refused_total";
 
+/// Counter: frames drained from a stale stream during `connect()` with no sink.
+/// Label: `endpoint`.
+const CLOSE_DRAIN_DISCARDED_METRIC: &str = "tv_dhan_ws_close_drain_discarded_total";
+
+const CLIENT_KEEPALIVE_PING_OUTCOMES: [&str; 3] = ["sent", "send_failed", "timeout"];
+const SUBSCRIBE_FAILED_REASONS: [&str; 8] = [
+    "payload",
+    "send",
+    "timeout",
+    "not_connected",
+    "unsubscribe_payload",
+    "unsubscribe_send",
+    "unsubscribe_timeout",
+    "unsubscribe_not_connected",
+];
+const FRAME_REFUSED_REASONS: [&str; 2] = ["oversize", "transport"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeepalivePingOutcome {
+    Sent,
+    SendFailed,
+    Timeout,
+}
+
+impl KeepalivePingOutcome {
+    const fn index(self) -> usize {
+        match self {
+            Self::Sent => 0,
+            Self::SendFailed => 1,
+            Self::Timeout => 2,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        CLIENT_KEEPALIVE_PING_OUTCOMES[self.index()]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscribeFailedReason {
+    Payload,
+    Send,
+    Timeout,
+    NotConnected,
+    UnsubscribePayload,
+    UnsubscribeSend,
+    UnsubscribeTimeout,
+    UnsubscribeNotConnected,
+}
+
+impl SubscribeFailedReason {
+    const fn index(self) -> usize {
+        match self {
+            Self::Payload => 0,
+            Self::Send => 1,
+            Self::Timeout => 2,
+            Self::NotConnected => 3,
+            Self::UnsubscribePayload => 4,
+            Self::UnsubscribeSend => 5,
+            Self::UnsubscribeTimeout => 6,
+            Self::UnsubscribeNotConnected => 7,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        SUBSCRIBE_FAILED_REASONS[self.index()]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameRefusedReason {
+    Oversize,
+    Transport,
+}
+
+impl FrameRefusedReason {
+    const fn index(self) -> usize {
+        match self {
+            Self::Oversize => 0,
+            Self::Transport => 1,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        FRAME_REFUSED_REASONS[self.index()]
+    }
+}
+
+static CLIENT_KEEPALIVE_PING_COUNTERS: std::sync::OnceLock<
+    [[metrics::Counter; CLIENT_KEEPALIVE_PING_OUTCOMES.len()]; 4],
+> = std::sync::OnceLock::new();
+
+static SUBSCRIBE_FAILED_COUNTERS: std::sync::OnceLock<
+    [[metrics::Counter; SUBSCRIBE_FAILED_REASONS.len()]; 4],
+> = std::sync::OnceLock::new();
+
+static FRAME_REFUSED_COUNTERS: std::sync::OnceLock<
+    [[metrics::Counter; FRAME_REFUSED_REASONS.len()]; 4],
+> = std::sync::OnceLock::new();
+
+static CLOSE_DRAIN_DISCARDED_COUNTERS: std::sync::OnceLock<[metrics::Counter; 4]> =
+    std::sync::OnceLock::new();
+
+fn build_client_keepalive_ping_counters()
+-> [[metrics::Counter; CLIENT_KEEPALIVE_PING_OUTCOMES.len()]; 4] {
+    std::array::from_fn(|e| {
+        std::array::from_fn(|o| {
+            metrics::counter!(
+                CLIENT_KEEPALIVE_PING_METRIC,
+                "endpoint" => DhanEndpointType::ALL[e].as_str(),
+                "outcome" => CLIENT_KEEPALIVE_PING_OUTCOMES[o],
+            )
+        })
+    })
+}
+
+fn build_subscribe_failed_counters() -> [[metrics::Counter; SUBSCRIBE_FAILED_REASONS.len()]; 4] {
+    std::array::from_fn(|e| {
+        std::array::from_fn(|r| {
+            metrics::counter!(
+                SUBSCRIBE_FAILED_METRIC,
+                "endpoint" => DhanEndpointType::ALL[e].as_str(),
+                "reason" => SUBSCRIBE_FAILED_REASONS[r],
+            )
+        })
+    })
+}
+
+fn build_frame_refused_counters() -> [[metrics::Counter; FRAME_REFUSED_REASONS.len()]; 4] {
+    std::array::from_fn(|e| {
+        std::array::from_fn(|r| {
+            metrics::counter!(
+                FRAME_REFUSED_METRIC,
+                "endpoint" => DhanEndpointType::ALL[e].as_str(),
+                "reason" => FRAME_REFUSED_REASONS[r],
+            )
+        })
+    })
+}
+
+fn build_close_drain_discarded_counters() -> [metrics::Counter; 4] {
+    std::array::from_fn(|e| {
+        metrics::counter!(
+            CLOSE_DRAIN_DISCARDED_METRIC,
+            "endpoint" => DhanEndpointType::ALL[e].as_str(),
+        )
+    })
+}
+
+#[inline]
+fn inc_client_keepalive_ping(endpoint: DhanEndpointType, outcome: KeepalivePingOutcome) {
+    if cfg!(test) {
+        metrics::counter!(
+            CLIENT_KEEPALIVE_PING_METRIC,
+            "endpoint" => endpoint.as_str(),
+            "outcome" => outcome.as_str(),
+        )
+        .increment(1);
+    } else {
+        let table =
+            CLIENT_KEEPALIVE_PING_COUNTERS.get_or_init(build_client_keepalive_ping_counters);
+        table[endpoint_index(endpoint)][outcome.index()].increment(1);
+    }
+}
+
+#[inline]
+fn inc_subscribe_failed(
+    metric: &'static str,
+    endpoint: DhanEndpointType,
+    reason: SubscribeFailedReason,
+) {
+    debug_assert_eq!(metric, SUBSCRIBE_FAILED_METRIC);
+    if cfg!(test) {
+        metrics::counter!(
+            metric,
+            "endpoint" => endpoint.as_str(),
+            "reason" => reason.as_str(),
+        )
+        .increment(1);
+    } else {
+        let table = SUBSCRIBE_FAILED_COUNTERS.get_or_init(build_subscribe_failed_counters);
+        table[endpoint_index(endpoint)][reason.index()].increment(1);
+    }
+}
+
+#[inline]
+fn inc_frame_refused(metric: &'static str, endpoint: DhanEndpointType, reason: FrameRefusedReason) {
+    debug_assert_eq!(metric, FRAME_REFUSED_METRIC);
+    if cfg!(test) {
+        metrics::counter!(
+            metric,
+            "endpoint" => endpoint.as_str(),
+            "reason" => reason.as_str(),
+        )
+        .increment(1);
+    } else {
+        let table = FRAME_REFUSED_COUNTERS.get_or_init(build_frame_refused_counters);
+        table[endpoint_index(endpoint)][reason.index()].increment(1);
+    }
+}
+
+#[inline]
+fn inc_close_drain_discarded(endpoint: DhanEndpointType) {
+    if cfg!(test) {
+        metrics::counter!(
+            CLOSE_DRAIN_DISCARDED_METRIC,
+            "endpoint" => endpoint.as_str(),
+        )
+        .increment(1);
+    } else {
+        let table =
+            CLOSE_DRAIN_DISCARDED_COUNTERS.get_or_init(build_close_drain_discarded_counters);
+        table[endpoint_index(endpoint)].increment(1);
+    }
+}
+
 /// The maximum bytes one message of `endpoint` may carry.
 ///
 /// `OrderUpdate` is included for totality only — that socket is owned by
@@ -1615,12 +1831,15 @@ async fn write_batch(
             Ok(())
         }
         Ok(Err(err)) => {
-            metrics::counter!(
+            inc_subscribe_failed(
                 SUBSCRIBE_FAILED_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "reason" => if unsubscribe { "unsubscribe_send" } else { "send" },
-            )
-            .increment(1);
+                endpoint,
+                if unsubscribe {
+                    SubscribeFailedReason::UnsubscribeSend
+                } else {
+                    SubscribeFailedReason::Send
+                },
+            );
             if unsubscribe {
                 warn!(
                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
@@ -1641,12 +1860,15 @@ async fn write_batch(
             Err(SocketFailure)
         }
         Err(_elapsed) => {
-            metrics::counter!(
+            inc_subscribe_failed(
                 SUBSCRIBE_FAILED_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "reason" => if unsubscribe { "unsubscribe_timeout" } else { "timeout" },
-            )
-            .increment(1);
+                endpoint,
+                if unsubscribe {
+                    SubscribeFailedReason::UnsubscribeTimeout
+                } else {
+                    SubscribeFailedReason::Timeout
+                },
+            );
             if unsubscribe {
                 warn!(
                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
@@ -1681,21 +1903,11 @@ async fn write_ping(stream: &mut WsSink, endpoint: DhanEndpointType) -> Result<(
     let send = stream.send(Message::Ping(bytes::Bytes::from_static(&[])));
     match tokio::time::timeout(PING_SEND_TIMEOUT, send).await {
         Ok(Ok(())) => {
-            metrics::counter!(
-                CLIENT_KEEPALIVE_PING_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "outcome" => "sent",
-            )
-            .increment(1);
+            inc_client_keepalive_ping(endpoint, KeepalivePingOutcome::Sent);
             Ok(())
         }
         Ok(Err(err)) => {
-            metrics::counter!(
-                CLIENT_KEEPALIVE_PING_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "outcome" => "send_failed",
-            )
-            .increment(1);
+            inc_client_keepalive_ping(endpoint, KeepalivePingOutcome::SendFailed);
             debug!(
                 endpoint = endpoint.as_str(),
                 reason = %safe_err(&err),
@@ -1705,12 +1917,7 @@ async fn write_ping(stream: &mut WsSink, endpoint: DhanEndpointType) -> Result<(
             Err(SocketFailure)
         }
         Err(_elapsed) => {
-            metrics::counter!(
-                CLIENT_KEEPALIVE_PING_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "outcome" => "timeout",
-            )
-            .increment(1);
+            inc_client_keepalive_ping(endpoint, KeepalivePingOutcome::Timeout);
             Err(SocketFailure)
         }
     }
@@ -1720,30 +1927,24 @@ async fn write_ping(stream: &mut WsSink, endpoint: DhanEndpointType) -> Result<(
 fn count_write_failure(endpoint: DhanEndpointType, kind: WireWriteKind, reason: &'static str) {
     match kind {
         WireWriteKind::Ping => {
-            metrics::counter!(
-                CLIENT_KEEPALIVE_PING_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "outcome" => "send_failed",
-            )
-            .increment(1);
+            inc_client_keepalive_ping(endpoint, KeepalivePingOutcome::SendFailed);
         }
         WireWriteKind::Subscribe
         | WireWriteKind::Unsubscribe
         | WireWriteKind::CasSubscribe
         | WireWriteKind::CasUnsubscribe => {
-            metrics::counter!(
+            inc_subscribe_failed(
                 SUBSCRIBE_FAILED_METRIC,
-                "endpoint" => endpoint.as_str(),
-                "reason" => if matches!(
+                endpoint,
+                if matches!(
                     kind,
                     WireWriteKind::Unsubscribe | WireWriteKind::CasUnsubscribe
                 ) {
-                    "unsubscribe_send"
+                    SubscribeFailedReason::UnsubscribeSend
                 } else {
-                    "send"
+                    SubscribeFailedReason::Send
                 },
-            )
-            .increment(1);
+            );
             warn!(
                 code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                 endpoint = endpoint.as_str(),
@@ -1890,12 +2091,11 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
             Ok(payload) => Some(Message::Text(payload.into())),
             Err(err) => {
                 if kind == WireWriteKind::Unsubscribe {
-                    metrics::counter!(
+                    inc_subscribe_failed(
                         SUBSCRIBE_FAILED_METRIC,
-                        "endpoint" => endpoint.as_str(),
-                        "reason" => "unsubscribe_payload",
-                    )
-                    .increment(1);
+                        endpoint,
+                        SubscribeFailedReason::UnsubscribePayload,
+                    );
                     error!(
                         code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                         endpoint = endpoint.as_str(),
@@ -1906,12 +2106,11 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
                          the one that was chosen"
                     );
                 } else {
-                    metrics::counter!(
+                    inc_subscribe_failed(
                         SUBSCRIBE_FAILED_METRIC,
-                        "endpoint" => endpoint.as_str(),
-                        "reason" => "payload",
-                    )
-                    .increment(1);
+                        endpoint,
+                        SubscribeFailedReason::Payload,
+                    );
                     error!(
                         code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                         endpoint = endpoint.as_str(),
@@ -2029,12 +2228,11 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
             match kind {
                 WireWriteKind::Ping => {}
                 WireWriteKind::Subscribe | WireWriteKind::CasSubscribe => {
-                    metrics::counter!(
+                    inc_subscribe_failed(
                         SUBSCRIBE_FAILED_METRIC,
-                        "endpoint" => endpoint.as_str(),
-                        "reason" => "not_connected",
-                    )
-                    .increment(1);
+                        endpoint,
+                        SubscribeFailedReason::NotConnected,
+                    );
                     warn!(
                         code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                         endpoint = endpoint.as_str(),
@@ -2042,12 +2240,11 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
                     );
                 }
                 WireWriteKind::Unsubscribe | WireWriteKind::CasUnsubscribe => {
-                    metrics::counter!(
+                    inc_subscribe_failed(
                         SUBSCRIBE_FAILED_METRIC,
-                        "endpoint" => endpoint.as_str(),
-                        "reason" => "unsubscribe_not_connected",
-                    )
-                    .increment(1);
+                        endpoint,
+                        SubscribeFailedReason::UnsubscribeNotConnected,
+                    );
                     warn!(
                         code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                         endpoint = endpoint.as_str(),
@@ -2089,11 +2286,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
         // no sink at this point and is counted, never silently dropped.
         let stale_endpoint = self.params.endpoint;
         self.close(|_frame| {
-            metrics::counter!(
-                "tv_dhan_ws_close_drain_discarded_total",
-                "endpoint" => stale_endpoint.as_str()
-            )
-            .increment(1);
+            inc_close_drain_discarded(stale_endpoint);
         })
         .await;
 
@@ -2322,18 +2515,14 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                     // The frame cap surfaces here as `Capacity`. It is the
                     // hostile-input signal and is counted separately from an
                     // ordinary transport error.
-                    let reason =
+                    let refusal_reason =
                         if matches!(err, tokio_tungstenite::tungstenite::Error::Capacity(_)) {
-                            "oversize"
+                            FrameRefusedReason::Oversize
                         } else {
-                            "transport"
+                            FrameRefusedReason::Transport
                         };
-                    metrics::counter!(
-                        FRAME_REFUSED_METRIC,
-                        "endpoint" => endpoint.as_str(),
-                        "reason" => reason,
-                    )
-                    .increment(1);
+                    let reason = refusal_reason.as_str();
+                    inc_frame_refused(FRAME_REFUSED_METRIC, endpoint, refusal_reason);
                     if reason == "oversize" {
                         report_oversize_refusal(endpoint, &err);
                     } else {
@@ -4649,5 +4838,198 @@ mod tests {
                 messages: 2
             })
         ));
+    }
+
+    #[test]
+    fn test_wave50_ws_write_and_refusal_counters_record_exact_labels() {
+        use crate::test_support::metric_totals::MetricTotals;
+
+        let all_ping = [
+            KeepalivePingOutcome::Sent,
+            KeepalivePingOutcome::SendFailed,
+            KeepalivePingOutcome::Timeout,
+        ];
+        let all_sub = [
+            SubscribeFailedReason::Payload,
+            SubscribeFailedReason::Send,
+            SubscribeFailedReason::Timeout,
+            SubscribeFailedReason::NotConnected,
+            SubscribeFailedReason::UnsubscribePayload,
+            SubscribeFailedReason::UnsubscribeSend,
+            SubscribeFailedReason::UnsubscribeTimeout,
+            SubscribeFailedReason::UnsubscribeNotConnected,
+        ];
+        let all_refused = [FrameRefusedReason::Oversize, FrameRefusedReason::Transport];
+
+        for (i, o) in all_ping.iter().enumerate() {
+            assert_eq!(o.index(), i);
+            assert_eq!(o.as_str(), CLIENT_KEEPALIVE_PING_OUTCOMES[i]);
+        }
+        for (i, r) in all_sub.iter().enumerate() {
+            assert_eq!(r.index(), i);
+            assert_eq!(r.as_str(), SUBSCRIBE_FAILED_REASONS[i]);
+        }
+        for (i, r) in all_refused.iter().enumerate() {
+            assert_eq!(r.index(), i);
+            assert_eq!(r.as_str(), FRAME_REFUSED_REASONS[i]);
+        }
+
+        // 1. Dynamic test-mode helpers under a local recorder.
+        let dyn_totals = MetricTotals::default();
+        metrics::with_local_recorder(&dyn_totals, || {
+            for endpoint in DhanEndpointType::ALL {
+                for outcome in all_ping {
+                    inc_client_keepalive_ping(endpoint, outcome);
+                }
+                for reason in all_sub {
+                    inc_subscribe_failed(SUBSCRIBE_FAILED_METRIC, endpoint, reason);
+                }
+                for reason in all_refused {
+                    inc_frame_refused(FRAME_REFUSED_METRIC, endpoint, reason);
+                }
+                inc_close_drain_discarded(endpoint);
+            }
+        });
+
+        // 2. Production OnceLock table builders under a second local recorder.
+        let tbl_totals = MetricTotals::default();
+        metrics::with_local_recorder(&tbl_totals, || {
+            let ping_tbl = build_client_keepalive_ping_counters();
+            let sub_tbl = build_subscribe_failed_counters();
+            let refused_tbl = build_frame_refused_counters();
+            let close_tbl = build_close_drain_discarded_counters();
+
+            for endpoint in DhanEndpointType::ALL {
+                let ei = endpoint_index(endpoint);
+                for outcome in all_ping {
+                    ping_tbl[ei][outcome.index()].increment(1);
+                }
+                for reason in all_sub {
+                    sub_tbl[ei][reason.index()].increment(1);
+                }
+                for reason in all_refused {
+                    refused_tbl[ei][reason.index()].increment(1);
+                }
+                close_tbl[ei].increment(1);
+            }
+        });
+
+        for endpoint in DhanEndpointType::ALL {
+            let ep = endpoint.as_str();
+            for outcome in CLIENT_KEEPALIVE_PING_OUTCOMES {
+                let key =
+                    format!("{CLIENT_KEEPALIVE_PING_METRIC}{{endpoint={ep},outcome={outcome}}}");
+                assert_eq!(dyn_totals.counter(&key), Some(1), "dyn {key}");
+                assert_eq!(tbl_totals.counter(&key), Some(1), "tbl {key}");
+            }
+            for reason in SUBSCRIBE_FAILED_REASONS {
+                let key = format!("{SUBSCRIBE_FAILED_METRIC}{{endpoint={ep},reason={reason}}}");
+                assert_eq!(dyn_totals.counter(&key), Some(1), "dyn {key}");
+                assert_eq!(tbl_totals.counter(&key), Some(1), "tbl {key}");
+            }
+            for reason in FRAME_REFUSED_REASONS {
+                let key = format!("{FRAME_REFUSED_METRIC}{{endpoint={ep},reason={reason}}}");
+                assert_eq!(dyn_totals.counter(&key), Some(1), "dyn {key}");
+                assert_eq!(tbl_totals.counter(&key), Some(1), "tbl {key}");
+            }
+            let close_key = format!("{CLOSE_DRAIN_DISCARDED_METRIC}{{endpoint={ep}}}");
+            assert_eq!(dyn_totals.counter(&close_key), Some(1), "dyn {close_key}");
+            assert_eq!(tbl_totals.counter(&close_key), Some(1), "tbl {close_key}");
+        }
+    }
+
+    #[test]
+    fn test_wave50_write_ping_and_count_write_failure_mutant_kills() {
+        use crate::test_support::metric_totals::MetricTotals;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        // (a) Loopback write_ping sends Message::Ping on the wire and records outcome=sent
+        //     (kills `replace write_ping with Ok(())`).
+        let ping_totals = MetricTotals::default();
+        metrics::with_local_recorder(&ping_totals, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime builds");
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let client = TcpStream::connect(addr).await.expect("connect");
+                let (server, _peer) = listener.accept().await.expect("accept");
+
+                let client_ws = WebSocketStream::from_raw_socket(
+                    MaybeTlsStream::Plain(client),
+                    Role::Client,
+                    Some(websocket_config(DhanEndpointType::Depth200)),
+                )
+                .await;
+                let mut server_ws =
+                    WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+                let (mut sink, _reader) = client_ws.split();
+
+                assert_eq!(
+                    write_ping(&mut sink, DhanEndpointType::Depth200).await,
+                    Ok(())
+                );
+
+                let received = tokio::time::timeout(Duration::from_secs(2), server_ws.next())
+                    .await
+                    .expect("peer receives ping before deadline")
+                    .expect("peer stream open")
+                    .expect("valid ws frame");
+                assert!(
+                    matches!(received, Message::Ping(ref payload) if payload.is_empty()),
+                    "expected empty Message::Ping on wire, got {received:?}"
+                );
+            });
+        });
+        assert_eq!(
+            ping_totals.counter(&format!(
+                "{CLIENT_KEEPALIVE_PING_METRIC}{{endpoint=depth_200,outcome=sent}}"
+            )),
+            Some(1),
+            "write_ping must record outcome=sent under MetricTotals"
+        );
+
+        // (b) count_write_failure records exact labels for Ping, Subscribe, and Unsubscribe
+        //     (kills `replace count_write_failure with ()`).
+        let fail_totals = MetricTotals::default();
+        metrics::with_local_recorder(&fail_totals, || {
+            count_write_failure(
+                DhanEndpointType::Depth200,
+                WireWriteKind::Ping,
+                "queue_refused",
+            );
+            count_write_failure(
+                DhanEndpointType::MainFeed,
+                WireWriteKind::Subscribe,
+                "queue_refused",
+            );
+            count_write_failure(
+                DhanEndpointType::Depth20,
+                WireWriteKind::Unsubscribe,
+                "queue_refused",
+            );
+        });
+        assert_eq!(
+            fail_totals.counter(&format!(
+                "{CLIENT_KEEPALIVE_PING_METRIC}{{endpoint=depth_200,outcome=send_failed}}"
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            fail_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=main_feed,reason=send}}"
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            fail_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint=depth_20,reason=unsubscribe_send}}"
+            )),
+            Some(1)
+        );
     }
 }

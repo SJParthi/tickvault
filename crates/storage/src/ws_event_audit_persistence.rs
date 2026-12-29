@@ -177,13 +177,16 @@ pub async fn ensure_ws_event_audit_table(questdb_config: &QuestDbConfig) -> bool
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            error!(code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                %status, body = %body.chars().take(200).collect::<String>(),
-                "ws_event_audit: CREATE TABLE returned non-2xx");
+            if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                error!(
+                    code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                    status = %rej.status,
+                    error_envelope = rej.error_envelope,
+                    body = %rej.body_snippet,
+                    "ws_event_audit: CREATE TABLE returned non-2xx or error envelope"
+                );
+            }
         }
         Err(err) => error!(
             code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
@@ -205,13 +208,16 @@ pub async fn ensure_ws_event_audit_table(questdb_config: &QuestDbConfig) -> bool
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            error!(code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                %status, body = %body.chars().take(200).collect::<String>(),
-                "ws_event_audit: ALTER ADD COLUMN feed returned non-2xx");
+            if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                error!(
+                    code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                    status = %rej.status,
+                    error_envelope = rej.error_envelope,
+                    body = %rej.body_snippet,
+                    "ws_event_audit: ALTER ADD COLUMN feed returned non-2xx or error envelope"
+                );
+            }
         }
         Err(err) => error!(
             code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
@@ -230,14 +236,17 @@ pub async fn ensure_ws_event_audit_table(questdb_config: &QuestDbConfig) -> bool
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                error!(code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                    %status, body = %body.chars().take(200).collect::<String>(),
-                    ddl = %ddl,
-                    "ws_event_audit: ALTER ADD COLUMN (subscription change) returned non-2xx");
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    error!(
+                        code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        ddl = %ddl,
+                        "ws_event_audit: ALTER ADD COLUMN (subscription change) returned non-2xx or error envelope"
+                    );
+                }
             }
             Err(err) => error!(
                 code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
@@ -261,15 +270,19 @@ pub async fn ensure_ws_event_audit_table(questdb_config: &QuestDbConfig) -> bool
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => true,
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            error!(code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
-                %status, body = %body.chars().take(200).collect::<String>(),
-                "ws_event_audit: DEDUP ENABLE UPSERT KEYS returned non-2xx");
-            false
-        }
+        Ok(resp) => match crate::http_client::check_questdb_ddl_response(resp).await {
+            Ok(()) => true,
+            Err(rej) => {
+                error!(
+                    code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
+                    status = %rej.status,
+                    error_envelope = rej.error_envelope,
+                    body = %rej.body_snippet,
+                    "ws_event_audit: DEDUP ENABLE UPSERT KEYS returned non-2xx or error envelope"
+                );
+                false
+            }
+        },
         Err(err) => {
             error!(
                 code = ErrorCode::AuditWs01EventWriteFailed.code_str(),

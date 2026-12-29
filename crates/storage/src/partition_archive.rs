@@ -7665,6 +7665,102 @@ mod stub_integration_tests {
             .expect("big request");
         assert_eq!(read_body_capped(big).await.expect("big body").len(), cap);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_wave50_apply_crossverify_hold_new_and_worklist_sizes() {
+        // 1. `apply_crossverify_hold` across all 4 decision arms: Hold,
+        //    OverrideAfterCeiling, Proceed, and Unparseable.
+        let (qdb_500, _) = spawn_stub(Arc::new(|_: &SeenRequest| {
+            (500, Vec::new(), b"server error".to_vec())
+        }))
+        .await;
+        let (ilp_url, _) = spawn_stub(ilp_responder(204)).await;
+        let objects = Arc::new(Mutex::new(HashMap::new()));
+        let (s3_url, _) = spawn_stub(s3_responder(objects)).await;
+
+        let today_ist = chrono::Utc::now()
+            .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+            .date_naive();
+        let hold_day = today_ist - chrono::TimeDelta::days(1);
+        let proceed_day = today_ist - chrono::TimeDelta::days(2);
+        let override_day = today_ist - chrono::TimeDelta::days(MAX_CROSSVERIFY_HOLD_DAYS + 2);
+
+        let archiver_500 = build_archiver(
+            &qdb_500,
+            &ilp_url,
+            &s3_url,
+            PartitionRetentionConfig::default(),
+        )
+        .await
+        .with_verified_day_gate(Arc::new(move |d| d == proceed_day));
+
+        let worklist = vec![
+            ("ticks", format!("{hold_day}T10")),
+            ("ticks", format!("{override_day}T10")),
+            ("ticks", format!("{proceed_day}T10")),
+            ("ticks", "not-a-date".to_string()),
+        ];
+        let mut summary = ArchiveRunSummary::default();
+        let kept = archiver_500.apply_crossverify_hold(worklist, &mut summary);
+        assert_eq!(summary.held_unverified, 1);
+        assert_eq!(kept.len(), 3);
+        assert!(
+            kept.iter()
+                .any(|(_, p)| p.starts_with(&override_day.to_string()))
+        );
+        assert!(
+            kept.iter()
+                .any(|(_, p)| p.starts_with(&proceed_day.to_string()))
+        );
+        assert!(kept.iter().any(|(_, p)| p == "not-a-date"));
+
+        // 2. `worklist_sizes`: HTTP 500 returns None; HTTP 200 returns mapped sizes.
+        let wl_probe = vec![("ticks", "2026-04-01T09".to_string())];
+        assert!(
+            archiver_500
+                .worklist_sizes(&wl_probe, &[("ticks", 24)])
+                .await
+                .is_none(),
+            "HTTP 500 partition_sizes must make worklist_sizes return None"
+        );
+
+        let (qdb_200, _) = spawn_stub(Arc::new(|_: &SeenRequest| {
+            let body = r#"{"columns":[{"name":"name"},{"name":"diskSize"}],"dataset":[["2026-04-01T09",4096]]}"#;
+            (200, Vec::new(), body.as_bytes().to_vec())
+        }))
+        .await;
+        let archiver_200 = build_archiver(
+            &qdb_200,
+            &ilp_url,
+            &s3_url,
+            PartitionRetentionConfig::default(),
+        )
+        .await;
+        let sizes = archiver_200
+            .worklist_sizes(&wl_probe, &[("ticks", 24)])
+            .await
+            .expect("HTTP 200 worklist_sizes succeeds");
+        assert_eq!(
+            sizes.get(&("ticks", "2026-04-01T09".to_string())),
+            Some(&4096)
+        );
+
+        // 3. `PartitionArchiver::new` with explicit `archive_bucket`.
+        let qdb = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 9000,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let cfg_with_bucket = PartitionRetentionConfig {
+            archive_bucket: "tv-wave50-test-bucket".to_string(),
+            ..PartitionRetentionConfig::default()
+        };
+        let created = PartitionArchiver::new(&qdb, &cfg_with_bucket)
+            .await
+            .expect("PartitionArchiver::new must succeed with explicit bucket");
+        assert!(created.is_some());
+    }
 }
 
 // PR AA step 6 (owner Quote 51): the randomized 30-day proof of the archive

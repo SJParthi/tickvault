@@ -1220,4 +1220,109 @@ mod wave49_tests {
         assert!(ctrl.finish_close(t0, CloseOutcome::Flat, t0 + 1_000_000_000));
         assert_eq!(ctrl.close_pending(), None);
     }
+
+    #[test]
+    fn test_wave50_owner_control_checksum_exact_cap_version_saved_and_slam_dedup() {
+        // 1. Exact FNV-1a 64-bit vectors kill `checksum` `^` -> `|`.
+        assert_eq!(checksum(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(checksum(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(checksum(b"hello"), 0xa430_d846_80aa_bd0b);
+
+        let dir = TestDir::new("w50");
+        let t0 = 1_798_103_700_000_000_000_i64;
+
+        // 2. Valid file of EXACT size `MAX_FILE_BYTES` kills all 4 `>` -> `>=` / `==`
+        //    mutants on `meta.len()` and `raw.len()` in `read_doc`.
+        let exact_path = dir.path().join("exact-cap.json");
+        let doc = ControlDoc {
+            version: DOC_VERSION,
+            seq: 7,
+            ..ControlDoc::default()
+        };
+        let json = serde_json::to_string(&doc).expect("serialize ControlDoc");
+        let mut payload = format!("{json}\n{:016x}", checksum(json.as_bytes()));
+        let max_len = usize::try_from(MAX_FILE_BYTES).expect("MAX_FILE_BYTES fits usize");
+        assert!(payload.len() < max_len);
+        payload.push_str(&" ".repeat(max_len - payload.len()));
+        assert_eq!(payload.len(), max_len);
+        std::fs::write(&exact_path, payload.as_bytes()).expect("write exact-cap file");
+        let loaded = read_doc(&exact_path);
+        match loaded {
+            LoadedDoc::Doc(got) => {
+                assert_eq!(got.version, DOC_VERSION);
+                assert_eq!(got.seq, 7);
+            }
+            other => panic!("exact MAX_FILE_BYTES doc must load cleanly, got: {other:?}"),
+        }
+
+        // 3. Unreadable file in `OwnerControl::load` sets `doc.version = DOC_VERSION`.
+        let bad_path = dir.path().join("corrupt.json");
+        std::fs::write(&bad_path, "not-json\n0000000000000000\n").expect("write corrupt");
+        let ctrl_bad = OwnerControl::new();
+        assert!(matches!(
+            ctrl_bad.load(&bad_path, t0),
+            LoadedDoc::Unreadable(_)
+        ));
+        let bad_snap = ctrl_bad.snapshot();
+        assert_eq!(bad_snap.doc.version, DOC_VERSION);
+        assert!(bad_snap.saved);
+
+        // 4. `OwnerControl::apply` pre-lock gate slam (`r == request_id` vs `!=`),
+        //    `snapshot().saved`, and repeated `apply().saved`.
+        let state_path = dir.path().join("state.json");
+        let ctrl = Arc::new(OwnerControl::new());
+        assert_eq!(ctrl.load(&state_path, t0), LoadedDoc::Absent);
+        assert!(ctrl.snapshot().saved);
+
+        // Seed `recent_ids` with one entry ("req-1") while leaving `all_gate` unblocked.
+        let paused = ctrl
+            .apply(
+                &Action::Pause {
+                    recipe: "strat_alpha".to_owned(),
+                },
+                "req-1",
+                t0,
+            )
+            .expect("pause");
+        assert!(!paused.repeated);
+        assert!(paused.saved);
+        assert_ne!(ctrl.all_gate.load(Ordering::Acquire), BLOCKED);
+
+        // Hold `inner` lock while a second thread applies `Action::Stop` with a NEW
+        // `request_id = "req-2"`: with `r == request_id`, `already_seen` is false so
+        // `all_gate` slams to `BLOCKED` immediately BEFORE waiting on `self.lock()`.
+        // Under the `!=` mutant, `"req-1" != "req-2"` is true, so `all_gate` would NOT slam.
+        let guard = ctrl.lock();
+        let ctrl_t = Arc::clone(&ctrl);
+        let handle =
+            std::thread::spawn(move || ctrl_t.apply(&Action::Stop, "req-2", t0 + 1_000_000_000));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut slammed = false;
+        while std::time::Instant::now() < deadline {
+            if ctrl.all_gate.load(Ordering::Acquire) == BLOCKED {
+                slammed = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(guard);
+        let applied = handle
+            .join()
+            .expect("apply thread must not panic")
+            .expect("stop must apply");
+        assert!(
+            slammed,
+            "new Stop request_id must slam all_gate before acquiring inner lock"
+        );
+        assert!(!applied.repeated);
+        assert!(applied.saved);
+
+        // Repeated request returns `repeated: true, saved: true` (kills `delete !` on saved).
+        let repeated = ctrl
+            .apply(&Action::Stop, "req-2", t0 + 2_000_000_000)
+            .expect("repeated stop");
+        assert!(repeated.repeated);
+        assert!(repeated.saved);
+        assert!(ctrl.snapshot().saved);
+    }
 }

@@ -244,3 +244,76 @@ fn test_lines_answer_all_four_and_nothing_is_good_without_files() {
     assert_eq!(titles, [FILE, CHANGED, "Price steps", FREEZE]);
     assert!(lines.iter().all(|l| l.state != LineState::Good));
 }
+
+#[test]
+fn test_wave50_kept_or_read_runs_reader_outside_mutex() {
+    let kept = Mutex::new(None);
+    let sample = |contracts| FreezeMorning {
+        newest_limit: today(),
+        stale: false,
+        contracts,
+        with_limit: contracts,
+        names_without: 0,
+        problems: Vec::new(),
+    };
+
+    let mut lock_free_during_read = false;
+    let first = kept_or_read(&kept, today(), 100, || {
+        lock_free_during_read = kept.try_lock().is_ok();
+        Ok(sample(12))
+    })
+    .expect("first read succeeds");
+    assert!(
+        lock_free_during_read,
+        "kept mutex must be released before invoking read()"
+    );
+    assert_eq!(first.contracts, 12);
+
+    // Within TTL: served from cache without invoking read().
+    let mut called_on_hit = false;
+    let hit = kept_or_read(&kept, today(), 100 + FREEZE_KEPT_SECS - 1, || {
+        called_on_hit = true;
+        Ok(sample(99))
+    })
+    .expect("cached hit succeeds");
+    assert!(!called_on_hit, "cache hit must not invoke read()");
+    assert_eq!(hit.contracts, 12);
+
+    // Past TTL with reader error: lock released during read, error propagated,
+    // and stale cache entry is not replaced with an error.
+    let mut err_lock_free = false;
+    let err = kept_or_read(&kept, today(), 100 + FREEZE_KEPT_SECS, || {
+        err_lock_free = kept.try_lock().is_ok();
+        Err("disk busy".to_owned())
+    });
+    assert!(err_lock_free);
+    assert!(err.is_err());
+
+    // Monotonic store: a slower earlier (day, t_slow) read finishing after a
+    // fresher (day, t_slow + 5) entry was cached must NOT overwrite the fresher
+    // entry.
+    let t_slow = 100 + FREEZE_KEPT_SECS;
+    let slow_answer = kept_or_read(&kept, today(), t_slow, || {
+        let fresher = kept_or_read(&kept, today(), t_slow + 5, || Ok(sample(77)))
+            .expect("fresher concurrent read succeeds");
+        assert_eq!(fresher.contracts, 77);
+        Ok(sample(55))
+    })
+    .expect("slower earlier read succeeds");
+    assert_eq!(slow_answer.contracts, 55);
+
+    let mut called_after_race = false;
+    let cached = kept_or_read(&kept, today(), t_slow + 6, || {
+        called_after_race = true;
+        Ok(sample(999))
+    })
+    .expect("fresher cached entry survives");
+    assert!(
+        !called_after_race,
+        "fresher cached entry must remain valid after slower read completes"
+    );
+    assert_eq!(
+        cached.contracts, 77,
+        "slower earlier (day, now) read must not overwrite fresher (day, now + 5) entry"
+    );
+}

@@ -573,12 +573,15 @@ fn spill_status_body_in(dir: &Path) -> String {
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
     // `audit` (data/spill/audit/<table>) and `dlq` (data/dlq + replaying)
     // added 2026-12-03; `cas_dlq` added Wave-21; `held_cas_snapshots` and
-    // `cas_dlq_corrupt` added Wave-22; `audit_quarantine` added Wave-25.
+    // `cas_dlq_corrupt` added Wave-22; `audit_quarantine` added Wave-25;
+    // `ticks_quarantine` and `depth_quarantine` added Wave-50.
     for kind in [
         "ticks",
+        "ticks_quarantine",
         "held_cas_snapshots",
         "candles",
         "depth",
+        "depth_quarantine",
         "top_volume",
         "audit",
         "audit_quarantine",
@@ -588,6 +591,7 @@ fn spill_status_body_in(dir: &Path) -> String {
     ] {
         let (count, bytes, newest, truncated) = match kind {
             "ticks" => (ticks_count, ticks_bytes, ticks_newest.clone(), ticks_trunc),
+            "ticks_quarantine" => scan_ticks_quarantine(&dir.join("ticks")),
             "held_cas_snapshots" => (
                 held_cas_count,
                 held_cas_bytes,
@@ -600,6 +604,7 @@ fn spill_status_body_in(dir: &Path) -> String {
                 candle_newest.clone(),
                 candle_trunc,
             ),
+            "depth_quarantine" => scan_depth_quarantine(&dir.join("depth")),
             "audit" => scan_audit_spill(&dir.join("audit")),
             "audit_quarantine" => scan_audit_quarantine(&dir.join("audit")),
             "dlq" => scan_dlq_dir(&dlq_dir),
@@ -867,6 +872,49 @@ fn scan_spill_category(dir: &Path) -> SpillScanSummary {
             }
         }
     }
+    (count, bytes, newest.map(|(_, n)| n), truncated)
+}
+
+/// Scans `<ticks_spill_dir>/quarantine/` for quarantined tick spill files,
+/// excluding `held-cas_snapshots-*` (already surfaced under `cas_dlq_corrupt`)
+/// and the `uploaded/` marker subdirectory (non-recursive regular files only),
+/// bounded to [`MAX_SPILL_DIR_ENTRIES`] entries.
+fn scan_ticks_quarantine(ticks_spill_dir: &Path) -> SpillScanSummary {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
+    let mut budget = MAX_SPILL_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &ticks_spill_dir.join("quarantine"),
+        |name| !name.starts_with("held-cas_snapshots-") && name != "uploaded",
+        &mut budget,
+        &mut truncated,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    (count, bytes, newest.map(|(_, n)| n), truncated)
+}
+
+/// Scans `<depth_spill_dir>/quarantine/` for quarantined depth spill files,
+/// excluding the `uploaded/` marker subdirectory (non-recursive regular files
+/// only), bounded to [`MAX_SPILL_DIR_ENTRIES`] entries.
+fn scan_depth_quarantine(depth_spill_dir: &Path) -> SpillScanSummary {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
+    let mut budget = MAX_SPILL_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &depth_spill_dir.join("quarantine"),
+        |name| name != "uploaded",
+        &mut budget,
+        &mut truncated,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
     (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
@@ -1764,8 +1812,10 @@ mod tests {
         let body_str = std::str::from_utf8(&body).unwrap();
         assert!(body_str.contains("\"exists\":false"));
         assert!(body_str.contains("\"ticks\""));
+        assert!(body_str.contains("\"ticks_quarantine\""));
         assert!(body_str.contains("\"candles\""));
         assert!(body_str.contains("\"depth\""));
+        assert!(body_str.contains("\"depth_quarantine\""));
         assert!(body_str.contains("\"audit_quarantine\""));
         assert!(body_str.contains("\"file_count\":0"));
         unsafe {
@@ -2021,6 +2071,14 @@ mod tests {
         );
         assert_eq!(
             v["categories"]["cas_dlq_corrupt"]["total_bytes"], 19,
+            "{body}"
+        );
+        assert_eq!(
+            v["categories"]["ticks_quarantine"]["file_count"], 0,
+            "held-cas_snapshots-* in ticks/quarantine must not double-count in ticks_quarantine: {body}"
+        );
+        assert_eq!(
+            v["categories"]["depth_quarantine"]["file_count"], 0,
             "{body}"
         );
 

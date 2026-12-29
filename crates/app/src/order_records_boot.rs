@@ -59,7 +59,8 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::market_hours::SessionDayInfo;
 use tickvault_storage::off_worker::off_worker;
 use tickvault_storage::partition_archive::daily_export::{
-    EXPORT_FORBIDDEN_FROM_SECS_IST, export_window_open_on, ist_now, session_info,
+    EXPORT_FORBIDDEN_FROM_SECS_IST, export_window_open_at, export_window_open_on, ist_now,
+    session_info,
 };
 use tickvault_storage::partition_archive::order_records::{
     BUSY_HOLD_SECS, ORDER_RECORDS_TEMP_DIR, OrderRecords, SealOutcome, exports_were_full,
@@ -146,10 +147,17 @@ fn records_window_open(date: NaiveDate, info: SessionDayInfo, secs: u32) -> bool
             || secs >= records_open_secs(date, info))
 }
 
-/// [`records_window_open`] now.
+/// Whether order records may be copied at IST `(date, secs)`: combines the
+/// cross-midnight-aware [`export_window_open_at`] (closing winter
+/// `00:00:00..00:00:59 D+1`) with [`records_window_open`].
+fn records_window_open_at(date: NaiveDate, secs: u32) -> bool {
+    export_window_open_at(date, secs) && records_window_open(date, session_info(date), secs)
+}
+
+/// [`records_window_open_at`] now.
 fn window_open_now() -> bool {
     let (date, secs) = ist_now();
-    records_window_open(date, session_info(date), secs)
+    records_window_open_at(date, secs)
 }
 
 /// Whether `prev_day` (`date - 1`) still has an active post-midnight settle
@@ -542,7 +550,7 @@ async fn run_daily(questdb: QuestDbConfig, cfg: PartitionRetentionConfig) {
         tokio::time::sleep(POLL).await;
         let (date, secs) = ist_now();
         let info = session_info(date);
-        if !records_window_open(date, info, secs) {
+        if !records_window_open_at(date, secs) {
             continue;
         }
         if look != Some(look_of(date, secs)) {
@@ -1214,6 +1222,21 @@ mod tests {
             ilp_port: 9009,
         };
         assert!(!spawn_order_records(questdb, cfg));
+    }
+
+    #[test]
+    fn test_wave50_records_window_open_at_blocks_winter_post_midnight_leak() {
+        let mk = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).expect("valid date");
+        let winter_tue = mk(2026, 12, 15);
+        let winter_sat = mk(2026, 12, 19);
+        let jan1 = mk(2027, 1, 1);
+        assert!(!records_window_open_at(winter_tue, 0));
+        assert!(!records_window_open_at(winter_tue, 59));
+        assert!(records_window_open_at(winter_tue, 60));
+        assert!(!records_window_open_at(winter_sat, 30));
+        assert!(records_window_open_at(winter_sat, 60));
+        assert!(!records_window_open_at(jan1, 30));
+        assert!(records_window_open_at(jan1, 60));
     }
 
     proptest! {

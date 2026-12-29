@@ -7821,6 +7821,129 @@ mod wave44_cache_tests {
             .contains("does not exist")
         );
     }
+
+    #[test]
+    fn test_wave50_depth_writer_invalid_conf_spares_and_spill_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "tv-w50-depth-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        // 1. `DepthWriter::new` with invalid conf falls back lazily with `sender = None`.
+        let bad_cfg = QuestDbConfig {
+            host: "127.0.0.1:9000;request_timeout=notanumber".to_string(),
+            http_port: 9000,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let invalid_writer = DepthWriter::new(&bad_cfg, Feed::Dhan);
+        assert!(invalid_writer.sender.is_none());
+
+        // 2. `spare_staged_allocations_for_test` on plain `for_test_book` (empty)
+        //    and on an offloaded book writer after one flush/recycle cycle.
+        let plain_book = DepthWriter::for_test_book(Feed::Dhan);
+        assert!(plain_book.spare_staged_allocations_for_test().is_empty());
+
+        let (mut producer, mut sink, rx) =
+            DepthWriter::for_test_book(Feed::Dhan).split_for_offload();
+        let recycle_dir = root.join("recycle_spill");
+        std::fs::create_dir_all(&recycle_dir).expect("mkdir recycle");
+        sink.spill_dir = recycle_dir;
+        let prices = [24_500.25_f64; 5];
+        let quantities = [750.0_f64; 5];
+        let orders = [3.0_f64; 5];
+        let row = DepthBookRow {
+            security_id: 52_000,
+            segment: "NSE_FNO",
+            depth_kind: DEPTH_KIND_5,
+            side: DEPTH_SIDE_BID,
+            prices: &prices,
+            quantities: &quantities,
+            orders: &orders,
+            capture_seq: 0,
+            ts_nanos: 1_793_268_000_000_000_000,
+        };
+        producer.append_book_row(&row).expect("append book row");
+        producer.flush().expect("offload book flush");
+        let mut batch = rx.try_recv().expect("queued book batch");
+        let _ = sink.write(&mut batch);
+        let spares = producer.spare_staged_allocations_for_test();
+        assert_eq!(spares.len(), 1);
+        assert_eq!(
+            producer.spare_staged_allocations_for_test(),
+            spares,
+            "inspecting spare lane must return identical addresses in order"
+        );
+
+        // 3. `spill_failed_depth_ilp`: headroom u64::MAX (RefuseNoRoom), cap_bytes = 0
+        //    (over-ceiling branch), and Unix FIFO (!is_file()).
+        let spill_dir = root.join("depth_spill");
+        std::fs::create_dir_all(&spill_dir).expect("mkdir depth_spill");
+        let now_secs: i64 = 1_796_900_000;
+        let payload = b"market_depth,feed=dhan security_id=1i 1796900000000000000\n";
+
+        let err = spill_failed_depth_ilp(
+            &spill_dir,
+            payload,
+            1,
+            Feed::Dhan,
+            now_secs,
+            u64::MAX,
+            u64::MAX,
+            None,
+        )
+        .expect_err("min_free_headroom_bytes = u64::MAX must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        let over_cap =
+            spill_failed_depth_ilp(&spill_dir, payload, 1, Feed::Dhan, now_secs, 0, 0, None);
+        assert!(
+            over_cap.is_ok()
+                || over_cap
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::StorageFull),
+            "cap_bytes = 0 must either allow with room or refuse with StorageFull: {over_cap:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo_dir = root.join("depth_fifo");
+            std::fs::create_dir_all(&fifo_dir).expect("mkdir depth_fifo");
+            let fifo_path = fifo_dir.join(format!(
+                "depth-dhan-{}.{}",
+                now_secs / 3_600,
+                crate::depth_spill_frame::DEPTH_FRAMED_SPILL_EXTENSION
+            ));
+            crate::test_fifo::create_fifo(&fifo_path).expect("create depth fifo");
+            let _fifo_reader = {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_path)
+                    .expect("open nonblocking reader on depth fifo")
+            };
+            let err = spill_failed_depth_ilp(
+                &fifo_dir,
+                payload,
+                1,
+                Feed::Dhan,
+                now_secs,
+                u64::MAX,
+                0,
+                None,
+            )
+            .expect_err("FIFO depth spill target must fail closed");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Why a depth row stamped `ts_nanos` is refused before it reaches the buffer,

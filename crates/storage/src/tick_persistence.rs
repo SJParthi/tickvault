@@ -8120,6 +8120,204 @@ mod spill_held_bytes_cache_tests {
         assert!(!v_closed.ticks.accepted && !v_closed.ticks.refused_by_server);
         assert!(!v_closed.tick_quotes.accepted && !v_closed.tick_quotes.refused_by_server);
     }
+
+    #[test]
+    fn test_wave50_spill_failed_ilp_to_and_offload_writer_set_aside_and_rescue_coverage() {
+        let root = std::env::temp_dir().join(format!(
+            "tv-w50-tick-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let spill_dir = root.join("spill");
+        std::fs::create_dir_all(&spill_dir).expect("mkdir spill");
+        let now_secs: i64 = 1_796_900_000;
+        let payload = b"ticks,feed=dhan security_id=1i 1796900000000000000\n";
+
+        // 1. `spill_failed_ilp_to`: Soft reserve MAX (OverCeilingNoRoom), Soft reserve 0
+        //    (OverCeilingWithRoom), Hard ceiling, and free_reserve u64::MAX (RefuseNoRoom).
+        let soft_no_room = IlpSpillSpec {
+            ceiling: || 0,
+            ceiling_kind: SpillCeilingKind::Soft { reserve: u64::MAX },
+            free_reserve: 0,
+            drain_held: None,
+            ..tick_spill_spec(&spill_dir, Feed::Dhan)
+        };
+        let err = spill_failed_ilp_to(&soft_no_room, payload, now_secs, None)
+            .expect_err("Soft reserve u64::MAX must refuse over-ceiling");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        let soft_with_room = IlpSpillSpec {
+            ceiling: || 0,
+            ceiling_kind: SpillCeilingKind::Soft { reserve: 0 },
+            free_reserve: 0,
+            drain_held: None,
+            ..tick_spill_spec(&spill_dir, Feed::Dhan)
+        };
+        let ok_path = spill_failed_ilp_to(&soft_with_room, payload, now_secs, None)
+            .expect("Soft reserve 0 allows over-ceiling write");
+        assert!(ok_path.is_file());
+
+        let hard_ceiling = IlpSpillSpec {
+            ceiling: || 0,
+            ceiling_kind: SpillCeilingKind::Hard,
+            free_reserve: 0,
+            drain_held: None,
+            ..tick_spill_spec(&spill_dir, Feed::Dhan)
+        };
+        let err = spill_failed_ilp_to(&hard_ceiling, payload, now_secs, None)
+            .expect_err("Hard ceiling at 0 must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        let reserve_max = IlpSpillSpec {
+            ceiling: || u64::MAX,
+            free_reserve: u64::MAX,
+            drain_held: None,
+            ..tick_spill_spec(&spill_dir, Feed::Dhan)
+        };
+        let err = spill_failed_ilp_to(&reserve_max, payload, now_secs, None)
+            .expect_err("free_reserve u64::MAX must refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+
+        #[cfg(unix)]
+        {
+            let fifo_dir = root.join("fifo_spill");
+            std::fs::create_dir_all(&fifo_dir).expect("mkdir fifo_dir");
+            let fifo_path = fifo_dir.join(format!("ticks-dhan-{}.ilp", now_secs / 3_600));
+            crate::test_fifo::create_fifo(&fifo_path).expect("create fifo");
+            let fifo_spec = IlpSpillSpec {
+                ceiling: || u64::MAX,
+                free_reserve: 0,
+                drain_held: None,
+                ..tick_spill_spec(&fifo_dir, Feed::Dhan)
+            };
+            let err = spill_failed_ilp_to(&fifo_spec, payload, now_secs, None)
+                .expect_err("FIFO spill target must fail closed");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // 2. `TickWriterSink::set_aside_rows`: aux_rows == 0, CasSnapshots Ok,
+        //    CasSnapshots regular-file spill_dir Err -> DLQ rescue, Ticks regular-file spill_dir Err.
+        let cas_row = crate::cas_persistence::CasStockRow {
+            security_id: 2885,
+            segment: "NSE_EQ",
+            ts_ist_nanos: 1_796_900_000_000_000_000,
+            received_at_ist_nanos: Some(1_796_900_000_000_000_000),
+            capture_seq: 0,
+            iep: 100.0,
+            buy_qty_at_iep: 10,
+            sell_qty_at_iep: 10,
+            imbalance_qty: 0,
+            reference_price: 100.0,
+            has_market_orders: false,
+            depth: [tickvault_common::tick_types::MarketDepthLevel::default(); 5],
+        };
+        let set_aside_ok_dir = root.join("set_aside_ok");
+        std::fs::create_dir_all(&set_aside_ok_dir).expect("mkdir set_aside_ok");
+        let blocker_file = root.join("not_a_dir");
+        std::fs::write(&blocker_file, b"blocker").expect("write blocker file");
+
+        let mut w =
+            TickWriter::for_test(Feed::Dhan).with_spill_dir_for_test(set_aside_ok_dir.clone());
+        w.append_cas_stock(&cas_row).expect("stage cas");
+        let (mut producer, mut sink, rx) = w.split_for_offload();
+        producer.flush().expect("flush cas batch");
+        let mut cas_batch = rx.try_recv().expect("cas batch");
+        let _ = cas_batch
+            .staged
+            .encode_into(sink.feed, &mut sink.encode_buf);
+
+        // aux_rows == 0 no-op.
+        sink.set_aside_rows(
+            &cas_batch,
+            0,
+            crate::ilp_table_gate::GatedTable::CasSnapshots,
+        );
+        // CasSnapshots Ok -> creates held-cas_snapshots spill file.
+        sink.set_aside_rows(
+            &cas_batch,
+            1,
+            crate::ilp_table_gate::GatedTable::CasSnapshots,
+        );
+        assert!(
+            std::fs::read_dir(&set_aside_ok_dir)
+                .expect("read_dir")
+                .flatten()
+                .any(|e| e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("held-cas_snapshots-")),
+            "CasSnapshots set_aside_rows must create held-cas_snapshots spill file"
+        );
+        // CasSnapshots regular-file spill_dir Err -> DLQ rescue path.
+        sink.spill_dir = blocker_file.clone();
+        sink.set_aside_rows(
+            &cas_batch,
+            1,
+            crate::ilp_table_gate::GatedTable::CasSnapshots,
+        );
+        // Ticks regular-file spill_dir Err -> non-CAS drop path.
+        sink.set_aside_rows(&cas_batch, 1, crate::ilp_table_gate::GatedTable::Ticks);
+
+        // 3. `TickWriterSink::rescue`: rows == 0, CAS+tick Ok, CAS-only Err, CAS+tick Err.
+        let mut empty_batch = FlushBatch {
+            staged: StagedBatch::new(),
+            rows: 0,
+            min_seq: 0,
+            max_seq: 0,
+            unbacked: true,
+        };
+        sink.rescue(&mut empty_batch, "zero_rows", false);
+
+        // CAS + tick Ok.
+        let rescue_ok_dir = root.join("rescue_ok");
+        std::fs::create_dir_all(&rescue_ok_dir).expect("mkdir rescue_ok");
+        producer.append_cas_stock(&cas_row).expect("stage cas");
+        producer
+            .append_tick(&tests::sample_tick())
+            .expect("stage tick");
+        producer.flush().expect("flush mixed");
+        let mut mixed_ok = rx.try_recv().expect("mixed ok batch");
+        sink.encode_buf.clear();
+        let _ = mixed_ok.staged.encode_into(sink.feed, &mut sink.encode_buf);
+        sink.spill_dir = rescue_ok_dir.clone();
+        sink.rescue(&mut mixed_ok, "mixed_ok", false);
+        assert_eq!(mixed_ok.rows, 0);
+        assert!(
+            std::fs::read_dir(&rescue_ok_dir)
+                .expect("read rescue_ok")
+                .count()
+                > 0
+        );
+
+        // CAS-only Err (tick_rows == 0 early return after DLQ attempt).
+        sink.encode_buf.clear();
+        let _ = cas_batch
+            .staged
+            .encode_into(sink.feed, &mut sink.encode_buf);
+        sink.spill_dir = blocker_file.clone();
+        sink.rescue(&mut cas_batch, "cas_only_err", false);
+        assert_eq!(cas_batch.rows, 0);
+
+        // CAS + tick Err (both CAS DLQ rescue and tick loss error path).
+        producer.append_cas_stock(&cas_row).expect("stage cas 2");
+        producer
+            .append_tick(&tests::sample_tick())
+            .expect("stage tick 2");
+        producer.flush().expect("flush mixed 2");
+        let mut mixed_err = rx.try_recv().expect("mixed err batch");
+        sink.encode_buf.clear();
+        let _ = mixed_err
+            .staged
+            .encode_into(sink.feed, &mut sink.encode_buf);
+        sink.spill_dir = blocker_file;
+        sink.rescue(&mut mixed_err, "mixed_err", false);
+        assert_eq!(mixed_err.rows, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

@@ -7351,4 +7351,27 @@ mod tests {
             "valid YYYY-MM-DD dates pass"
         );
     }
+
+    #[test]
+    fn test_wave50_expired_live_gates_configured_cutoff_exact_today_boundary() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 5, 15).expect("valid date");
+        let configured = "2026-05-15";
+        assert_ne!(configured, default_sandbox_only_until().as_str());
+        assert_ne!(configured, SANDBOX_ONLY_UNTIL_DISABLE_SENTINEL);
+
+        // Exact equality `cutoff == today_ist` is not expired (`<`, not `<=`).
+        let on_day = expired_live_gates(today, configured);
+        assert!(
+            !on_day.contains(&"sandbox_only_until_configured"),
+            "cutoff == today_ist must not expire: {on_day:?}"
+        );
+
+        // One day past the cutoff (`cutoff < today_ist`) must expire.
+        let next_day = chrono::NaiveDate::from_ymd_opt(2026, 5, 16).expect("valid date");
+        let after = expired_live_gates(next_day, configured);
+        assert!(
+            after.contains(&"sandbox_only_until_configured"),
+            "cutoff < today_ist must expire: {after:?}"
+        );
+    }
 }

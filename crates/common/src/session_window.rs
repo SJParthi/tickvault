@@ -2323,4 +2323,93 @@ mod tests {
             86_100
         );
     }
+
+    #[test]
+    fn test_wave50_secs_of_day_zero_and_muhurat_grace_spillover_boundaries() {
+        // Kills `secs_of_day` `< 0` -> `<= 0`: exact epoch 0 yields Some(0), negative yields None.
+        assert_eq!(secs_of_day(0), Some(0));
+        assert_eq!(secs_of_day(NANOS_PER_SECOND - 1), Some(0));
+        assert_eq!(secs_of_day(-1), None);
+
+        // Muhurat ending at 23:58 (86_280s) so `prev_end + 120 == 86_400` and `prev_end + 121 == 86_401`.
+        let cfg = crate::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:45:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![crate::config::MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Late Muhurat".to_owned(),
+                session_start_ist: "23:00".to_owned(),
+                session_end_ist: "23:58".to_owned(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = crate::trading_calendar::TradingCalendar::from_config(&cfg).expect("calendar");
+        let ist_ns = |y: i32, mo: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .expect("date")
+                .and_hms_opt(hh, mm, ss)
+                .expect("hms")
+                .and_utc()
+                .timestamp()
+                * NANOS_PER_SECOND
+        };
+        let next_midnight = ist_ns(2026, 11, 9, 0, 0, 0);
+        let next_00_00_01 = ist_ns(2026, 11, 9, 0, 0, 1);
+        let next_00_00_59 = ist_ns(2026, 11, 9, 0, 0, 59);
+        let next_00_01_00 = ist_ns(2026, 11, 9, 0, 1, 0);
+        let next_00_03_00 = ist_ns(2026, 11, 9, 0, 3, 0);
+
+        // grace_secs == 0: no midnight spillover.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            next_midnight,
+            0,
+            Some(&cal),
+            false,
+        ));
+        // prev_end + grace == 86_400 exactly: zero spillover into next day.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            next_midnight,
+            120,
+            Some(&cal),
+            false,
+        ));
+        // prev_end + grace == 86_401: exact 1-second spillover [00:00:00, 00:00:01).
+        assert!(open_on_row_day_muhurat_with_calendar(
+            next_midnight,
+            121,
+            Some(&cal),
+            false,
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            next_00_00_01,
+            121,
+            Some(&cal),
+            false,
+        ));
+        // prev_end + 180 == 86_460: spillover [00:00:00, 00:01:00), and s == grace (00:03:00) is out.
+        assert!(open_on_row_day_muhurat_with_calendar(
+            next_00_00_59,
+            180,
+            Some(&cal),
+            false,
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            next_00_01_00,
+            180,
+            Some(&cal),
+            false,
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            next_00_03_00,
+            180,
+            Some(&cal),
+            false,
+        ));
+    }
 }

@@ -193,6 +193,26 @@ fn spawn_mock_http() -> u16 {
                     )
                 } else if path.contains("badjson") {
                     ("200 OK", "application/json", "not-a-json-body".to_string())
+                } else if path.contains("err200null") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"error":null,"dataset":[[1]],"count":1}"#.to_string(),
+                    )
+                } else if path.contains("err200empty") {
+                    ("200 OK", "application/json", r#"{"error":""}"#.to_string())
+                } else if path.contains("err200obj") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"error":{"msg":"boom"}}"#.to_string(),
+                    )
+                } else if path.contains("err200") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"error":"table suspended","position":7}"#.to_string(),
+                    )
                 } else if path.starts_with("/exec?query=SELECT") {
                     (
                         "200 OK",
@@ -862,6 +882,57 @@ fn questdb_sql_and_tickvault_api_against_local_mock() {
         let out = inner_result(&resp);
         assert_eq!(out["ok"], false);
         assert!(out["error"].is_string());
+    }
+    {
+        let _env = EnvGuard::set(&[("TICKVAULT_QUESTDB_URL", base.as_str())]);
+        // Wave 50: HTTP 200 with a JSON `{"error": ...}` envelope MUST fail
+        // closed (`ok: false`) instead of reporting `ok: true`.
+        let resp = call_tool_via_line(&ctx, 10, "questdb_sql", json!({"query": "select err200"}));
+        let out = inner_result(&resp);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "table suspended");
+        assert_eq!(out["response"]["error"], "table suspended");
+        assert_eq!(out["sent_query"], "select err200 LIMIT 1000");
+
+        // `"error": null` is NOT an error envelope -> `ok: true`.
+        let resp_null = call_tool_via_line(
+            &ctx,
+            11,
+            "questdb_sql",
+            json!({"query": "select err200null"}),
+        );
+        let out_null = inner_result(&resp_null);
+        assert_eq!(out_null["ok"], true);
+        assert_eq!(out_null["response"]["count"], 1);
+
+        // `"error": ""` MUST still fail closed with a non-empty fallback message.
+        let resp_empty = call_tool_via_line(
+            &ctx,
+            12,
+            "questdb_sql",
+            json!({"query": "select err200empty"}),
+        );
+        let out_empty = inner_result(&resp_empty);
+        assert_eq!(out_empty["ok"], false);
+        assert_eq!(out_empty["error"], "QuestDB returned an error envelope");
+        assert_eq!(out_empty["response"]["error"], "");
+
+        // `"error": {"msg":"boom"}` MUST fail closed with serialized object error.
+        let resp_obj = call_tool_via_line(
+            &ctx,
+            13,
+            "questdb_sql",
+            json!({"query": "select err200obj"}),
+        );
+        let out_obj = inner_result(&resp_obj);
+        assert_eq!(out_obj["ok"], false);
+        assert!(
+            out_obj["error"]
+                .as_str()
+                .expect("serialized error string")
+                .contains("boom"),
+            "{out_obj}"
+        );
     }
     {
         let _env = EnvGuard::set(&[("TICKVAULT_QUESTDB_URL", base.as_str())]);

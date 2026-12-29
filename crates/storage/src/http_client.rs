@@ -353,6 +353,112 @@ pub async fn try_rename_legacy_table(
     }
 }
 
+/// Maximum response body bytes read when inspecting a QuestDB `/exec` DDL
+/// reply for a soft-200 `{"error": ...}` envelope or error diagnostics.
+pub(crate) const MAX_QUESTDB_DDL_BODY_BYTES: usize = 64 * 1024;
+
+/// Failure details returned by [`check_questdb_ddl_response`] when a QuestDB
+/// `/exec` DDL reply is non-2xx, carries a soft-200 `{"error": ...}` JSON
+/// envelope, exceeds [`MAX_QUESTDB_DDL_BODY_BYTES`], or fails while streaming.
+#[derive(Debug)]
+pub(crate) struct QuestDbDdlReject {
+    pub(crate) status: reqwest::StatusCode,
+    pub(crate) error_envelope: bool,
+    pub(crate) body_unreadable: bool,
+    pub(crate) body_snippet: String,
+}
+
+impl fmt::Display for QuestDbDdlReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.body_unreadable {
+            write!(
+                f,
+                "status {} (DDL response body unreadable or exceeded {} bytes): {}",
+                self.status, MAX_QUESTDB_DDL_BODY_BYTES, self.body_snippet
+            )
+        } else if self.error_envelope {
+            write!(
+                f,
+                "status {} with QuestDB error envelope: {}",
+                self.status, self.body_snippet
+            )
+        } else {
+            write!(f, "status {}: {}", self.status, self.body_snippet)
+        }
+    }
+}
+
+impl std::error::Error for QuestDbDdlReject {}
+
+/// Reads a QuestDB `/exec` DDL response body up to [`MAX_QUESTDB_DDL_BODY_BYTES`]
+/// and fails closed on non-2xx status, soft-200 `{"error": ...}` envelopes,
+/// bodies exceeding the 64 KiB cap, or transport read errors.
+pub(crate) async fn check_questdb_ddl_response(
+    mut resp: reqwest::Response,
+) -> Result<(), QuestDbDdlReject> {
+    let status = resp.status();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_QUESTDB_DDL_BODY_BYTES.saturating_sub(bytes.len());
+                if chunk.len() > room {
+                    bytes.extend_from_slice(chunk.get(..room).unwrap_or_default());
+                    truncated = true;
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let msg = redact_userinfo(&err.to_string());
+                let body_snippet = msg
+                    .get(..msg.floor_char_boundary(200))
+                    .unwrap_or("")
+                    .to_owned();
+                return Err(QuestDbDdlReject {
+                    status,
+                    error_envelope: false,
+                    body_unreadable: true,
+                    body_snippet,
+                });
+            }
+        }
+    }
+    let body = String::from_utf8_lossy(&bytes);
+    let body_ref: &str = body.as_ref();
+    let body_snippet = body_ref
+        .get(..body_ref.floor_char_boundary(200))
+        .unwrap_or("")
+        .to_owned();
+    if !status.is_success() {
+        return Err(QuestDbDdlReject {
+            status,
+            error_envelope: false,
+            body_unreadable: false,
+            body_snippet,
+        });
+    }
+    if truncated {
+        return Err(QuestDbDdlReject {
+            status,
+            error_envelope: false,
+            body_unreadable: true,
+            body_snippet,
+        });
+    }
+    if crate::depth_persistence::questdb_http_200_error_envelope(body_ref).is_some() {
+        return Err(QuestDbDdlReject {
+            status,
+            error_envelope: true,
+            body_unreadable: false,
+            body_snippet,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +813,156 @@ mod wave45_http_client_tests {
             .await
             .expect("302 response must be returned without following redirect");
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_wave50_check_questdb_ddl_response_enforces_envelope_status_and_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(raw_response: Vec<u8>) -> std::net::SocketAddr {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req).await;
+                    let _ = stream.write_all(&raw_response).await;
+                }
+            });
+            addr
+        }
+
+        let client = build_probe_client(2).expect("probe client");
+
+        // 1. Clean 200 OK DDL reply passes.
+        let ok_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ddl\":\"OK\"}"
+                .to_vec(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{ok_addr}/exec"))
+            .send()
+            .await
+            .expect("send ok");
+        assert!(check_questdb_ddl_response(resp).await.is_ok());
+
+        // 2. HTTP 200 JSON error envelope fails closed.
+        let env_body = r#"{"error":"table suspended"}"#;
+        let env_addr = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{env_body}",
+                env_body.len()
+            )
+            .into_bytes(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{env_addr}/exec"))
+            .send()
+            .await
+            .expect("send env");
+        let rej = check_questdb_ddl_response(resp)
+            .await
+            .expect_err("soft-200 error envelope must fail closed");
+        assert_eq!(rej.status, reqwest::StatusCode::OK);
+        assert!(rej.error_envelope);
+        assert!(!rej.body_unreadable);
+        assert!(rej.to_string().contains("error envelope"));
+
+        // 3a. Exact `MAX_QUESTDB_DDL_BODY_BYTES`-byte HTTP 200 OK JSON passes
+        //     (kills `>` -> `>=` at chunk cap check and `64 * 1024` -> `64 + 1024`).
+        let ok_prefix = r#"{"ddl":"OK"}"#;
+        let exact_body = format!(
+            "{ok_prefix}{}",
+            " ".repeat(MAX_QUESTDB_DDL_BODY_BYTES - ok_prefix.len())
+        );
+        assert_eq!(exact_body.len(), MAX_QUESTDB_DDL_BODY_BYTES);
+        let exact_addr = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{exact_body}",
+                exact_body.len()
+            )
+            .into_bytes(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{exact_addr}/exec"))
+            .send()
+            .await
+            .expect("send exact cap");
+        assert!(
+            check_questdb_ddl_response(resp).await.is_ok(),
+            "exact MAX_QUESTDB_DDL_BODY_BYTES 200 OK JSON must be accepted"
+        );
+
+        // 3b. `MAX_QUESTDB_DDL_BODY_BYTES + 1`-byte HTTP 200 fails closed with
+        //     200-byte snippet and byte ceiling in Display.
+        let huge = "a".repeat(MAX_QUESTDB_DDL_BODY_BYTES + 1);
+        let huge_addr = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge}",
+                huge.len()
+            )
+            .into_bytes(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{huge_addr}/exec"))
+            .send()
+            .await
+            .expect("send huge");
+        let rej = check_questdb_ddl_response(resp)
+            .await
+            .expect_err("oversized 200 body must fail closed");
+        assert!(rej.body_unreadable);
+        assert!(!rej.error_envelope);
+        assert_eq!(rej.body_snippet.len(), 200);
+        let huge_disp = rej.to_string();
+        assert!(huge_disp.contains("exceeded"));
+        assert!(huge_disp.contains(&MAX_QUESTDB_DDL_BODY_BYTES.to_string()));
+
+        // 4. Non-2xx status fails closed with non-envelope rejection and snippet.
+        let bad_body = r#"{"error":"syntax error"}"#;
+        let bad_addr = serve_once(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            )
+            .into_bytes(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{bad_addr}/exec"))
+            .send()
+            .await
+            .expect("send 400");
+        let rej = check_questdb_ddl_response(resp)
+            .await
+            .expect_err("400 must fail closed");
+        assert_eq!(rej.status, reqwest::StatusCode::BAD_REQUEST);
+        assert!(!rej.error_envelope);
+        assert!(!rej.body_unreadable);
+        assert!(rej.body_snippet.contains("syntax error"));
+        let bad_disp = rej.to_string();
+        assert!(bad_disp.contains("400"));
+        assert!(!bad_disp.contains("error envelope"));
+
+        // 5. Premature EOF (Content-Length: 100, connection closes after 5 bytes)
+        //    fails closed with `body_unreadable = true` and `error_envelope = false`.
+        let eof_addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ddl".to_vec(),
+        )
+        .await;
+        let resp = client
+            .get(format!("http://{eof_addr}/exec"))
+            .send()
+            .await
+            .expect("send premature eof");
+        let rej = check_questdb_ddl_response(resp)
+            .await
+            .expect_err("premature EOF must fail closed");
+        assert!(rej.body_unreadable);
+        assert!(!rej.error_envelope);
     }
 }

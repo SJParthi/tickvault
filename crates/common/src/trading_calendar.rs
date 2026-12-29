@@ -2210,4 +2210,53 @@ mod tests {
         assert_eq!(cal.next_trading_day(NaiveDate::MAX), NaiveDate::MAX);
         assert_eq!(cal.next_trading_day(prev), prev);
     }
+
+    #[test]
+    fn test_wave50_covers_year_range_and_open_boundary_seconds() {
+        let mut cfg = make_test_config();
+        cfg.nse_holidays = vec![crate::config::NseHolidayEntry {
+            date: "2026-05-01".to_owned(),
+            name: "Maharashtra Day".to_owned(),
+        }];
+        cfg.muhurat_trading_dates = vec![crate::config::MuhuratTradingEntry {
+            date: "2026-11-08".to_owned(),
+            name: "Diwali Muhurat".to_owned(),
+            session_start_ist: "18:00".to_owned(),
+            session_end_ist: "19:00".to_owned(),
+        }];
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+        let d = |y: i32, m: u32, day: u32| NaiveDate::from_ymd_opt(y, m, day).expect("date");
+        assert!(cal.covers_year_range(d(2026, 1, 1), d(2026, 12, 31)));
+        assert!(!cal.covers_year_range(d(2025, 12, 31), d(2026, 6, 1)));
+        assert!(!cal.covers_year_range(d(2026, 6, 1), d(2027, 1, 1)));
+        assert!(!cal.covers_year_range(d(2026, 6, 2), d(2026, 6, 1)));
+
+        let ist_unix = |y: i32, m: u32, day: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+            d(y, m, day)
+                .and_hms_opt(hh, mm, ss)
+                .expect("hms")
+                .and_utc()
+                .timestamp()
+                - i64::from(IST_UTC_OFFSET_SECONDS)
+        };
+        // Regular trading day 2026-05-13 exact 08:59:59 vs 09:00:00.
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 5, 13, 8, 59, 59)),
+            Some(1)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 5, 13, 9, 0, 0)),
+            Some(0)
+        );
+        // Muhurat day 2026-11-08 exact 17:59:59 vs 18:00:00.
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 17, 59, 59)),
+            Some(1)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 18, 0, 0)),
+            Some(0)
+        );
+    }
 }

@@ -2173,4 +2173,49 @@ mod tests {
             0
         ));
     }
+
+    #[test]
+    fn test_wave50_is_start_of_region_and_render_workspace_totals() {
+        // Kills `is_start_of_region` (`-> true` and both `&&` -> `||`).
+        let mk = |is_gap_region, has_count, is_region_entry| Segment {
+            line: 1,
+            count: 1,
+            has_count,
+            is_region_entry,
+            is_gap_region,
+        };
+        assert!(is_start_of_region(&mk(false, true, true)));
+        assert!(!is_start_of_region(&mk(true, true, true)));
+        assert!(!is_start_of_region(&mk(false, false, true)));
+        assert!(!is_start_of_region(&mk(false, true, false)));
+
+        // Kills `render` workspace accumulation `+=` -> `*=` on lines and covered.
+        let mut report = Report::default();
+        report.crates.insert(
+            "common".to_owned(),
+            CrateReport {
+                gate: Tally {
+                    lines: 12,
+                    covered: 9,
+                },
+                all: Tally {
+                    lines: 11,
+                    covered: 8,
+                },
+                production: Tally {
+                    lines: 10,
+                    covered: 7,
+                },
+                test: Tally {
+                    lines: 1,
+                    covered: 1,
+                },
+            },
+        );
+        let rendered = render(&report, &(None, BTreeMap::new()));
+        assert!(
+            rendered.contains("| **workspace** | 75.00 | 72.72 | 70.00 | 7 of 10 | 1 | - |"),
+            "workspace totals row must accumulate lines and covered via +=: {rendered}"
+        );
+    }
 }

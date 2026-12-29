@@ -372,17 +372,19 @@ pub async fn ensure_day_repair_audit_table(questdb_config: &QuestDbConfig) -> bo
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => {
-                all_ok = false;
-                let status = resp.status();
-                error!(
-                    code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-                    stage = "ensure_ddl",
-                    %status,
-                    ddl = ddl.as_str(),
-                    "day_repair_audit: DDL returned non-2xx"
-                );
+                if let Err(rej) = crate::http_client::check_questdb_ddl_response(resp).await {
+                    all_ok = false;
+                    error!(
+                        code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                        stage = "ensure_ddl",
+                        status = %rej.status,
+                        error_envelope = rej.error_envelope,
+                        body = %rej.body_snippet,
+                        ddl = ddl.as_str(),
+                        "day_repair_audit: DDL returned non-2xx or error envelope"
+                    );
+                }
             }
             Err(err) => {
                 all_ok = false;
