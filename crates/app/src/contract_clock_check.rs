@@ -575,21 +575,31 @@ mod wave46_tests {
     fn test_wave46_unauthorized_bse_contracts_stay_not_judged() {
         let day_midnight = midnight(TODAY);
         let bankex = fut_row(70_001, "BSE", "FUTIDX", "BANKEX", TODAY);
-        let sensex_opt = opt_row(70_002, "BSE", "OPTIDX", "SENSEX", TODAY);
+        let bankex_opt = opt_row(70_002, "BSE", "OPTIDX", "BANKEX", TODAY);
         let bse_futstk = fut_row(70_003, "BSE", "FUTSTK", "SBIN", TODAY);
+        let sensex50_opt = opt_row(70_004, "BSE", "OPTIDX", "SENSEX50", TODAY);
+        let bse_optstk = opt_row(70_005, "BSE", "OPTSTK", "SBIN", TODAY);
 
-        for row in [&bankex, &sensex_opt, &bse_futstk] {
+        for row in [
+            &bankex,
+            &bankex_opt,
+            &bse_futstk,
+            &sensex50_opt,
+            &bse_optstk,
+        ] {
             assert_eq!(
                 clock_of_row(row, TODAY, SessionKind::Regular),
                 Err(CloseRefusal::VenueNotCovered)
             );
         }
 
-        let rows = vec![bankex, sensex_opt, bse_futstk];
+        let rows = vec![bankex, bankex_opt, bse_futstk, sensex50_opt, bse_optstk];
         let trades: Vec<LastTrade> = vec![
             ((70_001, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
             ((70_002, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
             ((70_003, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ((70_004, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
+            ((70_005, ExchangeSegment::BseFno), day_midnight + H15_30 - 1),
         ];
         let report = judge_last_trades(
             &preferred_derivative_rows(&rows, TODAY),
@@ -598,7 +608,19 @@ mod wave46_tests {
             SessionKind::Regular,
         );
         assert_eq!(report.verdict, ClockVerdict::NotJudged);
-        assert_eq!(report.unknown_contracts, 3);
+        assert_eq!(report.unknown_contracts, 5);
+
+        // Wave 52 Quote 72: BSE SENSEX OPTIDX is authorized and judges Clean.
+        let sensex_opt = opt_row(70_010, "BSE", "OPTIDX", "SENSEX", TODAY);
+        assert!(clock_of_row(&sensex_opt, TODAY, SessionKind::Regular).is_ok());
+        let sensex_report = judge_last_trades(
+            &preferred_derivative_rows(&[sensex_opt], TODAY),
+            &[((70_010, ExchangeSegment::BseFno), day_midnight + H15_30 - 1)],
+            TODAY,
+            SessionKind::Regular,
+        );
+        assert_eq!(sensex_report.verdict, ClockVerdict::Clean);
+        assert_eq!(sensex_report.unknown_contracts, 0);
     }
 
     #[test]
