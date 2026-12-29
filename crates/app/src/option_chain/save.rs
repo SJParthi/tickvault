@@ -30,7 +30,8 @@ use std::time::Duration;
 
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MCX_OPEN_SECS_OF_DAY_IST,
+    EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+    MCX_OPEN_SECS_OF_DAY_IST,
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
@@ -102,16 +103,16 @@ fn session_has(trading: Option<bool>, special: Option<(u32, u32)>, secs_of_day: 
 }
 
 /// Whether `segment` is inside its option-saving window at `minute_ist_secs`.
-/// `NSE_FNO` keeps `09:15..15:45 IST` (or Muhurat); `MCX_COMM` runs `09:00`
-/// through `mcx_close_secs_of_day_ist(date)` (`23:30` summer / `23:55` winter
-/// IST); all other segments (including `BSE_FNO`) are refused. Pure, O(1).
+/// `NSE_FNO` and `BSE_FNO` keep `09:15..15:45 IST` (or Muhurat); `MCX_COMM`
+/// runs `09:00` through `mcx_close_secs_of_day_ist(date)` (`23:30` summer /
+/// `23:55` winter IST); all other segments are refused. Pure, O(1).
 fn group_window_open(segment: u8, minute_ist_secs: i64, from_ns: i64, day_ok: bool) -> bool {
     if !day_ok {
         return false;
     }
     let sod = minute_ist_secs.rem_euclid(SECS_PER_DAY);
     match segment {
-        EXCHANGE_SEGMENT_NSE_FNO => {
+        EXCHANGE_SEGMENT_NSE_FNO | EXCHANGE_SEGMENT_BSE_FNO => {
             row_is_in_an_open_window(from_ns) && sod >= OPTIONS_OPEN_SECS_OF_DAY
         }
         EXCHANGE_SEGMENT_MCX_COMM => {
@@ -477,7 +478,7 @@ mod tests {
     #[test]
     fn test_wave47_rows_of_mcx_summer_winter_mixed_and_bse_refused() {
         use chrono::NaiveDate;
-        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_EQ;
         use tickvault_storage::ltt_correction::date_ist_day;
 
         let mixed_picture = |minute: i64| -> ChainSnapshot {
@@ -492,6 +493,10 @@ mod tests {
             let mut bse_row = blank_row(301, 8_000_000, OptionLeg::Ce);
             bse_row.segment = EXCHANGE_SEGMENT_BSE_FNO;
             bse_row.updated_ist_ns = Some(minute * NS);
+
+            let mut eq_row = blank_row(401, 130_000, OptionLeg::Ce);
+            eq_row.segment = EXCHANGE_SEGMENT_BSE_EQ;
+            eq_row.updated_ist_ns = Some(minute * NS);
 
             let group = |u: &str, seg: u8, rows: std::ops::Range<usize>| ChainGroup {
                 underlying: Arc::from(u),
@@ -522,8 +527,9 @@ mod tests {
                     group("NIFTY", EXCHANGE_SEGMENT_NSE_FNO, 0..1),
                     group("CRUDEOIL", EXCHANGE_SEGMENT_MCX_COMM, 1..2),
                     group("SENSEX", EXCHANGE_SEGMENT_BSE_FNO, 2..3),
+                    group("EQUITY", EXCHANGE_SEGMENT_BSE_EQ, 3..4),
                 ],
-                rows: vec![nse_row, mcx_row, bse_row],
+                rows: vec![nse_row, mcx_row, bse_row, eq_row],
             }
         };
 
@@ -533,17 +539,40 @@ mod tests {
             rows_of(&snap, 0.07).map(|r| r.segment).collect()
         };
 
-        // Winter day (2026-12-24): MCX [09:00, 23:55), NSE [09:15, 15:45), BSE always refused.
+        // Winter day (2026-12-24): MCX [09:00, 23:55), NSE & BSE_FNO [09:15, 15:45),
+        // equity and unknown segments always refused.
         let winter = NaiveDate::from_ymd_opt(2026, 12, 24).expect("winter");
         assert!(segs_at(winter, 8, 59).is_empty());
         assert_eq!(segs_at(winter, 9, 0), vec!["MCX_COMM"]);
         assert_eq!(segs_at(winter, 9, 14), vec!["MCX_COMM"]);
-        assert_eq!(segs_at(winter, 9, 15), vec!["NSE_FNO", "MCX_COMM"]);
-        assert_eq!(segs_at(winter, 15, 44), vec!["NSE_FNO", "MCX_COMM"]);
+        assert_eq!(
+            segs_at(winter, 9, 15),
+            vec!["NSE_FNO", "MCX_COMM", "BSE_FNO"]
+        );
+        assert_eq!(
+            segs_at(winter, 15, 44),
+            vec!["NSE_FNO", "MCX_COMM", "BSE_FNO"]
+        );
         assert_eq!(segs_at(winter, 15, 45), vec!["MCX_COMM"]);
         assert_eq!(segs_at(winter, 22, 0), vec!["MCX_COMM"]);
         assert_eq!(segs_at(winter, 23, 54), vec!["MCX_COMM"]);
         assert!(segs_at(winter, 23, 55).is_empty());
+
+        let ten_am = date_ist_day(winter) * SECS_PER_DAY + 10 * 3_600;
+        let ten_am_ns = ten_am * NS;
+        assert!(group_window_open(
+            EXCHANGE_SEGMENT_BSE_FNO,
+            ten_am,
+            ten_am_ns,
+            true
+        ));
+        assert!(!group_window_open(
+            EXCHANGE_SEGMENT_BSE_EQ,
+            ten_am,
+            ten_am_ns,
+            true
+        ));
+        assert!(!group_window_open(99, ten_am, ten_am_ns, true));
 
         // Summer day (2026-07-15, US DST): MCX closes at 23:30 IST.
         let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");

@@ -403,23 +403,55 @@ fn test_wave46_bse_sensex_futidx_resolves_valid_clock_and_other_bse_refused() {
         assert_eq!(c.close_today_ist_secs - pre_cas_midnight, H15_30);
     }
 
-    // All other BSE rows MUST stay VenueNotCovered.
-    let sensex_opt = ContractRow {
-        i: 70_001,
+    // Wave 52: BSE SENSEX OPTIDX resolves to the same SEBI-harmonized Index clock
+    // (15:30 expiry day, 15:45 non-expiry day).
+    let bse_opt = |id: u64, class: &str, underlying: &str, expiry: u32| ContractRow {
+        i: id,
         x: "BSE".to_owned(),
-        c: "OPTIDX".to_owned(),
-        e: TODAY,
+        c: class.to_owned(),
+        e: expiry,
         s: 8_000_000,
         l: "CE".to_owned(),
-        u: "SENSEX".to_owned(),
+        u: underlying.to_owned(),
         z: 10,
     };
+    let sensex_opt_exp = clock_of_row(
+        &bse_opt(70_001, "OPTIDX", "SENSEX", TODAY),
+        TODAY,
+        SessionKind::Regular,
+    )
+    .expect("SENSEX OPTIDX expiring");
+    assert_eq!(sensex_opt_exp.kind, DerivativeKind::Index);
+    assert!(sensex_opt_exp.expires_today);
+    assert_eq!(sensex_opt_exp.close_today_ist_secs - midnight(), H15_30);
+    assert_eq!(sensex_opt_exp.expiry_close_ist_secs - midnight(), H15_30);
+
+    let sensex_opt_later = clock_of_row(
+        &bse_opt(70_011, "OPTIDX", " SENSEX ", LATER),
+        TODAY,
+        SessionKind::Regular,
+    )
+    .expect("SENSEX OPTIDX later");
+    assert_eq!(sensex_opt_later.kind, DerivativeKind::Index);
+    assert!(!sensex_opt_later.expires_today);
+    assert_eq!(sensex_opt_later.close_today_ist_secs - midnight(), H15_45);
+    assert_eq!(
+        sensex_opt_later.expiry_close_ist_secs - ist_midnight_secs(LATER).expect("later"),
+        H15_30
+    );
+
+    // All other BSE rows (BANKEX, SENSEX50, BSE OPTSTK, BSE FUTSTK, control chars)
+    // MUST stay VenueNotCovered.
     for refused in [
         fut_row(70_002, "BSE", "FUTIDX", "BANKEX", TODAY),
         fut_row(70_003, "BSE", "FUTIDX", "SENSEX50", TODAY),
-        sensex_opt,
         fut_row(70_004, "BSE", "FUTSTK", "SENSEX", TODAY),
         fut_row(70_005, "BSE", "FUTSTK", "SBIN", TODAY),
+        bse_opt(70_006, "OPTIDX", "BANKEX", TODAY),
+        bse_opt(70_007, "OPTIDX", "SENSEX50", TODAY),
+        bse_opt(70_008, "OPTSTK", "SENSEX", TODAY),
+        bse_opt(70_009, "OPTSTK", "SBIN", TODAY),
+        bse_opt(70_010, "OPTIDX", "SENSEX\n", TODAY),
     ] {
         assert_eq!(
             clock_of_row(&refused, TODAY, SessionKind::Regular),

@@ -136,9 +136,9 @@ use crate::contract_underlying_map::{
     ContractKey, contract_label, future_label, row_contract_label,
 };
 use crate::dhan_contract_universe::{
-    ContractRow, ContractSelection, FULL_CHAIN_INDEX_UNDERLYINGS,
-    MAX_EXPIRIES_PER_FUTURE_UNDERLYING, MIN_LEGS_FOR_A_REAL_EXPIRY, commodity_option_segment,
-    derivative_segment, future_segment,
+    BSE_OPTION_INDEX_UNDERLYINGS, ContractRow, ContractSelection, FULL_CHAIN_INDEX_UNDERLYINGS,
+    MAX_EXPIRIES_PER_FUTURE_UNDERLYING, MIN_LEGS_FOR_A_REAL_EXPIRY,
+    authorized_equity_index_option_segment, commodity_option_segment, future_segment,
 };
 use crate::dhan_live_crossverify_boot::{Completeness, Durability, LiveReadiness};
 
@@ -456,13 +456,17 @@ fn is_future_row(row: &ContractRow) -> bool {
 }
 
 /// Resolves the authorized segment of an option row:
-/// - `OPTIDX` / `OPTSTK` on `NSE` → `NSE_FNO` (BSE options strictly refused).
+/// - `OPTIDX` / `OPTSTK` on `NSE` → `NSE_FNO`.
+/// - `OPTIDX` on `BSE` for `"SENSEX"` ONLY (`BSE_OPTION_INDEX_UNDERLYINGS`) →
+///   `BSE_FNO` (`BANKEX`, `SENSEX50`, and all BSE `OPTSTK` strictly refused).
 /// - `OPTFUT` on `MCX` for the 10 authorized `MCX_MAJOR_OPTION_UNDERLYINGS` →
 ///   `MCX_COMM` (futures-only & unauthorized MCX commodities refused).
 /// Pure, O(n).
 fn authorized_option_segment(row: &ContractRow) -> Option<ExchangeSegment> {
     match option_class_of(row)? {
-        InstrumentClass::IndexOption | InstrumentClass::StockOption => derivative_segment(&row.x),
+        class @ (InstrumentClass::IndexOption | InstrumentClass::StockOption) => {
+            authorized_equity_index_option_segment(class, &row.x, &row.u)
+        }
         InstrumentClass::CommodityOption => {
             commodity_option_segment(InstrumentClass::CommodityOption, &row.x, &row.u)
         }
@@ -673,13 +677,21 @@ fn counts_as_a_future(row: &ContractRow, today_ymd: u32) -> bool {
     row.i != 0 && row.e != 0 && row.e >= today_ymd && authorized_future_segment(row).is_some()
 }
 
+/// Whether `row` is an admissible live authorized option leg on `today_ymd`:
+/// passes [`counts_as_a_leg`] AND resolves to an authorized option segment
+/// (`NSE_FNO`, BSE `SENSEX` `OPTIDX` -> `BSE_FNO`, or MCX major 10 `OPTFUT`).
+fn counts_as_an_authorized_leg(row: &ContractRow, today_ymd: u32) -> bool {
+    counts_as_a_leg(row, today_ymd) && authorized_option_segment(row).is_some()
+}
+
 /// Whether `row` takes over from `held` as the one row kept for their shared
-/// composite key: only a row the selector would admit replaces one it would
-/// not; otherwise the first row stays. The rule [`ExpiryIndex::by_key`]
+/// composite key: only an authorized live row the selector would admit
+/// replaces one it would not (expired, unusable, or unauthorized BSE/MCX
+/// option); otherwise the first row stays. The rule [`ExpiryIndex::by_key`]
 /// keeps, and the rule every per-id table built from the file must keep
 /// ([`preferred_option_rows`]). Pure, O(1).
 fn replaces_held_row(held: &ContractRow, row: &ContractRow, today_ymd: u32) -> bool {
-    !counts_as_a_leg(held, today_ymd) && counts_as_a_leg(row, today_ymd)
+    !counts_as_an_authorized_leg(held, today_ymd) && counts_as_an_authorized_leg(row, today_ymd)
 }
 
 /// Whether authorized future `row` replaces `held` for their shared composite
@@ -882,10 +894,14 @@ pub fn build_expiry_index<'a>(
         let Some(segment) = artifact_derivative_segment(&row.x, &row.c) else {
             continue;
         };
-        // On MCX_COMM, only the 10 authorized MCX_MAJOR_OPTION_UNDERLYINGS may
-        // enter `nearest` / `nearest_by_name`, so futures-only and unauthorized
-        // MCX commodities fail closed in BOTH Layer 1 and Layer 2.
-        if segment == ExchangeSegment::McxComm && authorized_option_segment(row).is_none() {
+        // On MCX_COMM and BSE_FNO, only authorized option underlyings
+        // (`MCX_MAJOR_OPTION_UNDERLYINGS` and `BSE_OPTION_INDEX_UNDERLYINGS`,
+        // i.e. BSE SENSEX `OPTIDX`) may enter `nearest` / `nearest_by_name`,
+        // so unauthorized commodities and unauthorized BSE options (`BANKEX`,
+        // `SENSEX50`, BSE `OPTSTK`) fail closed in BOTH Layer 1 and Layer 2.
+        if matches!(segment, ExchangeSegment::McxComm | ExchangeSegment::BseFno)
+            && authorized_option_segment(row).is_none()
+        {
             continue;
         }
         if counts_as_a_leg(row, today_ymd) {
@@ -948,28 +964,31 @@ pub fn build_expiry_index<'a>(
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let held = *slot.get();
-                // The first ADMISSIBLE row replaces the unusable ones, and any
-                // ambiguity recorded among those goes with them. The same rule
-                // `preferred_option_rows` applies for every per-id table.
+                // The first ADMISSIBLE authorized row replaces unusable or
+                // unauthorized ones, and any ambiguity recorded among those
+                // goes with them. The same rule `preferred_option_rows` applies
+                // for every per-id table.
                 if replaces_held_row(held, row, today_ymd) {
                     slot.insert(row);
                     index.ambiguous.remove(&key);
                     continue;
                 }
                 match (
-                    counts_as_a_leg(held, today_ymd),
-                    counts_as_a_leg(row, today_ymd),
+                    counts_as_an_authorized_leg(held, today_ymd),
+                    counts_as_an_authorized_leg(row, today_ymd),
                 ) {
-                    // An unusable duplicate (expired, no leg, no strike, no
-                    // underlying) is a row the selector never admits, so it
-                    // cannot be what the selector picked: it neither replaces
-                    // an admissible row nor makes the id ambiguous.
+                    // An unusable or unauthorized duplicate (expired, no leg,
+                    // no strike, no underlying, or unauthorized BSE/MCX option)
+                    // is a row the selector never admits, so it cannot be what
+                    // the selector picked: it neither replaces an admissible
+                    // authorized row nor makes the id ambiguous.
                     // (`(false, true)` was taken by `replaces_held_row` above.)
                     (true, false) | (false, true) => {}
-                    // Both admissible: two contracts the selector could pick
-                    // under one id. Both unusable: the selector picks neither,
-                    // so refusing costs no selected contract, and the daily
-                    // check keeps it unjudged (fail-closed).
+                    // Both admissible authorized: two contracts the selector
+                    // could pick under one id. Both unusable/unauthorized: the
+                    // selector picks neither, so refusing costs no selected
+                    // contract, and the daily check keeps it unjudged
+                    // (fail-closed).
                     (true, true) | (false, false) => {
                         if differs_as_a_contract(held, row) {
                             index.ambiguous.insert(key);
@@ -1070,23 +1089,23 @@ fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
         let opt_live = index
             .by_key
             .get(&key)
-            .is_some_and(|r| counts_as_a_leg(r, today_ymd));
+            .is_some_and(|r| counts_as_an_authorized_leg(r, today_ymd));
         let fut_live = index
             .futures_by_key
             .get(&key)
             .is_some_and(|r| counts_as_a_future(r, today_ymd));
         match (opt_live, fut_live) {
-            // Live option strictly beats expired/zero-expiry future.
+            // Live authorized option strictly beats expired/zero-expiry future.
             (true, false) => {
                 index.futures_by_key.remove(&key);
                 index.futures_ambiguous.remove(&key);
             }
-            // Live future strictly beats expired/unusable option.
+            // Live authorized future strictly beats expired/unusable/unauthorized option.
             (false, true) => {
                 index.by_key.remove(&key);
                 index.ambiguous.remove(&key);
             }
-            // Both live (or both expired/unusable across classes): ambiguous, fail-closed.
+            // Both live (or both expired/unusable/unauthorized across classes): ambiguous, fail-closed.
             (true, true) | (false, false) => {
                 index.ambiguous.insert(key);
                 index.futures_ambiguous.insert(key);
@@ -1104,7 +1123,7 @@ fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
         if index
             .by_key
             .get(&key)
-            .is_some_and(|r| counts_as_a_leg(r, today_ymd))
+            .is_some_and(|r| counts_as_an_authorized_leg(r, today_ymd))
         {
             index.ambiguous.insert(key);
         }
@@ -1304,20 +1323,29 @@ fn admitted_future_expiries(
 /// [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] distinct live expiries per
 /// underlying), Tier 1 stock futures (`FUTSTK` NSE) and MCX commodity futures
 /// (`FUTCOM` MCX major 20, same cap), Tier 2 index options (`OPTIDX` of
-/// [`FULL_CHAIN_INDEX_UNDERLYINGS`] on nearest real expiry), Tier 3 stock
-/// options (`OPTSTK` NSE), any other admissible `OPTIDX`, and Tier 4 MCX
-/// commodity options (`OPTFUT` MCX major 10). A key with no admissible
-/// derivative row is absent: the selector counted it under no class.
+/// [`FULL_CHAIN_INDEX_UNDERLYINGS`] on `NSE_FNO` and
+/// [`BSE_OPTION_INDEX_UNDERLYINGS`] on `BSE_FNO` on nearest real expiry),
+/// Tier 3 stock options (`OPTSTK` NSE), any other admissible `OPTIDX`, and
+/// Tier 4 MCX commodity options (`OPTFUT` MCX major 10). A key with no
+/// admissible derivative row is absent: the selector counted it under no class.
 /// Two passes, O(rows), cold.
 fn selector_classes(
     keys: &HashSet<ContractKey>,
     contracts: &[ContractRow],
     today_ymd: u32,
 ) -> HashMap<ContractKey, SelectorClass> {
-    let index_underlying = |row: &ContractRow| {
-        FULL_CHAIN_INDEX_UNDERLYINGS
-            .iter()
-            .position(|u| *u == row.u.trim())
+    let index_underlying = |row: &ContractRow, segment: ExchangeSegment| {
+        let trimmed = row.u.trim();
+        match segment {
+            ExchangeSegment::NseFno => FULL_CHAIN_INDEX_UNDERLYINGS
+                .iter()
+                .position(|u| *u == trimmed),
+            ExchangeSegment::BseFno => BSE_OPTION_INDEX_UNDERLYINGS
+                .iter()
+                .position(|u| *u == trimmed)
+                .map(|pos| FULL_CHAIN_INDEX_UNDERLYINGS.len() + pos),
+            _ => None,
+        }
     };
     let admitted = |row: &ContractRow| {
         is_option_row(row)
@@ -1330,14 +1358,15 @@ fn selector_classes(
     for row in contracts {
         if admitted(row)
             && is_index_option_row(row)
-            && let Some(at) = index_underlying(row)
             && let Some(segment) = authorized_option_segment(row)
+            && let Some(at) = index_underlying(row, segment)
             && seen_index_keys.insert((at, row.i, segment))
         {
             *legs.entry((at, row.e)).or_insert(0) += 1;
         }
     }
-    let mut nearest = [None::<u32>; FULL_CHAIN_INDEX_UNDERLYINGS.len()];
+    let mut nearest =
+        [None::<u32>; FULL_CHAIN_INDEX_UNDERLYINGS.len() + BSE_OPTION_INDEX_UNDERLYINGS.len()];
     for (&(at, expiry), &n) in &legs {
         if n >= MIN_LEGS_FOR_A_REAL_EXPIRY
             && let Some(slot) = nearest.get_mut(at)
@@ -1391,7 +1420,7 @@ fn selector_classes(
             Some(InstrumentClass::StockOption) => 2,
             Some(InstrumentClass::CommodityOption) => 0,
             Some(InstrumentClass::IndexOption) => {
-                if index_underlying(row)
+                if index_underlying(row, segment)
                     .and_then(|at| nearest.get(at).copied().flatten())
                     .is_some_and(|expiry| expiry == row.e)
                 {

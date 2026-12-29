@@ -556,7 +556,7 @@ fn test_wave46_strict_bse_and_dummy_refusal_and_composite_key_isolation() {
         master_future(51, "BSE", InstrumentClass::IndexFuture, "SENSEX", EXPIRY),
         // Exact duplicate of BSE SENSEX (51, BseFno) -> deduped, must not touch NSE (51, NseFno).
         master_future(51, "BSE", InstrumentClass::IndexFuture, "SENSEX", EXPIRY),
-        // Strictly refused BSE & MCX contracts (9 rows -> refused_unknown_segment).
+        // Strictly refused BSE & MCX contracts (10 rows -> refused_unknown_segment).
         master_future(101, "BSE", InstrumentClass::IndexFuture, "BANKEX", EXPIRY),
         master_future(102, "BSE", InstrumentClass::IndexFuture, "SENSEX50", EXPIRY),
         master_future(103, "BSE", InstrumentClass::IndexFuture, "SNSX50", EXPIRY),
@@ -566,10 +566,19 @@ fn test_wave46_strict_bse_and_dummy_refusal_and_composite_key_isolation() {
             106,
             "BSE",
             InstrumentClass::IndexOption,
-            "SENSEX",
+            "BANKEX",
             EXPIRY,
-            80_000,
+            55_000,
             OptionLeg::Call,
+        ),
+        master_option(
+            115,
+            "BSE",
+            InstrumentClass::IndexOption,
+            "SENSEX50",
+            EXPIRY,
+            25_000,
+            OptionLeg::Put,
         ),
         master_option(
             107,
@@ -619,7 +628,7 @@ fn test_wave46_strict_bse_and_dummy_refusal_and_composite_key_isolation() {
     assert_eq!(sel.stock_futures, 0);
     assert_eq!(sel.index_options, 0);
     assert_eq!(sel.stock_options, 0);
-    assert_eq!(sel.refused_unknown_segment, 9);
+    assert_eq!(sel.refused_unknown_segment, 10);
     assert_eq!(sel.refused_zero_id, 2);
     assert_eq!(sel.refused_no_expiry, 1);
     assert_eq!(sel.refused_no_underlying, 2);
@@ -1244,10 +1253,10 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         &[2_400_000, 2_405_000],
         75,
     ));
-    // Realistic 8-leg (4-strike CE/PE) BSE SENSEX OPTIDX chain on TODAY
-    // (>= MIN_LEGS_FOR_A_REAL_EXPIRY = 4) so Layer-1 enforcement is genuinely
-    // proven to refuse unauthorized BSE OPTIDX even when a full real BSE option
-    // chain exists in today's contract file (RedTeam-4 H2).
+    // Realistic 8-leg (4-strike CE/PE) BSE SENSEX OPTIDX nearest-weekly chain on TODAY
+    // (Wave 52 Quote 72: NOW authorized on BSE_FNO) plus a far-weekly SENSEX OPTIDX
+    // chain on NEXT (refused as off_expiry in Layer 1 & Layer 2), alongside full 8-leg
+    // unauthorized BSE BANKEX OPTIDX, SENSEX50 OPTIDX, and BSE RELIANCE OPTSTK rows.
     let sensex_opt_chain = contract_option_chain(
         30_200,
         "BSE",
@@ -1261,42 +1270,98 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
     let sensex_opt = sensex_opt_chain[0].clone();
     contracts.extend(sensex_opt_chain);
 
-    // Layer 1: selector output passes `enforce_subscribe_expiry_scope` cleanly.
+    let sensex_opt_far_chain = contract_option_chain(
+        30_220,
+        "BSE",
+        "OPTIDX",
+        "SENSEX",
+        NEXT,
+        &[7_900_000, 7_950_000, 8_000_000, 8_050_000],
+        20,
+    );
+    assert_eq!(sensex_opt_far_chain.len(), 8);
+    let sensex_opt_far = sensex_opt_far_chain[0].clone();
+    contracts.extend(sensex_opt_far_chain);
+
+    let bankex_opt_chain = contract_option_chain(
+        30_300,
+        "BSE",
+        "OPTIDX",
+        "BANKEX",
+        TODAY,
+        &[5_400_000, 5_450_000, 5_500_000, 5_550_000],
+        30,
+    );
+    assert_eq!(bankex_opt_chain.len(), 8);
+    let bankex_opt = bankex_opt_chain[0].clone();
+    contracts.extend(bankex_opt_chain);
+
+    let sensex50_opt_chain = contract_option_chain(
+        30_320,
+        "BSE",
+        "OPTIDX",
+        "SENSEX50",
+        TODAY,
+        &[2_450_000, 2_500_000, 2_550_000, 2_600_000],
+        25,
+    );
+    assert_eq!(sensex50_opt_chain.len(), 8);
+    let sensex50_opt = sensex50_opt_chain[0].clone();
+    contracts.extend(sensex50_opt_chain);
+
+    let bse_stk_opt = contract_option(
+        30_340, "BSE", "OPTSTK", "RELIANCE", TODAY, 140_000, "CE", 500,
+    );
+    contracts.push(bse_stk_opt.clone());
+
+    // Layer 1: selector output (including BSE SENSEX nearest-weekly OPTIDX) passes
+    // `enforce_subscribe_expiry_scope` cleanly.
     let master_rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
-    let mut selection = select_contract_universe(&master_rows, &HashMap::new(), TODAY, 25_000);
+    let spots = HashMap::from([("SENSEX".to_owned(), 8_000_000_i64)]);
+    let mut selection = select_contract_universe(&master_rows, &spots, TODAY, 25_000);
     assert_eq!(selection.index_futures, 5);
     assert_eq!(selection.stock_futures, 2);
-    assert_eq!(selection.index_options, 4);
+    assert_eq!(
+        selection.index_options, 12,
+        "4 NIFTY + 8 BSE SENSEX nearest-weekly"
+    );
     let clean_report = enforce_subscribe_expiry_scope(&mut selection, &contracts, TODAY);
     assert!(clean_report.refused.is_empty(), "{clean_report:?}");
     assert_eq!(clean_report.expired, 0);
     assert_eq!(clean_report.off_expiry, 0);
     assert_eq!(clean_report.unknown, 0);
     assert_eq!(selection.refused_off_expiry, 0);
-    assert_eq!(selection.instruments.len(), 11);
+    assert_eq!(selection.instruments.len(), 19);
 
-    // Layer 1 refusal: inject expired futures + unauthorized BSE BANKEX +
-    // unauthorized BSE SENSEX OPTIDX (CE & PE legs from the full 8-leg real chain) +
-    // NSETEST dummy -> all 6 refused.
+    // Layer 1 refusal: inject expired futures + unauthorized BSE BANKEX future +
+    // unauthorized BSE BANKEX OPTIDX (CE & PE from full 8-leg real chain) +
+    // unauthorized BSE SENSEX50 OPTIDX + unauthorized BSE RELIANCE OPTSTK +
+    // NSETEST dummy + far-weekly BSE SENSEX OPTIDX -> all 9 refused.
     let injected = [
         sub(20_099, ExchangeSegment::NseFno),
         sub(30_099, ExchangeSegment::BseFno),
         sub(30_100, ExchangeSegment::BseFno),
-        sub(30_200, ExchangeSegment::BseFno),
-        sub(30_201, ExchangeSegment::BseFno),
+        sub(30_300, ExchangeSegment::BseFno),
+        sub(30_301, ExchangeSegment::BseFno),
+        sub(30_320, ExchangeSegment::BseFno),
+        sub(30_340, ExchangeSegment::BseFno),
         sub(20_100, ExchangeSegment::NseFno),
+        sub(30_220, ExchangeSegment::BseFno),
     ];
     selection.instruments.extend_from_slice(&injected);
     let enforce_report = enforce_subscribe_expiry_scope(&mut selection, &contracts, TODAY);
     assert_eq!(enforce_report.expired, 2, "expired NSE + expired SENSEX");
     assert_eq!(
-        enforce_report.unknown, 4,
-        "unauthorized BANKEX, BSE SENSEX OPTIDX CE & PE (despite full 8-leg real chain), and NSETEST"
+        enforce_report.unknown, 6,
+        "unauthorized BANKEX fut, BANKEX OPTIDX CE & PE, SENSEX50 OPTIDX, BSE OPTSTK, and NSETEST"
     );
-    assert_eq!(enforce_report.off_expiry, 0);
-    assert_eq!(enforce_report.refused.len(), 6);
-    assert_eq!(selection.refused_off_expiry, 6);
-    assert_eq!(selection.instruments.len(), 11);
+    assert_eq!(
+        enforce_report.off_expiry, 1,
+        "far-weekly BSE SENSEX OPTIDX on NEXT must be refused as off_expiry"
+    );
+    assert_eq!(enforce_report.refused.len(), 9);
+    assert_eq!(selection.refused_off_expiry, 9);
+    assert_eq!(selection.instruments.len(), 19);
     for bad in &injected {
         assert!(
             !selection.instruments.contains(bad),
@@ -1311,10 +1376,12 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         sub(30_001, ExchangeSegment::BseFno),
         sub(30_002, ExchangeSegment::BseFno),
         sub(30_003, ExchangeSegment::BseFno),
+        sub(30_200, ExchangeSegment::BseFno),
+        sub(30_201, ExchangeSegment::BseFno),
     ] {
         assert!(
             selection.instruments.contains(&good),
-            "active future {good:?} must survive Layer-1 enforcement"
+            "active future or nearest-weekly SENSEX option {good:?} must survive Layer-1 enforcement"
         );
     }
 
@@ -1353,6 +1420,11 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
             contract: Some("SENSEX-25Feb2027-FUT".to_owned()),
         },
         CandleContractRow {
+            security_id: 30_200,
+            segment: "BSE_FNO".to_owned(),
+            contract: Some("SENSEX-31Dec2026-79000-CE".to_owned()),
+        },
+        CandleContractRow {
             security_id: 40_001,
             segment: "NSE_FNO".to_owned(),
             contract: Some("NIFTY-31Dec2026-24000-CE".to_owned()),
@@ -1360,7 +1432,7 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
     ];
     let (counts_clean, offender_clean) = classify_candle_contracts(&clean_candles, &index, TODAY);
     assert_eq!(offender_clean, None);
-    assert_eq!(counts_clean.contracts_checked, 5);
+    assert_eq!(counts_clean.contracts_checked, 6);
     assert_eq!(counts_clean.violations(), 0);
     assert_eq!(counts_clean.unverifiable(), 0);
     assert_eq!(counts_clean.label_mismatch, 0);
@@ -1375,7 +1447,8 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         (ExpiryScopeVerdict::Clean, "all_current_expiry")
     );
 
-    // Layer 2: expired SENSEX future -> Violation; unauthorized BANKEX -> Partial.
+    // Layer 2: expired SENSEX future -> Violation; far-weekly SENSEX OPTIDX -> Violation (off_expiry);
+    // unauthorized BANKEX / SENSEX50 / BSE OPTSTK -> Partial.
     let expired_candle = [CandleContractRow {
         security_id: 30_099,
         segment: "BSE_FNO".to_owned(),
@@ -1395,23 +1468,61 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         (ExpiryScopeVerdict::Violation, "expired")
     );
 
-    let bankex_candle = [CandleContractRow {
-        security_id: 30_100,
+    let far_sensex_opt_candle = [CandleContractRow {
+        security_id: 30_220,
         segment: "BSE_FNO".to_owned(),
-        contract: Some("BANKEX-28Jan2027-FUT".to_owned()),
+        contract: Some("SENSEX-28Jan2027-79000-CE".to_owned()),
     }];
-    let (counts_bankex, _) = classify_candle_contracts(&bankex_candle, &index, TODAY);
-    assert_eq!(counts_bankex.unresolved, 1);
+    let (counts_far_opt, offender_far_opt) =
+        classify_candle_contracts(&far_sensex_opt_candle, &index, TODAY);
+    assert_eq!(counts_far_opt.off_expiry, 1);
+    assert_eq!(
+        offender_far_opt.as_deref(),
+        Some("SENSEX-28Jan2027-79000-CE")
+    );
     assert_eq!(
         classify_expiry_scope(ExpiryScopeInputs {
             artifact_read: true,
             rows_read_ok: true,
             truncated: false,
             live_not_final: None,
-            counts: counts_bankex,
+            counts: counts_far_opt,
         }),
-        (ExpiryScopeVerdict::Partial, "no_rows")
+        (ExpiryScopeVerdict::Violation, "off_expiry")
     );
+
+    for (sec_id, label) in [
+        (30_100_i64, "BANKEX-28Jan2027-FUT"),
+        (30_300, "BANKEX-31Dec2026-54000-CE"),
+        (30_320, "SENSEX50-31Dec2026-24500-CE"),
+        (30_340, "RELIANCE-31Dec2026-1400-CE"),
+    ] {
+        let bad_candle = [CandleContractRow {
+            security_id: sec_id,
+            segment: "BSE_FNO".to_owned(),
+            contract: Some(label.to_owned()),
+        }];
+        let (counts_bad, _) = classify_candle_contracts(&bad_candle, &index, TODAY);
+        assert_eq!(
+            counts_bad.contracts_checked, 0,
+            "unauthorized BSE contract must never be checked as valid: {label}"
+        );
+        assert_eq!(
+            counts_bad.unverifiable(),
+            1,
+            "unauthorized BSE contract must stay unverifiable: {label} ({counts_bad:?})"
+        );
+        assert_eq!(
+            classify_expiry_scope(ExpiryScopeInputs {
+                artifact_read: true,
+                rows_read_ok: true,
+                truncated: false,
+                live_not_final: None,
+                counts: counts_bad,
+            }),
+            (ExpiryScopeVerdict::Partial, "no_rows")
+        );
+    }
 
     let mixed_sensex_and_bankex = [
         CandleContractRow {
@@ -1420,14 +1531,15 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
             contract: Some("SENSEX-31Dec2026-FUT".to_owned()),
         },
         CandleContractRow {
-            security_id: 30_100,
+            security_id: 30_300,
             segment: "BSE_FNO".to_owned(),
-            contract: Some("BANKEX-28Jan2027-FUT".to_owned()),
+            contract: Some("BANKEX-31Dec2026-54000-CE".to_owned()),
         },
     ];
     let (counts_mixed, _) = classify_candle_contracts(&mixed_sensex_and_bankex, &index, TODAY);
     assert_eq!(counts_mixed.contracts_checked, 1);
-    assert_eq!(counts_mixed.unresolved, 1);
+    assert_eq!(counts_mixed.unverifiable(), 1);
+    assert_eq!(counts_mixed.unknown_underlying, 1);
     assert_eq!(
         classify_expiry_scope(ExpiryScopeInputs {
             artifact_read: true,
@@ -1439,9 +1551,9 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         (ExpiryScopeVerdict::Partial, "unverifiable_rows")
     );
 
-    // Contract Clock: BSE SENSEX FUTIDX gets 15:30 IST close on expiry day (and
-    // 15:45 IST on non-expiry day); BSE BANKEX, SENSEX50, BSE FUTSTK, BSE OPTIDX
-    // all return `Err(CloseRefusal::VenueNotCovered)`.
+    // Contract Clock: BSE SENSEX FUTIDX and OPTIDX get 15:30 IST close on expiry
+    // day (and 15:45 IST on non-expiry day); BSE BANKEX, SENSEX50, BSE FUTSTK,
+    // and BSE OPTSTK all return `Err(CloseRefusal::VenueNotCovered)`.
     let midnight = ist_midnight_secs(TODAY).expect("valid IST date");
     let day_num = midnight.div_euclid(SECS_PER_DAY);
 
@@ -1457,7 +1569,29 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
     assert!(!clock_sensex_next.expires_today);
     assert_eq!(clock_sensex_next.close_today_ist_secs - midnight, H15_45);
 
-    for refused_row in [&bankex_fut, &sensex50_fut, &bse_stk_fut, &sensex_opt] {
+    let clock_sensex_opt_exp =
+        clock_of_row(&sensex_opt, TODAY, SessionKind::Regular).expect("SENSEX OPTIDX expiry clock");
+    assert_eq!(clock_sensex_opt_exp.kind, DerivativeKind::Index);
+    assert!(clock_sensex_opt_exp.expires_today);
+    assert_eq!(clock_sensex_opt_exp.close_today_ist_secs - midnight, H15_30);
+
+    let clock_sensex_opt_next = clock_of_row(&sensex_opt_far, TODAY, SessionKind::Regular)
+        .expect("SENSEX OPTIDX non-expiry clock");
+    assert_eq!(clock_sensex_opt_next.kind, DerivativeKind::Index);
+    assert!(!clock_sensex_opt_next.expires_today);
+    assert_eq!(
+        clock_sensex_opt_next.close_today_ist_secs - midnight,
+        H15_45
+    );
+
+    for refused_row in [
+        &bankex_fut,
+        &sensex50_fut,
+        &bse_stk_fut,
+        &bankex_opt,
+        &sensex50_opt,
+        &bse_stk_opt,
+    ] {
         assert_eq!(
             clock_of_row(refused_row, TODAY, SessionKind::Regular),
             Err(CloseRefusal::VenueNotCovered),
@@ -1470,8 +1604,8 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         Err(CloseRefusal::Expired)
     );
 
-    // `ContractClockBook` publishes and serves BSE SENSEX FUTIDX alongside NSE
-    // while keeping BANKEX and BSE OPTIDX refused.
+    // `ContractClockBook` publishes and serves BSE SENSEX FUTIDX and OPTIDX
+    // alongside NSE while keeping BANKEX, SENSEX50, and BSE OPTSTK refused.
     let book = ContractClockBook::new();
     assert!(book.publish(&contracts, TODAY, SessionKind::Regular));
     assert_eq!(
@@ -1483,21 +1617,30 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
         Ok(clock_sensex_next)
     );
     assert_eq!(
-        book.clock((30_100, ExchangeSegment::BseFno), day_num),
-        Err(ClockUnknown::Refused(CloseRefusal::VenueNotCovered))
+        book.clock((30_200, ExchangeSegment::BseFno), day_num),
+        Ok(clock_sensex_opt_exp)
     );
     assert_eq!(
-        book.clock((30_200, ExchangeSegment::BseFno), day_num),
-        Err(ClockUnknown::Refused(CloseRefusal::VenueNotCovered))
+        book.clock((30_220, ExchangeSegment::BseFno), day_num),
+        Ok(clock_sensex_opt_next)
     );
+    for refused_id in [30_100, 30_300, 30_320, 30_340] {
+        assert_eq!(
+            book.clock((refused_id, ExchangeSegment::BseFno), day_num),
+            Err(ClockUnknown::Refused(CloseRefusal::VenueNotCovered)),
+            "ContractClockBook must refuse unauthorized BSE id {refused_id}"
+        );
+    }
 
-    // `judge_last_trades`: expiring BSE SENSEX FUTIDX trading up to 15:30 IST
-    // alongside later futures yields `ClockVerdict::Clean`; past grace yields
-    // `LateTrades`; BSE BANKEX / BSE SENSEX OPTIDX yields `NotJudged`.
+    // `judge_last_trades`: expiring BSE SENSEX FUTIDX & OPTIDX trading up to
+    // 15:30 IST alongside later contracts yields `ClockVerdict::Clean`; past
+    // grace yields `LateTrades`; BANKEX / SENSEX50 / BSE OPTSTK yields `NotJudged`.
     let row_refs: Vec<&ContractRow> = contracts.iter().collect();
     let clean_trades: Vec<LastTrade> = vec![
         ((30_001, ExchangeSegment::BseFno), midnight + H15_30 - 1),
         ((30_002, ExchangeSegment::BseFno), midnight + H15_45 - 1),
+        ((30_200, ExchangeSegment::BseFno), midnight + H15_30 - 1),
+        ((30_220, ExchangeSegment::BseFno), midnight + H15_45 - 1),
         ((20_001, ExchangeSegment::NseFno), midnight + H15_30 - 2),
         ((20_003, ExchangeSegment::NseFno), midnight + H15_45 - 2),
     ];
@@ -1506,26 +1649,30 @@ fn test_wave46_expiry_scope_and_contract_clock_accept_sensex_and_reject_bankex()
     assert_eq!(verdict_clean.late_contracts, 0);
     assert_eq!(verdict_clean.unknown_contracts, 0);
 
-    let late_sensex: Vec<LastTrade> = vec![(
-        (30_001, ExchangeSegment::BseFno),
-        midnight + H15_30 + LATE_TRADE_GRACE_SECS + 1,
-    )];
+    let late_sensex: Vec<LastTrade> = vec![
+        (
+            (30_001, ExchangeSegment::BseFno),
+            midnight + H15_30 + LATE_TRADE_GRACE_SECS + 1,
+        ),
+        (
+            (30_200, ExchangeSegment::BseFno),
+            midnight + H15_30 + LATE_TRADE_GRACE_SECS + 1,
+        ),
+    ];
     let verdict_late = judge_last_trades(&row_refs, &late_sensex, TODAY, SessionKind::Regular);
     assert_eq!(verdict_late.verdict, ClockVerdict::LateTrades);
-    assert_eq!(verdict_late.late_contracts, 1);
+    assert_eq!(verdict_late.late_contracts, 2);
 
-    let bankex_and_bse_opt_trades: Vec<LastTrade> = vec![
+    let refused_bse_trades: Vec<LastTrade> = vec![
         ((30_100, ExchangeSegment::BseFno), midnight + H15_30 - 1),
-        ((30_200, ExchangeSegment::BseFno), midnight + H15_30 - 1),
+        ((30_300, ExchangeSegment::BseFno), midnight + H15_30 - 1),
+        ((30_320, ExchangeSegment::BseFno), midnight + H15_30 - 1),
+        ((30_340, ExchangeSegment::BseFno), midnight + H15_30 - 1),
     ];
-    let verdict_refused = judge_last_trades(
-        &row_refs,
-        &bankex_and_bse_opt_trades,
-        TODAY,
-        SessionKind::Regular,
-    );
+    let verdict_refused =
+        judge_last_trades(&row_refs, &refused_bse_trades, TODAY, SessionKind::Regular);
     assert_eq!(verdict_refused.verdict, ClockVerdict::NotJudged);
-    assert_eq!(verdict_refused.unknown_contracts, 2);
+    assert_eq!(verdict_refused.unknown_contracts, 4);
 }
 
 // ---------------------------------------------------------------------------

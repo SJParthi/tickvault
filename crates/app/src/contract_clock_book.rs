@@ -212,10 +212,10 @@ fn mcx_clock_of_row(
 
 /// One contract-file row's clock on `day_ymd`. Covers:
 /// - NSE F&O rows (`OPTIDX`/`OPTSTK`/`FUTIDX`/`FUTSTK`: `15:30` expiring index / `15:45` regular),
-/// - BSE SENSEX `FUTIDX` (SEBI-harmonized exchange close),
+/// - BSE SENSEX `FUTIDX` and `OPTIDX` (SEBI-harmonized exchange close: `15:30` expiring index / `15:45` regular),
 /// - Authorized MCX Choice B derivatives (`FUTCOM` major 20, `OPTFUT` major 10:
 ///   `23:30` US-DST summer / `23:55` winter IST via `mcx_close_secs_of_day_ist`).
-/// Every other BSE row (`BANKEX`, `OPTIDX`, `OPTSTK`, `FUTSTK`), unauthorized
+/// Every other BSE row (`BANKEX`, `SENSEX50`, `OPTSTK`, `FUTSTK`), unauthorized
 /// MCX commodity, and unsupported exchange returns `VenueNotCovered`. Pure, O(1).
 ///
 /// # Errors
@@ -234,7 +234,13 @@ pub fn clock_of_row(
             class,
             InstrumentClass::CommodityFuture | InstrumentClass::CommodityOption
         ))
-        || (row.x == "BSE" && class == InstrumentClass::IndexFuture && row.u.trim() == "SENSEX");
+        || (row.x == "BSE"
+            && matches!(
+                class,
+                InstrumentClass::IndexFuture | InstrumentClass::IndexOption
+            )
+            && !row.u.chars().any(char::is_control)
+            && row.u.trim() == "SENSEX");
     if !covered {
         return Err(CloseRefusal::VenueNotCovered);
     }

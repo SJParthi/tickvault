@@ -249,6 +249,10 @@ fn test_build_expiry_index_ignores_unusable_rows_when_counting_legs() {
 #[test]
 fn test_build_expiry_index_maps_bse_and_honours_the_only_filter() {
     let mut rows = chain(1, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100]);
+    rows.extend(chain(20, "OPTIDX", "BANKEX", CURRENT, &[55_000, 55_100]));
+    rows.extend(chain(30, "OPTIDX", "SENSEX50", CURRENT, &[25_000, 25_100]));
+    rows.extend(chain(40, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]));
+    rows.extend(chain(50, "OPTSTK", "SENSEX", CURRENT, &[80_000, 80_100]));
     for r in &mut rows {
         r.x = "BSE".into();
     }
@@ -261,8 +265,58 @@ fn test_build_expiry_index_maps_bse_and_honours_the_only_filter() {
             .get(&(ExchangeSegment::BseFno, true, "SENSEX")),
         Some(&CURRENT)
     );
+    assert_eq!(
+        index.current_expiry_by_name(ExchangeSegment::BseFno, "SENSEX"),
+        Some(CURRENT)
+    );
+    // Unauthorized BSE options (BANKEX, SENSEX50, and ALL BSE OPTSTK) MUST be
+    // excluded from both `nearest` and `nearest_by_name`.
+    for (is_index, name) in [
+        (true, "BANKEX"),
+        (true, "SENSEX50"),
+        (false, "SBIN"),
+        (false, "SENSEX"),
+    ] {
+        assert_eq!(
+            index
+                .nearest
+                .get(&(ExchangeSegment::BseFno, is_index, name)),
+            None,
+            "unauthorized BSE option ({is_index}, {name}) must not enter nearest"
+        );
+    }
+    for name in ["BANKEX", "SENSEX50", "SBIN"] {
+        assert_eq!(
+            index.current_expiry_by_name(ExchangeSegment::BseFno, name),
+            None,
+            "unauthorized BSE option {name} must not enter nearest_by_name"
+        );
+    }
     assert_eq!(index.by_key.len(), 1);
     assert!(index.by_key.contains_key(&(1, ExchangeSegment::BseFno)));
+
+    // Layer 1 + Layer 2 fail closed on unauthorized BSE options while accepting BSE SENSEX OPTIDX.
+    let bse = |id: u64| SubscribeInstrument {
+        security_id: id,
+        segment: ExchangeSegment::BseFno,
+    };
+    let l1 = check_selected_expiries(&[bse(1), bse(20), bse(30), bse(40), bse(50)], &rows, TODAY);
+    assert_eq!(l1.checked, 1, "{l1:?}");
+    assert_eq!(l1.unknown, 4, "{l1:?}");
+    assert_eq!(l1.refused, vec![bse(20), bse(30), bse(40), bse(50)]);
+
+    let full_index = build_expiry_index(&rows, TODAY, None);
+    for (id, label) in [
+        (20_i64, "BANKEX-23Nov2026-55000-CE"),
+        (30, "SENSEX50-23Nov2026-25000-CE"),
+        (40, "SBIN-23Nov2026-1000-CE"),
+        (50, "SENSEX-23Nov2026-80000-CE"),
+    ] {
+        let (counts, _) =
+            classify_candle_contracts(&[candle(id, "BSE_FNO", Some(label))], &full_index, TODAY);
+        assert_eq!(counts.unknown_underlying, 1, "id={id} label={label}");
+        assert_eq!(counts.contracts_checked, 0, "id={id} label={label}");
+    }
 }
 
 #[test]
@@ -407,8 +461,9 @@ fn test_enforce_subscribe_expiry_scope_agrees_with_the_real_selector() {
 
 proptest! {
     /// For any file the selector accepts (options + NSE/BSE-SENSEX futures +
-    /// expired/unauthorized decoys), the independent check refuses nothing the
-    /// selector picked, and every picked contract is judged.
+    /// BSE SENSEX/BANKEX/SENSEX50/OPTSTK + expired/unauthorized decoys), the
+    /// independent check refuses nothing the selector picked, and every picked
+    /// contract is judged.
     #[test]
     fn proptest_selector_output_always_passes_the_expiry_scope_check(
         expiries in proptest::collection::vec(
@@ -418,6 +473,19 @@ proptest! {
         stock_legs in proptest::collection::vec(
             (prop_oneof![Just(TODAY), Just(20261030), Just(CURRENT), Just(NEXT)], 1_usize..5),
             1..5,
+        ),
+        bse_opt_legs in proptest::collection::vec(
+            (
+                prop_oneof![
+                    Just(("BSE", "OPTIDX", "SENSEX")),
+                    Just(("BSE", "OPTIDX", "BANKEX")),
+                    Just(("BSE", "OPTIDX", "SENSEX50")),
+                    Just(("BSE", "OPTSTK", "HAVELLS")),
+                ],
+                prop_oneof![Just(20261027_u32), Just(TODAY), Just(20261030), Just(NIFTY_WEEKLY), Just(CURRENT), Just(NEXT)],
+                1_usize..5,
+            ),
+            0..8,
         ),
         fut_expiries in proptest::collection::vec(
             (
@@ -448,6 +516,15 @@ proptest! {
             id += c.len() as u64;
             rows.extend(c);
         }
+        for ((exch, class, u), e, strikes) in &bse_opt_legs {
+            let ks: Vec<i64> = (0..*strikes as i64).map(|k| 80_000 + k * 100).collect();
+            let mut c = chain(id, class, u, *e, &ks);
+            for r in &mut c {
+                r.x = (*exch).to_owned();
+            }
+            id += c.len() as u64;
+            rows.extend(c);
+        }
         for ((exch, class, u), e) in &fut_expiries {
             rows.push(ContractRow {
                 i: id,
@@ -462,7 +539,12 @@ proptest! {
             id += 1;
         }
         let master: Vec<_> = rows.iter().map(ContractRow::to_master_row).collect();
-        let spot: HashMap<String, i64> = [("HAVELLS".to_owned(), 126_000_i64)].into_iter().collect();
+        let spot: HashMap<String, i64> = [
+            ("HAVELLS".to_owned(), 126_000_i64),
+            ("SENSEX".to_owned(), 8_010_000_i64),
+        ]
+        .into_iter()
+        .collect();
         let mut selection = select_contract_universe(&master, &spot, TODAY, 25_000);
         let picked = selection.instruments.len();
         let report = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
@@ -2255,18 +2337,25 @@ fn test_build_expiry_index_nearest_by_name_agreeing_and_disagreeing_buckets() {
     rows.extend(chain(20, "OPTSTK", "SBIN ", CURRENT, &[1_000, 1_020]));
     let index = build_expiry_index(&rows, TODAY, None);
     assert_eq!(index.current_expiry_by_name(nse, "SBIN"), Some(CURRENT));
-    // NSE and BSE are separate names.
-    let mut rows = chain(1, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]);
-    let mut bse = chain(20, "OPTSTK", "SBIN", NEXT, &[1_000, 1_020]);
-    for r in &mut bse {
+    // NSE and BSE are separate names (authorized BSE SENSEX OPTIDX stays
+    // distinct from NSE, while unauthorized BSE OPTSTK SBIN is excluded).
+    let mut rows = chain(1, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100]);
+    let mut bse_sensex = chain(20, "OPTIDX", "SENSEX", NEXT, &[80_000, 80_100]);
+    let mut bse_sbin = chain(40, "OPTSTK", "SBIN", NEXT, &[1_000, 1_020]);
+    for r in bse_sensex.iter_mut().chain(bse_sbin.iter_mut()) {
         r.x = "BSE".into();
     }
-    rows.extend(bse);
+    rows.extend(bse_sensex);
+    rows.extend(bse_sbin);
     let index = build_expiry_index(&rows, TODAY, None);
-    assert_eq!(index.current_expiry_by_name(nse, "SBIN"), Some(CURRENT));
+    assert_eq!(index.current_expiry_by_name(nse, "SENSEX"), Some(CURRENT));
+    assert_eq!(
+        index.current_expiry_by_name(ExchangeSegment::BseFno, "SENSEX"),
+        Some(NEXT)
+    );
     assert_eq!(
         index.current_expiry_by_name(ExchangeSegment::BseFno, "SBIN"),
-        Some(NEXT)
+        None
     );
     // Disagreeing OPTIDX (current) and OPTSTK (next) buckets under one trimmed
     // name (plus a trailing-space OPTIDX copy that merges cleanly into OPTIDX):
@@ -3647,16 +3736,27 @@ fn test_wave46_layer2_futures_clean_violation_mismatch_and_fail_closed() {
 
 #[test]
 fn test_wave46_layer1_refuses_unauthorized_bse_options_even_on_real_chain() {
-    // >= 4-leg BSE SENSEX OPTIDX chain and >= 4-leg BSE OPTSTK chain alongside
-    // an authorized BSE SENSEX FUTIDX.
+    // >= 4-leg authorized BSE SENSEX OPTIDX (nearest + off-expiry), unauthorized
+    // BSE BANKEX / SENSEX50 OPTIDX and BSE OPTSTK chains alongside authorized
+    // BSE SENSEX FUTIDX.
     let mut rows = chain(7001, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100, 80_200]);
+    rows.extend(chain(7040, "OPTIDX", "SENSEX", NEXT, &[80_000, 80_100]));
     rows.extend(chain(7010, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]));
+    rows.extend(chain(7020, "OPTIDX", "BANKEX", CURRENT, &[55_000, 55_100]));
+    rows.extend(chain(
+        7030,
+        "OPTIDX",
+        "SENSEX50",
+        CURRENT,
+        &[25_000, 25_100],
+    ));
     for r in &mut rows {
         r.x = "BSE".into();
     }
     rows.push(fut(7100, "BSE", "FUTIDX", "SENSEX", CURRENT));
 
-    // Layer 2 auditing keeps `artifact_option_segment` in `build_expiry_index`.
+    // Wave 52: only authorized BSE SENSEX OPTIDX enters `nearest`; unauthorized
+    // BSE BANKEX, SENSEX50, and BSE OPTSTK fail closed in BOTH Layer 1 & Layer 2.
     let index = build_expiry_index(&rows, TODAY, None);
     assert_eq!(
         index
@@ -3666,28 +3766,68 @@ fn test_wave46_layer1_refuses_unauthorized_bse_options_even_on_real_chain() {
     );
     assert_eq!(
         index.nearest.get(&(ExchangeSegment::BseFno, false, "SBIN")),
-        Some(&CURRENT)
+        None
+    );
+    assert_eq!(
+        index
+            .nearest
+            .get(&(ExchangeSegment::BseFno, true, "BANKEX")),
+        None
+    );
+    assert_eq!(
+        index
+            .nearest
+            .get(&(ExchangeSegment::BseFno, true, "SENSEX50")),
+        None
     );
 
-    // Layer 1 MUST refuse both injected BSE options as `unknown` while keeping
-    // the authorized BSE SENSEX FUTIDX.
-    let selected = [bse_inst(7001), bse_inst(7010), bse_inst(7100)];
+    // Layer 1 accepts nearest BSE SENSEX OPTIDX & BSE SENSEX FUTIDX, refuses
+    // off-expiry SENSEX OPTIDX (7040) as `off_expiry` and unauthorized BSE
+    // OPTSTK/BANKEX/SENSEX50 as `unknown`.
+    let selected = [
+        bse_inst(7001),
+        bse_inst(7040),
+        bse_inst(7010),
+        bse_inst(7020),
+        bse_inst(7030),
+        bse_inst(7100),
+    ];
     let report = check_selected_expiries(&selected, &rows, TODAY);
-    assert_eq!(report.unknown, 2, "{report:?}");
-    assert_eq!(report.checked, 1, "{report:?}");
+    assert_eq!(report.unknown, 3, "{report:?}");
+    assert_eq!(report.checked, 3, "{report:?}");
     assert_eq!(report.expired, 0);
-    assert_eq!(report.off_expiry, 0);
-    assert_eq!(report.refused, vec![bse_inst(7001), bse_inst(7010)]);
-    assert_eq!(report.sample.as_deref(), Some("SENSEX-23Nov2026-80000-CE"));
+    assert_eq!(report.off_expiry, 1);
+    assert_eq!(
+        report.refused,
+        vec![
+            bse_inst(7040),
+            bse_inst(7010),
+            bse_inst(7020),
+            bse_inst(7030),
+        ]
+    );
+    assert_eq!(report.sample.as_deref(), Some("SENSEX-29Dec2026-80000-CE"));
 
+    // Enforcing removes refused legs and decrements `index_options` cleanly for
+    // the refused off-expiry SENSEX OPTIDX without touching `index_futures`.
     let mut selection = ContractSelection {
         instruments: selected.to_vec(),
+        index_options: 2,
         index_futures: 1,
         ..ContractSelection::default()
     };
     let enforced = enforce_subscribe_expiry_scope(&mut selection, &rows, TODAY);
-    assert_eq!(enforced.refused, vec![bse_inst(7001), bse_inst(7010)]);
-    assert_eq!(selection.instruments, vec![bse_inst(7100)]);
+    assert_eq!(
+        enforced.refused,
+        vec![
+            bse_inst(7040),
+            bse_inst(7010),
+            bse_inst(7020),
+            bse_inst(7030),
+        ]
+    );
+    assert_eq!(selection.instruments, vec![bse_inst(7001), bse_inst(7100)]);
+    assert_eq!(selection.index_options, 1);
     assert_eq!(selection.index_futures, 1);
 }
 
@@ -4351,13 +4491,23 @@ fn test_wave47_mcx_fail_closed_unauthorized_futures_only_expired_zero_bse_and_cu
         next_id += 10;
     }
 
-    // 3. BSE OPTIDX / OPTSTK and currency derivatives still strictly refused!
-    let mut bse_opt = chain(85_000, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100]);
+    // 3. Unauthorized BSE OPTIDX (BANKEX, SENSEX50), BSE OPTSTK, and currency derivatives still strictly refused!
+    let mut bse_opt = chain(85_000, "OPTIDX", "BANKEX", CURRENT, &[55_000, 55_100]);
+    bse_opt.extend(chain(
+        85_100,
+        "OPTIDX",
+        "SENSEX50",
+        CURRENT,
+        &[25_000, 25_100],
+    ));
+    bse_opt.extend(chain(85_200, "OPTSTK", "SBIN", CURRENT, &[1_000, 1_020]));
     for r in &mut bse_opt {
         r.x = "BSE".into();
     }
     rows.extend(bse_opt);
     refused_unknown_subs.push(bse_inst(85_000));
+    refused_unknown_subs.push(bse_inst(85_100));
+    refused_unknown_subs.push(bse_inst(85_200));
     rows.push(ContractRow {
         i: 86_001,
         x: "NSE".into(),
@@ -4471,4 +4621,121 @@ fn test_wave47_enforce_subscribe_expiry_scope_decrements_mcx_commodity_counts_an
     assert_eq!(selection.commodity_futures, 1);
     assert_eq!(selection.commodity_options, 1);
     assert_eq!(selection.refused_off_expiry, 3);
+}
+
+#[test]
+fn test_wave52_unauthorized_bse_option_does_not_poison_authorized_sensex_key() {
+    let mut sensex_chain = chain(95_001, "OPTIDX", "SENSEX", CURRENT, &[80_000, 80_100]);
+    for r in &mut sensex_chain {
+        r.x = "BSE".into();
+    }
+    let mut bankex_on_opt_id = opt(95_001, "OPTIDX", "BANKEX", CURRENT, 55_000, "CE");
+    bankex_on_opt_id.x = "BSE".into();
+    let mut bse_optstk_on_opt_id = opt(95_002, "OPTSTK", "SBIN", CURRENT, 1_000, "PE");
+    bse_optstk_on_opt_id.x = "BSE".into();
+
+    let sensex_fut = fut(95_100, "BSE", "FUTIDX", "SENSEX", CURRENT);
+    let mut bankex_on_fut_id = opt(95_100, "OPTIDX", "BANKEX", CURRENT, 55_000, "CE");
+    bankex_on_fut_id.x = "BSE".into();
+
+    // Unauthorized-only BSE BANKEX option key (no authorized sibling) MUST stay
+    // in `by_key` and fail closed in both Layer 1 (`unknown`) and Layer 2.
+    let mut unauth_only = opt(95_200, "OPTIDX", "BANKEX", CURRENT, 55_000, "CE");
+    unauth_only.x = "BSE".into();
+
+    let mut forward = vec![
+        bankex_on_opt_id.clone(),
+        bse_optstk_on_opt_id.clone(),
+        bankex_on_fut_id.clone(),
+        unauth_only.clone(),
+    ];
+    forward.extend(sensex_chain.iter().cloned());
+    forward.push(sensex_fut.clone());
+
+    let mut reverse = forward.clone();
+    reverse.reverse();
+
+    for rows in [forward, reverse] {
+        let index = build_expiry_index(&rows, TODAY, None);
+        assert!(
+            !index.ambiguous.contains(&(95_001, ExchangeSegment::BseFno)),
+            "unauthorized BANKEX must not poison authorized SENSEX OPTIDX"
+        );
+        assert!(
+            !index.ambiguous.contains(&(95_002, ExchangeSegment::BseFno)),
+            "unauthorized BSE OPTSTK must not poison authorized SENSEX OPTIDX"
+        );
+        assert!(
+            !index.ambiguous.contains(&(95_100, ExchangeSegment::BseFno))
+                && !index
+                    .futures_ambiguous
+                    .contains(&(95_100, ExchangeSegment::BseFno)),
+            "unauthorized BANKEX option must not poison authorized SENSEX FUTIDX"
+        );
+        assert_eq!(
+            index
+                .resolve_contract(95_001, ExchangeSegment::BseFno)
+                .map(|r| (r.c.as_str(), r.u.as_str())),
+            Some(("OPTIDX", "SENSEX"))
+        );
+        assert_eq!(
+            index
+                .resolve_contract(95_002, ExchangeSegment::BseFno)
+                .map(|r| (r.c.as_str(), r.u.as_str())),
+            Some(("OPTIDX", "SENSEX"))
+        );
+        assert_eq!(
+            index
+                .resolve_contract(95_100, ExchangeSegment::BseFno)
+                .map(|r| (r.c.as_str(), r.u.as_str())),
+            Some(("FUTIDX", "SENSEX"))
+        );
+        // `preferred_option_rows` keeps the same authorized SENSEX OPTIDX rows.
+        let preferred = preferred_option_rows(&rows, TODAY);
+        for id in [95_001_u64, 95_002] {
+            let kept: Vec<_> = preferred.iter().copied().filter(|r| r.i == id).collect();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].u, "SENSEX");
+        }
+
+        // Layer 1 passes all three authorized SENSEX contracts and refuses the
+        // unauthorized-only BANKEX key as `unknown`.
+        let l1 = check_selected_expiries(
+            &[
+                bse_inst(95_001),
+                bse_inst(95_002),
+                bse_inst(95_100),
+                bse_inst(95_200),
+            ],
+            &rows,
+            TODAY,
+        );
+        assert_eq!(l1.checked, 3, "{l1:?}");
+        assert_eq!(l1.unknown, 1, "{l1:?}");
+        assert_eq!(l1.refused, vec![bse_inst(95_200)]);
+
+        // Layer 2 passes all three authorized SENSEX candles cleanly, while the
+        // unauthorized-only BANKEX candle fails closed as `unknown_underlying`.
+        let (clean_counts, sample) = classify_candle_contracts(
+            &[
+                candle(95_001, "BSE_FNO", Some("SENSEX-23Nov2026-80000-CE")),
+                candle(95_002, "BSE_FNO", Some("SENSEX-23Nov2026-80000-PE")),
+                candle(95_100, "BSE_FNO", Some("SENSEX-23Nov2026-FUT")),
+            ],
+            &index,
+            TODAY,
+        );
+        assert_eq!(clean_counts.contracts_checked, 3);
+        assert_eq!(clean_counts.violations(), 0);
+        assert_eq!(clean_counts.unverifiable(), 0);
+        assert_eq!(sample, None);
+
+        let (unauth_counts, _) = classify_candle_contracts(
+            &[candle(95_200, "BSE_FNO", Some("BANKEX-23Nov2026-55000-CE"))],
+            &index,
+            TODAY,
+        );
+        assert_eq!(unauth_counts.unknown_underlying, 1);
+        assert_eq!(unauth_counts.contracts_checked, 0);
+    }
 }

@@ -493,7 +493,25 @@ pub fn cached_mcx_contracts_on(day: NaiveDate) -> Option<Arc<McxContractsDay>> {
 }
 
 const fn is_derivative_watch_segment(segment: u8) -> bool {
-    holds_options(segment) || segment == EXCHANGE_SEGMENT_BSE_FNO
+    holds_options(segment)
+}
+
+/// Whether a known [`ContractFacts`] entry is admitted into the option chain.
+///
+/// - `NSE_FNO` and `MCX_COMM`: any option contract (`f.option.is_some()`).
+/// - `BSE_FNO`: strictly SENSEX index options (`ContractKind::IndexOption` with
+///   `f.underlying.trim() == "SENSEX"`), explicitly refusing `BANKEX`,
+///   `SENSEX50`, all BSE `StockOption`s, and BSE futures even if ever present
+///   in `watched`.
+/// - All other segments: refused.
+pub(super) fn is_admitted_option_fact(f: &ContractFacts) -> bool {
+    if f.option.is_none() || !holds_options(f.key.exchange_segment) {
+        return false;
+    }
+    if f.key.exchange_segment == EXCHANGE_SEGMENT_BSE_FNO {
+        return f.kind == ContractKind::IndexOption && f.underlying.trim() == "SENSEX";
+    }
+    true
 }
 
 const fn kind_of(kind: ContractKind) -> DerivativeKind {
@@ -546,7 +564,7 @@ pub fn build_layout(
     let mut unplaced = 0;
     for key in &watched {
         match facts.lookup(key.0, key.1) {
-            ContractLookup::Known(f) if f.option.is_some() && holds_options(key.1) => {
+            ContractLookup::Known(f) if is_admitted_option_fact(f) => {
                 let held = owners.entry(group_id(f)).or_default();
                 if held.is_none() {
                     let candidate = owner(*key);
@@ -557,8 +575,9 @@ pub fn build_layout(
                     };
                 }
             }
-            // Known futures (NSE/BSE/MCX) and refused BSE options belong
-            // outside the option chain and are never "unplaced".
+            // Known futures (NSE/BSE/MCX) and refused BSE options (BANKEX,
+            // SENSEX50, BSE StockOption) belong outside the option chain and
+            // are never "unplaced".
             ContractLookup::Known(_) => {}
             _ => unplaced += 1,
         }
@@ -566,7 +585,7 @@ pub fn build_layout(
     let mut listed: HashMap<GroupId<'_>, Vec<(&ContractFacts, OptionLeg)>> =
         HashMap::with_capacity(owners.len());
     for f in facts.known_contracts() {
-        if holds_options(f.key.exchange_segment)
+        if is_admitted_option_fact(f)
             && let Some(leg) = leg_of(f)
             && owners.contains_key(&group_id(f))
         {
@@ -1004,7 +1023,8 @@ mod tests {
      {
         use tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO;
 
-        // Share security_id = NIFTY_IDS across NSE_FNO and MCX_COMM to prove composite isolation.
+        // Share security_id = NIFTY_IDS across NSE_FNO, BSE_FNO, and MCX_COMM to prove
+        // 3-way composite key isolation.
         let mut nse_bse_rows = chain(
             "OPTIDX",
             "NIFTY",
@@ -1012,17 +1032,55 @@ mod tests {
             &[2_400_000, 2_405_000],
             NIFTY_IDS,
         );
-        // Known BSE option MUST be refused from the option chain (BSE is SENSEX spot & futures only).
+        // BSE SENSEX OPTIDX IS admitted as its own (SENSEX, BSE_FNO) group, even when
+        // sharing numeric security_ids with NSE NIFTY and MCX CRUDEOIL.
+        for (id, strike, leg) in [
+            (NIFTY_IDS, 8_000_000, "CE"),
+            (NIFTY_IDS + 1, 8_000_000, "PE"),
+            (NIFTY_IDS + 2, 8_010_000, "CE"),
+            (NIFTY_IDS + 3, 8_010_000, "PE"),
+        ] {
+            nse_bse_rows.push(ContractRow {
+                i: id,
+                x: "BSE".into(),
+                c: "OPTIDX".into(),
+                e: EXPIRY,
+                s: strike,
+                l: leg.into(),
+                u: "SENSEX".into(),
+                z: 20,
+            });
+        }
+        // BSE SENSEX FUTIDX must still be ignored (not added to groups, not unplaced).
         nse_bse_rows.push(ContractRow {
-            i: 70_001,
+            i: 60_001,
             x: "BSE".into(),
-            c: "OPTIDX".into(),
+            c: "FUTIDX".into(),
             e: EXPIRY,
-            s: 8_000_000,
-            l: "CE".into(),
+            s: 0,
+            l: String::new(),
             u: "SENSEX".into(),
             z: 20,
         });
+        // BSE BANKEX OPTIDX, BSE SENSEX50 OPTIDX, and ALL BSE OPTSTK (even if named
+        // "SENSEX") MUST be strictly refused from the option chain.
+        for (id, class, underlying, strike, lot) in [
+            (70_001, "OPTIDX", "BANKEX", 6_000_000, 30),
+            (70_002, "OPTIDX", "SENSEX50", 2_500_000, 25),
+            (70_003, "OPTSTK", "RELIANCE", 130_000, 500),
+            (70_004, "OPTSTK", "SENSEX", 8_000_000, 20),
+        ] {
+            nse_bse_rows.push(ContractRow {
+                i: id,
+                x: "BSE".into(),
+                c: class.into(),
+                e: EXPIRY,
+                s: strike,
+                l: "CE".into(),
+                u: underlying.into(),
+                z: lot,
+            });
+        }
         let table = facts(&nse_bse_rows);
 
         let mcx_rows = vec![
@@ -1037,15 +1095,27 @@ mod tests {
 
         let watched_keys = [
             (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+            (NIFTY_IDS, EXCHANGE_SEGMENT_BSE_FNO), // BSE SENSEX OPTIDX -> admitted
             (NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM),
             (90_001, EXCHANGE_SEGMENT_MCX_COMM), // known MCX FUTCOM -> ignored, not unplaced
-            (70_001, EXCHANGE_SEGMENT_BSE_FNO),  // known BSE OPTIDX -> refused from groups
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),  // known BSE FUTIDX -> ignored, not unplaced
+            (70_001, EXCHANGE_SEGMENT_BSE_FNO),  // BSE BANKEX OPTIDX -> strictly refused
+            (70_002, EXCHANGE_SEGMENT_BSE_FNO),  // BSE SENSEX50 OPTIDX -> strictly refused
+            (70_003, EXCHANGE_SEGMENT_BSE_FNO),  // BSE RELIANCE OPTSTK -> strictly refused
+            (70_004, EXCHANGE_SEGMENT_BSE_FNO),  // BSE SENSEX OPTSTK -> strictly refused
         ];
-        // Even with a naive NSE owner closure returning `(13, 0)` for everything,
-        // MCX must reject the non-MCX owner and resolve to `(90_001, MCX_COMM)`.
-        let l = build_layout_with_mcx(&table, Some(&mcx), &watched_keys, |_| Some((13, 0)));
+        let resolve_owner = |k: ContractKey| {
+            if k.1 == EXCHANGE_SEGMENT_BSE_FNO {
+                Some((51, 0))
+            } else {
+                // Deliberately returns NSE index `(13, 0)` for MCX too: MCX must
+                // reject the non-MCX owner and resolve to `(90_001, MCX_COMM)`.
+                Some((13, 0))
+            }
+        };
+        let l = build_layout_with_mcx(&table, Some(&mcx), &watched_keys, resolve_owner);
         assert_eq!(l.unplaced, 0);
-        assert_eq!(l.groups.len(), 2);
+        assert_eq!(l.groups.len(), 3);
 
         let nse_group = l
             .groups
@@ -1054,7 +1124,27 @@ mod tests {
             .expect("NSE NIFTY group");
         assert_eq!(&*nse_group.underlying, "NIFTY");
         assert_eq!(nse_group.underlying_key, Some((13, 0)));
+        assert_eq!(nse_group.kind, DerivativeKind::Index);
         assert_eq!(nse_group.rows.len(), 4);
+
+        let bse_group = l
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_BSE_FNO)
+            .expect("BSE SENSEX group");
+        assert_eq!(&*bse_group.underlying, "SENSEX");
+        assert_eq!(bse_group.underlying_key, Some((51, 0)));
+        assert_eq!(bse_group.kind, DerivativeKind::Index);
+        assert_eq!(bse_group.rows.len(), 4);
+        assert_eq!(bse_group.strikes, 2);
+        assert_eq!(bse_group.watched, 1);
+        let bse_rows = &l.rows[bse_group.rows.clone()];
+        assert_eq!(bse_rows[0].key, (NIFTY_IDS, EXCHANGE_SEGMENT_BSE_FNO));
+        assert!(bse_rows[0].watched);
+        assert_eq!(&*bse_rows[0].contract, "SENSEX-29Dec2026-80000-CE");
+        let nse_rows = &l.rows[nse_group.rows.clone()];
+        assert_eq!(nse_rows[0].key, (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO));
+        assert_eq!(&*nse_rows[0].contract, "NIFTY-29Dec2026-24000-CE");
 
         let mcx_group = l
             .groups
@@ -1070,18 +1160,31 @@ mod tests {
         assert_eq!(mcx_group.strikes, 2);
         assert_eq!(mcx_group.watched, 1);
 
-        // No BSE_FNO group may ever appear in the layout.
+        // No BANKEX, SENSEX50, or BSE StockOption group/row may ever appear.
+        assert_eq!(
+            l.groups
+                .iter()
+                .filter(|g| g.option_segment == EXCHANGE_SEGMENT_BSE_FNO)
+                .count(),
+            1
+        );
         assert!(
             l.groups
                 .iter()
-                .all(|g| g.option_segment != EXCHANGE_SEGMENT_BSE_FNO)
+                .all(|g| !matches!(&*g.underlying, "BANKEX" | "SENSEX50" | "RELIANCE"))
+        );
+        assert!(
+            l.rows
+                .iter()
+                .all(|r| ![70_001, 70_002, 70_003, 70_004].contains(&r.key.0))
         );
 
-        // Unlisted MCX key still counts as unplaced.
-        let mut with_unknown_mcx = watched_keys.to_vec();
-        with_unknown_mcx.push((999_999, EXCHANGE_SEGMENT_MCX_COMM));
-        let l2 = build_layout_with_mcx(&table, Some(&mcx), &with_unknown_mcx, |_| Some((13, 0)));
-        assert_eq!(l2.unplaced, 1);
+        // Unlisted MCX and BSE keys still count as unplaced.
+        let mut with_unknown = watched_keys.to_vec();
+        with_unknown.push((999_999, EXCHANGE_SEGMENT_MCX_COMM));
+        with_unknown.push((999_998, EXCHANGE_SEGMENT_BSE_FNO));
+        let l2 = build_layout_with_mcx(&table, Some(&mcx), &with_unknown, resolve_owner);
+        assert_eq!(l2.unplaced, 2);
     }
 
     #[test]

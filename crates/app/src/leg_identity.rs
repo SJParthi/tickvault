@@ -10,7 +10,9 @@ use std::sync::{Arc, LazyLock};
 
 use chrono::NaiveDate;
 
-use crate::dhan_contract_universe::{ContractRow, derivative_segment};
+use tickvault_core::instrument::master_csv::InstrumentClass;
+
+use crate::dhan_contract_universe::{ContractRow, authorized_equity_index_option_segment};
 
 /// Reverse identity for one FNO option leg — everything the leg-P&L
 /// persister needs to label a row, keyed by the SAME
@@ -76,16 +78,21 @@ fn leg_identities_from(rows: &[ContractRow]) -> LegIdentityIndex {
             "PE" => tickvault_common::types::OptionType::Put,
             _ => continue,
         };
-        let (Some(segment), Some(expiry)) = (derivative_segment(&row.x), date_of_ymd(row.e)) else {
+        let class = InstrumentClass::from_master_field(&row.c);
+        let (Some(segment), Some(expiry)) = (
+            authorized_equity_index_option_segment(class, &row.x, &row.u),
+            date_of_ymd(row.e),
+        ) else {
             continue;
         };
-        if row.i == 0 || row.u.is_empty() {
+        let trimmed_u = row.u.trim();
+        if row.i == 0 || trimmed_u.is_empty() {
             continue;
         }
-        let underlying = match names.get(row.u.as_str()) {
+        let underlying = match names.get(trimmed_u) {
             Some(name) => Arc::clone(name),
             None => {
-                let name: Arc<str> = Arc::from(row.u.as_str());
+                let name: Arc<str> = Arc::from(trimmed_u);
                 names.insert(Arc::clone(&name));
                 name
             }
@@ -177,8 +184,17 @@ mod tests {
     #[test]
     fn test_publish_leg_identities_names_every_option_and_keeps_the_old_table_on_an_empty_file() {
         let idx = new_shared_leg_identity_index();
-        let mut bse = row(4, "CE", "SENSEX");
-        bse.x = "BSE".to_string();
+        let mut bse_sensex = row(4, "CE", "SENSEX");
+        bse_sensex.x = "BSE".to_string();
+        bse_sensex.c = "OPTIDX".to_string();
+        let mut bse_bankex = row(6, "CE", "BANKEX");
+        bse_bankex.x = "BSE".to_string();
+        bse_bankex.c = "OPTIDX".to_string();
+        let mut bse_sensex50 = row(7, "CE", "SENSEX50");
+        bse_sensex50.x = "BSE".to_string();
+        bse_sensex50.c = "OPTIDX".to_string();
+        let mut bse_optstk = row(8, "CE", "SENSEX");
+        bse_optstk.x = "BSE".to_string();
         let mut bad_expiry = row(5, "CE", "SBIN");
         bad_expiry.e = 20_261_399;
         let rows = [
@@ -186,15 +202,27 @@ mod tests {
             row(2, "PE", "SBIN"),
             row(3, "", "SBIN"),
             row(0, "CE", "SBIN"),
-            bse,
+            bse_sensex,
+            bse_bankex,
+            bse_sensex50,
+            bse_optstk,
             bad_expiry,
         ];
-        assert_eq!(publish_into(&idx, &rows, 20_261_224), 2);
+        assert_eq!(publish_into(&idx, &rows, 20_261_224), 3);
         let held = idx.load_full().expect("published");
         assert_eq!(Some(held.0), NaiveDate::from_ymd_opt(2026, 12, 24));
         let ce = held.1.get(&(1, 2)).expect("the call");
         let pe = held.1.get(&(2, 2)).expect("the put");
+        let sensex = held.1.get(&(4, 8)).expect("BSE SENSEX OPTIDX");
         assert_eq!(&*ce.underlying, "SBIN");
+        assert_eq!(&*sensex.underlying, "SENSEX");
+        assert_eq!(sensex.option_type.as_str(), "CE");
+        for refused_id in [6_u64, 7, 8] {
+            assert!(
+                !held.1.contains_key(&(refused_id, 8)),
+                "unauthorized BSE row {refused_id} must be refused"
+            );
+        }
         assert_eq!(Some(ce.expiry), NaiveDate::from_ymd_opt(2026, 12, 29));
         assert_eq!(ce.strike_paise, 100_000);
         assert_eq!(

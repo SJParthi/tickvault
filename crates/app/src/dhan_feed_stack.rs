@@ -13582,6 +13582,7 @@ async fn attach_depth_when_available(
     // The top-up's budget is derived from how far this figure has since
     // fallen — see `MAX_CONTRACTS_PER_LATE_UNDERLYING`.
     let mut dial_without_spot: Option<usize> = None;
+    let mut dial_bse_index_without_spot: Option<usize> = None;
     let mut dial_commodity_without_spot: Option<usize> = None;
     // The spot price each underlying's window was dialed at. Filled at the
     // contract dial and extended as late stocks price, never overwritten, so a
@@ -14309,6 +14310,8 @@ async fn attach_depth_when_available(
                             pool_dialed.insert(contract_identity(instrument));
                         }
                         dial_without_spot = Some(contracts.underlyings_without_spot);
+                        dial_bse_index_without_spot =
+                            Some(contracts.bse_index_underlyings_without_spot);
                         dial_commodity_without_spot =
                             Some(contracts.commodity_underlyings_without_spot);
                         late_owed = widen_delta(&contracts.instruments, &sent_contracts).len();
@@ -14702,6 +14705,11 @@ async fn attach_depth_when_available(
                 .unwrap_or(0)
                 .saturating_sub(contracts.underlyings_without_spot)
                 .saturating_add(
+                    dial_bse_index_without_spot
+                        .unwrap_or(0)
+                        .saturating_sub(contracts.bse_index_underlyings_without_spot),
+                )
+                .saturating_add(
                     dial_commodity_without_spot
                         .unwrap_or(0)
                         .saturating_sub(contracts.commodity_underlyings_without_spot),
@@ -14827,7 +14835,8 @@ async fn attach_depth_when_available(
             let mcx_missing = contracts.commodity_underlyings_without_spot;
             let chasing_mcx = should_chase_mcx(mcx_missing, clock.now(), contract_hard_stop_ist);
             let chasing = chasing_mcx
-                || contracts.underlyings_without_spot > 0
+                || (contracts.underlyings_without_spot > 0
+                    || contracts.bse_index_underlyings_without_spot > 0)
                     && clock.now() < late_chase_until(attach_started_ist);
             // Wave 47 RT2-F4: after NSE's 15:45 IST hard stop, keep MCX
             // commodity OPTFUT late top-up (`chasing_mcx`) and pending
@@ -14918,6 +14927,7 @@ async fn attach_depth_when_available(
             attach_started_ist,
             contracts
                 .underlyings_without_spot
+                .saturating_add(contracts.bse_index_underlyings_without_spot)
                 .saturating_add(contracts.commodity_underlyings_without_spot),
         )))
         .await;

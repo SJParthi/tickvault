@@ -25,17 +25,25 @@ use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
 use tickvault_app::dhan_contract_universe::{
-    FULL_CHAIN_INDEX_UNDERLYINGS, MAX_EXPIRIES_PER_FUTURE_UNDERLYING, contract_verdict_reasons,
-    future_segment, select_contract_universe,
+    BSE_OPTION_INDEX_UNDERLYINGS, FULL_CHAIN_INDEX_UNDERLYINGS, MAX_EXPIRIES_PER_FUTURE_UNDERLYING,
+    authorized_equity_index_option_segment, contract_verdict_reasons, future_segment,
+    select_contract_universe,
 };
 use tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
 use tickvault_common::types::ExchangeSegment;
 use tickvault_core::instrument::master_csv::{InstrumentClass, MasterRow, OptionLeg};
 
-/// Two index underlyings that take a full chain, and three stocks that take
-/// the window. Both halves of the operator's rule are then exercised by every
-/// generated case rather than by whichever the generator happened to pick.
+/// Two NSE full-chain index underlyings and three NSE stocks that take the
+/// ATM window.
 const UNDERLYINGS: [&str; 5] = ["NIFTY", "BANKNIFTY", "RELIANCE", "TCS", "INFY"];
+
+/// All authorized index-option underlyings across NSE (`NIFTY`, `BANKNIFTY`)
+/// and BSE (`SENSEX`, Wave 52 Quote 72).
+const ALL_INDEX_OPTION_UNDERLYINGS: [&str; 3] = ["NIFTY", "BANKNIFTY", "SENSEX"];
+
+/// Full underlying pool for `master()` and `spots()`: NSE indices, BSE SENSEX,
+/// and three NSE stocks.
+const ALL_UNDERLYINGS: [&str; 6] = ["NIFTY", "BANKNIFTY", "SENSEX", "RELIANCE", "TCS", "INFY"];
 
 /// 26 August 2026, packed `YYYYMMDD` — the master's own encoding, where
 /// numeric and calendar order coincide.
@@ -49,41 +57,19 @@ fn base_paise(u: &str) -> i64 {
     match u {
         "NIFTY" => 2_440_000,
         "BANKNIFTY" => 5_750_000,
+        "SENSEX" => 8_000_000,
         "RELIANCE" => 140_000,
         "TCS" => 310_000,
         _ => 150_000,
     }
 }
 
-fn row(
-    security_id: u64,
-    class: InstrumentClass,
-    underlying: &str,
-    expiry_ymd: u32,
-    strike_paise: i64,
-    leg: OptionLeg,
-) -> MasterRow {
-    MasterRow {
-        security_id,
-        isin: String::new(),
-        symbol_name: format!("{underlying}-{security_id}"),
-        exch_id: "NSE".to_owned(),
-        segment: "D".to_owned(),
-        series: String::new(),
-        class,
-        expiry_ymd,
-        strike_paise,
-        option_leg: leg,
-        underlying_symbol: underlying.to_owned(),
-        lot_size: 0,
-    }
-}
-
 /// A master built the way the real one is shaped: several expiries per
-/// underlying, a ladder of strikes on each, both legs, plus futures.
+/// underlying, a ladder of strikes on each, both legs, plus futures, across
+/// NSE and BSE SENSEX.
 fn master() -> impl Strategy<Value = Vec<MasterRow>> {
     (
-        prop::collection::vec(0_usize..UNDERLYINGS.len(), 1..6),
+        prop::collection::vec(0_usize..ALL_UNDERLYINGS.len(), 1..=ALL_UNDERLYINGS.len()),
         1_usize..40,
         prop::collection::vec(0_u32..3, 1..4),
     )
@@ -95,9 +81,11 @@ fn master() -> impl Strategy<Value = Vec<MasterRow>> {
                 if !seen.insert(u) {
                     continue;
                 }
-                let underlying = UNDERLYINGS[u];
+                let underlying = ALL_UNDERLYINGS[u];
                 let base = base_paise(underlying);
-                let is_index = FULL_CHAIN_INDEX_UNDERLYINGS.contains(&underlying);
+                let is_bse = BSE_OPTION_INDEX_UNDERLYINGS.contains(&underlying);
+                let exch = if is_bse { "BSE" } else { "NSE" };
+                let is_index = ALL_INDEX_OPTION_UNDERLYINGS.contains(&underlying);
                 for off in &expiry_offsets {
                     // Expiries within the same month, so YYYYMMDD ordering is
                     // plain integer ordering and the nearest is unambiguous.
@@ -106,8 +94,9 @@ fn master() -> impl Strategy<Value = Vec<MasterRow>> {
                     for k in -(strikes_each_side as i64)..=(strikes_each_side as i64) {
                         let strike = base + k * step.max(1);
                         for leg in [OptionLeg::Call, OptionLeg::Put] {
-                            rows.push(row(
+                            rows.push(row_on_exch(
                                 id,
+                                exch,
                                 if is_index {
                                     InstrumentClass::IndexOption
                                 } else {
@@ -121,8 +110,9 @@ fn master() -> impl Strategy<Value = Vec<MasterRow>> {
                             id += 1;
                         }
                     }
-                    rows.push(row(
+                    rows.push(row_on_exch(
                         id,
+                        exch,
                         if is_index {
                             InstrumentClass::IndexFuture
                         } else {
@@ -144,10 +134,14 @@ fn master() -> impl Strategy<Value = Vec<MasterRow>> {
 /// pre-open shape, and the mid-session unreachable-source shape — is a normal
 /// generated case rather than an afterthought.
 fn spots() -> impl Strategy<Value = HashMap<String, i64>> {
-    prop::collection::vec((0_usize..UNDERLYINGS.len(), 0_u8..3), 0..6).prop_map(|picks| {
+    prop::collection::vec(
+        (0_usize..ALL_UNDERLYINGS.len(), 0_u8..3),
+        0..=ALL_UNDERLYINGS.len(),
+    )
+    .prop_map(|picks| {
         let mut out = HashMap::new();
         for (u, kind) in picks {
-            let underlying = UNDERLYINGS[u];
+            let underlying = ALL_UNDERLYINGS[u];
             let price = match kind {
                 // A real price, a zero, and a negative: the last two must be
                 // refused rather than used to centre a window.
@@ -418,16 +412,16 @@ proptest! {
     /// A LOST INDEX CHAIN IS ALWAYS NAMED.
     ///
     /// Whatever else the file holds, and whatever room there is, a file
-    /// without NIFTY's or BANKNIFTY's options gives the reason and the name,
-    /// and a file with both gives neither.
+    /// without NIFTY's, BANKNIFTY's, or BSE SENSEX's options gives the reason
+    /// and the name, and a file with all three gives neither.
     #[test]
     fn dropping_either_index_chain_always_gives_the_reason(
         rows in master(),
         spot in spots(),
         capacity in 0_usize..3000,
-        which in 0_usize..FULL_CHAIN_INDEX_UNDERLYINGS.len(),
+        which in 0_usize..ALL_INDEX_OPTION_UNDERLYINGS.len(),
     ) {
-        let gone = FULL_CHAIN_INDEX_UNDERLYINGS[which];
+        let gone = ALL_INDEX_OPTION_UNDERLYINGS[which];
         let left: Vec<MasterRow> = rows
             .iter()
             .filter(|r| !(r.class == InstrumentClass::IndexOption && r.underlying_symbol == gone))
@@ -442,7 +436,7 @@ proptest! {
             rows.iter()
                 .any(|r| r.class == InstrumentClass::IndexOption && r.underlying_symbol == index)
         };
-        for index in FULL_CHAIN_INDEX_UNDERLYINGS {
+        for index in ALL_INDEX_OPTION_UNDERLYINGS {
             prop_assert_eq!(
                 as_it_came.missing_index_chains.contains(&index),
                 !listed(index),
@@ -451,7 +445,7 @@ proptest! {
         }
         prop_assert_eq!(
             contract_verdict_reasons(&as_it_came).contains(&"missing_index_chain"),
-            FULL_CHAIN_INDEX_UNDERLYINGS.into_iter().any(|index| !listed(index))
+            ALL_INDEX_OPTION_UNDERLYINGS.into_iter().any(|index| !listed(index))
         );
     }
 
@@ -554,7 +548,7 @@ fn master_with_futures_and_sensex() -> impl Strategy<Value = Vec<MasterRow>> {
 
                 for &delta in &bse_deltas {
                     let expiry = TODAY.checked_add_signed(delta).unwrap_or(TODAY);
-                    // Authorized BSE SENSEX index future (`BSE_FNO`).
+                    // Authorized BSE SENSEX index future (`BSE_FNO`, Tier 0).
                     rows.push(row_on_exch(
                         id,
                         "BSE",
@@ -565,28 +559,42 @@ fn master_with_futures_and_sensex() -> impl Strategy<Value = Vec<MasterRow>> {
                         OptionLeg::None,
                     ));
                     id += 1;
-                    // Unauthorized BSE option — must stay refused.
-                    rows.push(row_on_exch(
-                        id,
-                        "BSE",
-                        InstrumentClass::IndexOption,
-                        "SENSEX",
-                        expiry,
-                        8_000_000,
-                        OptionLeg::Call,
-                    ));
-                    id += 1;
-                    // Unauthorized BSE non-SENSEX future — must stay refused.
-                    rows.push(row_on_exch(
-                        id,
-                        "BSE",
-                        InstrumentClass::IndexFuture,
-                        "BANKEX",
-                        expiry,
-                        0,
-                        OptionLeg::None,
-                    ));
-                    id += 1;
+                    // Authorized BSE SENSEX index option ladder (`BSE_FNO`, Tier 2,
+                    // nearest weekly ATM ±25, 10 legs >= MIN_LEGS_FOR_A_REAL_EXPIRY).
+                    for k in -2_i64..=2 {
+                        for leg in [OptionLeg::Call, OptionLeg::Put] {
+                            rows.push(row_on_exch(
+                                id,
+                                "BSE",
+                                InstrumentClass::IndexOption,
+                                "SENSEX",
+                                expiry,
+                                8_000_000 + k * 50_000,
+                                leg,
+                            ));
+                            id += 1;
+                        }
+                    }
+                    // Unauthorized BSE options — BANKEX, SENSEX50, and BSE OPTSTK must stay refused.
+                    for (cls, sym, strike) in [
+                        (InstrumentClass::IndexOption, "BANKEX", 5_500_000),
+                        (InstrumentClass::IndexOption, "SENSEX50", 2_500_000),
+                        (InstrumentClass::StockOption, "RELIANCE", 140_000),
+                    ] {
+                        for leg in [OptionLeg::Call, OptionLeg::Put] {
+                            rows.push(row_on_exch(id, "BSE", cls, sym, expiry, strike, leg));
+                            id += 1;
+                        }
+                    }
+                    // Unauthorized BSE non-SENSEX futures — must stay refused.
+                    for (cls, sym) in [
+                        (InstrumentClass::IndexFuture, "BANKEX"),
+                        (InstrumentClass::IndexFuture, "SENSEX50"),
+                        (InstrumentClass::StockFuture, "RELIANCE"),
+                    ] {
+                        rows.push(row_on_exch(id, "BSE", cls, sym, expiry, 0, OptionLeg::None));
+                        id += 1;
+                    }
                 }
                 rows
             },
@@ -613,10 +621,12 @@ proptest! {
         prop_assert_eq!(forward.stock_options, backward.stock_options);
     }
 
-    /// WAVE 46 PRIORITY TIER INVARIANT: every `IndexFuture` (Tier 0, both
-    /// `NseFno` and `BseFno` SENSEX) precedes every `StockFuture` (Tier 1),
-    /// which precedes every `IndexOption` (Tier 2), which precedes every
-    /// `StockOption` (Tier 3) in `selection.instruments`.
+    /// WAVE 46 / WAVE 52 PRIORITY TIER INVARIANT: every `IndexFuture` (Tier 0,
+    /// both `NseFno` and `BseFno` SENSEX) precedes every `StockFuture` (Tier 1),
+    /// which precedes every `IndexOption` (Tier 2, NSE NIFTY/BANKNIFTY + BSE
+    /// SENSEX nearest weekly), which precedes every `StockOption` (Tier 3) in
+    /// `selection.instruments`, while BANKEX, SENSEX50, and BSE OPTSTK are never
+    /// selected.
     #[test]
     fn priority_tier_invariant_all_futures_including_bse_sensex_precede_options(
         rows in master_with_futures_and_sensex(),
@@ -630,9 +640,15 @@ proptest! {
             {
                 let tier = if r.class == InstrumentClass::IndexFuture { 0 } else { 1 };
                 tier_of.insert((r.security_id, seg.binary_code()), tier);
-            } else if r.class.is_option() && r.exch_id == "NSE" {
+            } else if r.class.is_option()
+                && let Some(seg) = authorized_equity_index_option_segment(
+                    r.class,
+                    &r.exch_id,
+                    &r.underlying_symbol,
+                )
+            {
                 let tier = if r.class == InstrumentClass::IndexOption { 2 } else { 3 };
-                tier_of.insert((r.security_id, ExchangeSegment::NseFno.binary_code()), tier);
+                tier_of.insert((r.security_id, seg.binary_code()), tier);
             }
         }
 
@@ -643,6 +659,8 @@ proptest! {
         );
 
         let mut prev_key: Option<(u8, u8, u64)> = None;
+        let tier2_start = got.index_futures + got.stock_futures;
+        let tier2_end = tier2_start + got.index_options;
         for (idx, inst) in got.instruments.iter().enumerate() {
             let tier = tier_of
                 .get(&(inst.security_id, inst.segment.binary_code()))
@@ -659,12 +677,22 @@ proptest! {
                 );
             }
             if inst.segment == ExchangeSegment::BseFno {
-                prop_assert_eq!(tier, 0, "only BSE SENSEX index futures may use BseFno");
                 prop_assert!(
-                    idx < got.index_futures,
-                    "BSE SENSEX future at {idx} fell past index_futures ({})",
-                    got.index_futures
+                    tier == 0 || tier == 2,
+                    "only BSE SENSEX index futures (tier 0) or SENSEX index options (tier 2) may use BseFno; got tier {tier} for {inst:?}"
                 );
+                if tier == 0 {
+                    prop_assert!(
+                        idx < got.index_futures,
+                        "BSE SENSEX future at {idx} fell past index_futures ({})",
+                        got.index_futures
+                    );
+                } else {
+                    prop_assert!(
+                        (tier2_start..tier2_end).contains(&idx),
+                        "BSE SENSEX option at {idx} fell outside index_options ({tier2_start}..{tier2_end})"
+                    );
+                }
             }
             prev_key = Some(key);
         }
@@ -672,8 +700,9 @@ proptest! {
 
     /// WAVE 46 OPTION 2 EXPIRY INVARIANT: `expiry_ymd >= today_ymd` futures
     /// stay live through expiry day (admitted whenever capacity fits),
-    /// `expiry_ymd < today_ymd` rows are always refused, and `capacity` is
-    /// never exceeded.
+    /// `expiry_ymd < today_ymd` rows are always refused, unauthorized BSE
+    /// rows (BANKEX, SENSEX50, BSE OPTSTK/FUTSTK) are never selected, and
+    /// `capacity` is never exceeded.
     #[test]
     fn option2_futures_expiry_invariant_admits_today_and_refuses_past_within_capacity(
         rows in master_with_futures_and_sensex(),
@@ -735,6 +764,23 @@ proptest! {
                         );
                     }
                 }
+            } else if r.class.is_option()
+                && authorized_equity_index_option_segment(
+                    r.class,
+                    &r.exch_id,
+                    &r.underlying_symbol,
+                )
+                .is_none()
+            {
+                prop_assert!(
+                    !chosen.contains(&(r.security_id, ExchangeSegment::NseFno.binary_code()))
+                        && !chosen.contains(&(r.security_id, ExchangeSegment::BseFno.binary_code())),
+                    "unauthorized option {} ({} {} {:?}) was selected",
+                    r.security_id,
+                    r.exch_id,
+                    r.underlying_symbol,
+                    r.class
+                );
             }
         }
     }
@@ -925,19 +971,43 @@ fn extreme_futures_and_sensex_master() -> impl Strategy<Value = Vec<MasterRow>> 
                     }
                 }
 
-                // Unauthorized full 8-leg BSE SENSEX OPTIDX chain + MCX future on TODAY.
-                for k in 0_i64..4 {
-                    for leg in [OptionLeg::Call, OptionLeg::Put] {
-                        rows.push(row_on_exch(
-                            id,
-                            "BSE",
-                            InstrumentClass::IndexOption,
-                            "SENSEX",
-                            TODAY,
-                            7_900_000 + k * 50_000,
-                            leg,
-                        ));
-                        id += 1;
+                // Authorized 8-leg BSE SENSEX OPTIDX chain on TODAY (nearest weekly) and
+                // EXTREME_EXPIRIES[3] (far weekly, must stay excluded), plus unauthorized
+                // 8-leg BSE BANKEX OPTIDX, SENSEX50 OPTIDX, and BSE RELIANCE OPTSTK chains.
+                for expiry in [TODAY, EXTREME_EXPIRIES[3]] {
+                    for k in 0_i64..4 {
+                        for leg in [OptionLeg::Call, OptionLeg::Put] {
+                            rows.push(row_on_exch(
+                                id,
+                                "BSE",
+                                InstrumentClass::IndexOption,
+                                "SENSEX",
+                                expiry,
+                                7_900_000 + k * 50_000,
+                                leg,
+                            ));
+                            id += 1;
+                        }
+                    }
+                }
+                for (cls, sym, base_strike) in [
+                    (InstrumentClass::IndexOption, "BANKEX", 5_500_000_i64),
+                    (InstrumentClass::IndexOption, "SENSEX50", 2_500_000_i64),
+                    (InstrumentClass::StockOption, "RELIANCE", 140_000_i64),
+                ] {
+                    for k in 0_i64..4 {
+                        for leg in [OptionLeg::Call, OptionLeg::Put] {
+                            rows.push(row_on_exch(
+                                id,
+                                "BSE",
+                                cls,
+                                sym,
+                                TODAY,
+                                base_strike + k * 5_000,
+                                leg,
+                            ));
+                            id += 1;
+                        }
                     }
                 }
                 rows.push(row_on_exch(
@@ -1191,8 +1261,8 @@ proptest! {
                 + forward.stock_options
         );
 
-        // Precompute current index option expiry (>=4 legs).
-        let mut idx_opt_leg_counts: HashMap<(&str, u32), usize> = HashMap::new();
+        // Precompute current index option expiry (>=4 legs) for NSE and BSE SENSEX.
+        let mut idx_opt_leg_counts: HashMap<(&str, &str, u32), usize> = HashMap::new();
         for r in &rows {
             if r.security_id == 0
                 || r.expiry_ymd == 0
@@ -1206,22 +1276,22 @@ proptest! {
                 continue;
             }
             if r.class == InstrumentClass::IndexOption
-                && r.exch_id == "NSE"
                 && r.strike_paise > 0
                 && r.option_leg != OptionLeg::None
-                && FULL_CHAIN_INDEX_UNDERLYINGS.contains(&trimmed)
+                && ((r.exch_id == "NSE" && FULL_CHAIN_INDEX_UNDERLYINGS.contains(&trimmed))
+                    || (r.exch_id == "BSE" && BSE_OPTION_INDEX_UNDERLYINGS.contains(&trimmed)))
             {
                 *idx_opt_leg_counts
-                    .entry((trimmed, r.expiry_ymd))
+                    .entry((r.exch_id.as_str(), trimmed, r.expiry_ymd))
                     .or_insert(0) += 1;
             }
         }
 
-        let mut nearest_idx_opt_expiry: HashMap<&str, u32> = HashMap::new();
-        for ((u, exp), count) in idx_opt_leg_counts {
+        let mut nearest_idx_opt_expiry: HashMap<(&str, &str), u32> = HashMap::new();
+        for ((exch, u, exp), count) in idx_opt_leg_counts {
             if count >= 4 {
                 nearest_idx_opt_expiry
-                    .entry(u)
+                    .entry((exch, u))
                     .and_modify(|cur| *cur = (*cur).min(exp))
                     .or_insert(exp);
             }
@@ -1268,20 +1338,33 @@ proptest! {
                         .or_insert(meta);
                 }
             } else if r.class.is_option()
-                && r.exch_id == "NSE"
                 && r.strike_paise > 0
                 && r.option_leg != OptionLeg::None
+                && let Some(seg) =
+                    authorized_equity_index_option_segment(r.class, &r.exch_id, trimmed)
             {
-                let seg_code = ExchangeSegment::NseFno.binary_code();
+                let seg_code = seg.binary_code();
                 if r.class == InstrumentClass::IndexOption
+                    && seg == ExchangeSegment::NseFno
                     && FULL_CHAIN_INDEX_UNDERLYINGS.contains(&trimmed)
-                    && nearest_idx_opt_expiry.get(trimmed) == Some(&r.expiry_ymd)
+                    && nearest_idx_opt_expiry.get(&("NSE", trimmed)) == Some(&r.expiry_ymd)
+                {
+                    min_eligible_tier
+                        .entry((r.security_id, seg_code))
+                        .and_modify(|t| *t = (*t).min(2))
+                        .or_insert(2);
+                } else if r.class == InstrumentClass::IndexOption
+                    && seg == ExchangeSegment::BseFno
+                    && BSE_OPTION_INDEX_UNDERLYINGS.contains(&trimmed)
+                    && nearest_idx_opt_expiry.get(&("BSE", trimmed)) == Some(&r.expiry_ymd)
+                    && spot.get(trimmed).copied().is_some_and(|p| p > 0)
                 {
                     min_eligible_tier
                         .entry((r.security_id, seg_code))
                         .and_modify(|t| *t = (*t).min(2))
                         .or_insert(2);
                 } else if r.class == InstrumentClass::StockOption
+                    && seg == ExchangeSegment::NseFno
                     && spot.get(trimmed).copied().is_some_and(|p| p > 0)
                 {
                     min_eligible_tier
@@ -1344,7 +1427,10 @@ proptest! {
             prev_key = Some(key);
 
             if inst.segment == ExchangeSegment::BseFno {
-                prop_assert_eq!(slice_tier, 0, "only BSE SENSEX index futures may use BseFno");
+                prop_assert!(
+                    slice_tier == 0 || slice_tier == 2,
+                    "only BSE SENSEX index futures (tier 0) or SENSEX index options (tier 2) may use BseFno; got tier {slice_tier} for {inst:?}"
+                );
             }
 
             if slice_tier <= 1 {
@@ -1383,15 +1469,23 @@ proptest! {
             );
         }
 
-        // (a) Explicit negative verification: every forbidden row whose composite key has no
-        // admissible live twin is guaranteed absent from `forward.instruments`.
+        // (a) Explicit negative verification: every forbidden row (including
+        // BSE BANKEX, SENSEX50, BSE OPTSTK/FUTSTK, and far-weekly SENSEX
+        // OPTIDX) whose composite key has no admissible live twin is guaranteed
+        // absent from `forward.instruments`.
         for r in &rows {
+            let trimmed = r.underlying_symbol.trim();
+            let is_unauth_bse_opt = r.exch_id == "BSE"
+                && r.class.is_option()
+                && (authorized_equity_index_option_segment(r.class, &r.exch_id, trimmed).is_none()
+                    || nearest_idx_opt_expiry.get(&("BSE", trimmed)) != Some(&r.expiry_ymd));
             let is_forbidden = r.security_id == 0
                 || r.expiry_ymd == 0
                 || r.expiry_ymd < TODAY
                 || r.underlying_symbol.chars().any(char::is_control)
-                || r.underlying_symbol.trim().is_empty()
-                || r.underlying_symbol.to_ascii_uppercase().contains("NSETEST");
+                || trimmed.is_empty()
+                || r.underlying_symbol.to_ascii_uppercase().contains("NSETEST")
+                || is_unauth_bse_opt;
             if is_forbidden {
                 for seg_code in [
                     ExchangeSegment::NseFno.binary_code(),

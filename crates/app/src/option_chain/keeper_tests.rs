@@ -359,13 +359,25 @@ fn test_ends_of_knows_the_expiring_index_and_refuses_the_rest() {
     );
     assert_eq!(
         ends_of(Index, 8, EXPIRY, 20_261_224, regular),
-        Err(Unknown::NoClosingTime)
+        Ok(at(EXPIRY, 55_800))
     );
+    for non_option in [4, 99] {
+        assert_eq!(
+            ends_of(Index, non_option, EXPIRY, 20_261_224, regular),
+            Err(Unknown::NoClosingTime),
+            "segment {non_option}"
+        );
+    }
     for special in [SessionKind::Special, SessionKind::Unknown] {
         // Only the expiry day's own session matters.
         assert!(ends_of(Index, 2, EXPIRY, 20_261_224, special).is_ok());
+        assert!(ends_of(Index, 8, EXPIRY, 20_261_224, special).is_ok());
         assert_eq!(
             ends_of(Index, 2, EXPIRY, EXPIRY, special),
+            Err(Unknown::NoClosingTime)
+        );
+        assert_eq!(
+            ends_of(Index, 8, EXPIRY, EXPIRY, special),
             Err(Unknown::NoClosingTime)
         );
     }

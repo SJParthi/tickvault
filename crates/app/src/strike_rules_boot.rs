@@ -30,6 +30,7 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::moneyness::{OptionLeg, observed_finest_step_paise};
 use tickvault_common::strike_rules_config::StrikeRulesConfig;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::instrument::master_csv::InstrumentClass;
 use tickvault_storage::ltt_correction::ist_day_date;
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::strike_rule::{
@@ -39,7 +40,8 @@ use tracing::{info, warn};
 
 use crate::contract_facts_boot::earlier_file;
 use crate::dhan_contract_universe::{
-    ContractRow, attached_stock_symbols, derivative_segment, read_contract_artifact,
+    ContractRow, attached_stock_symbols, authorized_equity_index_option_segment,
+    read_contract_artifact,
 };
 use crate::expiry_scope_check::{artifact_option_segment, build_expiry_index, ymd_of};
 
@@ -54,8 +56,22 @@ type SymbolMap = std::collections::HashMap<String, (u64, u8)>;
 /// `(derivative segment, index option?, underlying as the file spells it)`.
 type Bucket<'a> = (u8, bool, &'a str);
 
-/// The option segment of an exchange's rows, or `None` to leave them out.
-type SegmentOf = fn(&str) -> Option<ExchangeSegment>;
+/// The option segment of a contract row, or `None` to leave it out.
+type SegmentOf = fn(&ContractRow) -> Option<ExchangeSegment>;
+
+/// Option segment streamed on the main feed: NSE `OPTIDX`/`OPTSTK` -> `NSE_FNO`,
+/// BSE `"SENSEX"` `OPTIDX` -> `BSE_FNO` (refusing `BANKEX`, `SENSEX50`, and all
+/// BSE `OPTSTK`).
+fn streamed_option_segment(row: &ContractRow) -> Option<ExchangeSegment> {
+    let class = InstrumentClass::from_master_field(&row.c);
+    authorized_equity_index_option_segment(class, &row.x, &row.u)
+}
+
+/// Option segment from the contract artifact exchange field alone (for the
+/// read-only morning check).
+fn row_artifact_option_segment(row: &ContractRow) -> Option<ExchangeSegment> {
+    artifact_option_segment(&row.x)
+}
 
 /// The current expiry's strike list of every underlying in the file on the
 /// exchanges `segment_of` admits. O(rows).
@@ -72,7 +88,7 @@ fn current_lists(
             "OPTSTK" => false,
             _ => continue,
         };
-        let (Some(segment), Some(leg)) = (segment_of(&row.x), OptionLeg::parse(&row.l)) else {
+        let (Some(segment), Some(leg)) = (segment_of(row), OptionLeg::parse(&row.l)) else {
             continue;
         };
         if index.current_expiry_of(row, segment) != Some(row.e) {
@@ -80,7 +96,7 @@ fn current_lists(
         }
         // An id the file gives to two contracts names neither.
         let known = row.i != 0 && !index.ambiguous.contains(&(row.i, segment));
-        legs.entry((segment.binary_code(), is_index, row.u.as_str()))
+        legs.entry((segment.binary_code(), is_index, row.u.trim()))
             .or_insert_with(|| (row.e, Vec::new()))
             .1
             .push(ListedLeg {
@@ -112,9 +128,10 @@ fn spot_key(bucket: &Bucket<'_>, symbols: &SymbolMap) -> Option<InstrumentKey> {
     })
 }
 
-/// Builds the book from the chains tickvault streams (`derivative_segment`,
-/// the subscriber's own rule), and says how many have no usable spot
-/// instrument (unknown, or shared by two chains). O(rows).
+/// Builds the book from the chains tickvault streams
+/// (`authorized_equity_index_option_segment`, the subscriber's own rule: NSE
+/// `OPTIDX`/`OPTSTK` + BSE `SENSEX` `OPTIDX`), and says how many have no usable
+/// spot instrument (unknown, or shared by two chains). O(rows).
 #[must_use]
 fn build_strike_book(
     rows: &[ContractRow],
@@ -124,7 +141,7 @@ fn build_strike_book(
 ) -> (StrikeBook, usize) {
     let mut by_spot: BTreeMap<InstrumentKey, Option<StrikeLadder>> = BTreeMap::new();
     let mut left_out = 0;
-    for (bucket, ladder) in current_lists(rows, today_ymd, derivative_segment) {
+    for (bucket, ladder) in current_lists(rows, today_ymd, streamed_option_segment) {
         match spot_key(&bucket, symbols) {
             None => left_out += 1,
             Some(key) => {
@@ -270,8 +287,8 @@ fn check_day(today: NaiveDate) -> Option<ListReport> {
     // Both under today's date, so an expiry that has passed is not compared.
     let old = old_rows
         .as_deref()
-        .map(|r| current_lists(r, ymd, artifact_option_segment));
-    let new = current_lists(&rows, ymd, artifact_option_segment);
+        .map(|r| current_lists(r, ymd, row_artifact_option_segment));
+    let new = current_lists(&rows, ymd, row_artifact_option_segment);
     Some(compare_lists(&new, old.as_ref()))
 }
 
@@ -483,27 +500,49 @@ mod tests {
     }
 
     /// Nearly every share has a BSE chain under the same name (216 of 218 in
-    /// the file of 24 December 2026). Only the streamed NSE one is used.
+    /// the file of 24 December 2026). Only the streamed NSE share chain and
+    /// BSE SENSEX `OPTIDX` are admitted; BSE `OPTSTK`, `BANKEX`, and
+    /// `SENSEX50` remain refused.
     #[test]
     fn test_build_strike_book_ignores_the_bse_chain_of_the_same_share() {
         let strikes = [130_000, 132_000];
+        let sensex_strikes = [8_000_000, 8_010_000];
         let mut rows = chain("OPTSTK", "RELIANCE", 20_270_128, &strikes, 100);
+        let bse_start = rows.len();
         rows.extend(chain("OPTSTK", "RELIANCE", 20_270_128, &strikes, 200));
-        rows.extend(chain("OPTIDX", "SENSEX", 20_261_231, &strikes, 300));
-        for r in &mut rows[4..] {
+        rows.extend(chain("OPTIDX", "SENSEX", 20_261_231, &sensex_strikes, 300));
+        rows.extend(chain("OPTIDX", "BANKEX", 20_261_231, &sensex_strikes, 400));
+        rows.extend(chain(
+            "OPTIDX",
+            "SENSEX50",
+            20_261_231,
+            &sensex_strikes,
+            500,
+        ));
+        for r in &mut rows[bse_start..] {
             r.x = "BSE".to_owned();
         }
         let (book, left_out) = build_strike_book(&rows, TODAY, &symbols(), LIMITS);
-        assert_eq!((book.underlyings(), left_out), (1, 0));
+        assert_eq!((book.underlyings(), left_out), (2, 0));
         assert_eq!(pick(&book, key(2885, 1), "CE ATM", 130_000), Ok(100));
         assert_eq!(
-            pick(&book, key(51, 0), "CE ATM", 130_000),
-            Err(RuleRefusal::NoStrikeList)
+            book.ladder(&key(51, 0))
+                .expect("SENSEX ladder")
+                .pick(
+                    &ContractRule::parse("CE ATM").expect("rule"),
+                    true,
+                    8_000_000,
+                    &LIMITS,
+                    |_| None
+                )
+                .map(|p| p.key),
+            Ok(key(300, ExchangeSegment::BseFno.binary_code()))
         );
-        // The read-only morning check still sees all three.
+        // The read-only morning check sees NSE RELIANCE and authorized BSE SENSEX
+        // (`build_expiry_index` excludes unauthorized BSE BANKEX/SENSEX50/OPTSTK).
         assert_eq!(
-            current_lists(&rows, TODAY, artifact_option_segment).len(),
-            3
+            current_lists(&rows, TODAY, row_artifact_option_segment).len(),
+            2
         );
     }
 
@@ -591,8 +630,8 @@ mod tests {
             100,
         ));
         new.extend(chain("OPTSTK", "ROLLED", 20_270_128, &[1_000, 2_000], 400));
-        let old = current_lists(&old, TODAY, artifact_option_segment);
-        let new = current_lists(&new, TODAY, artifact_option_segment);
+        let old = current_lists(&old, TODAY, row_artifact_option_segment);
+        let new = current_lists(&new, TODAY, row_artifact_option_segment);
         let r = compare_lists(&new, Some(&old));
         assert_eq!((r.chains, r.strikes, r.one_sided, r.added), (3, 9, 0, 2));
         assert_eq!(
