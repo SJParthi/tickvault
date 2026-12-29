@@ -29,7 +29,7 @@
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use tickvault_common::constants::{
     TICK_PERSIST_END_SECS_OF_DAY_IST, TICK_PERSIST_START_SECS_OF_DAY_IST,
 };
@@ -47,6 +47,9 @@ pub(super) const CAUSE_A_SCANS: u32 = 2;
 pub(super) const CAUSE_A_FAR_SECS: i64 = 300;
 /// Cause B: scans in a row with frames and no candle (20 × 30 s = 10 min).
 pub(super) const CAUSE_B_SCANS: u32 = 20;
+/// Earliest IST second of day at which `Cause::NoCandles` may write a `.hold`
+/// marker (`09:15:00 IST`).
+pub const NO_CANDLES_HOLD_START_SECS_OF_DAY_IST: u64 = 9 * 3_600 + 15 * 60;
 /// A Muhurat day's trade-time window: the published session, 15 min before
 /// and 10 min after (as 09:15-15:30 widens to the 09:00-15:45 capture window).
 /// One source with the reversion guard's window (review fix 2026-11-21).
@@ -58,6 +61,18 @@ use crate::trade_safety::{TASK_CAUSE_A, TASK_CAUSE_B};
 /// Hand-offs the writer thread can hold (at most three a day: causes A and
 /// B, and one reversion hold).
 const PERSIST_DEPTH: usize = 4;
+
+/// Whether `Cause::NoCandles` may write a `.hold` marker at `sod` (IST seconds
+/// of day): strictly `[09:15, 15:45)` IST (`33_300..56_700`).
+///
+/// Outside these hours (pre-open `09:00–09:15`, MCX evening `15:45–23:55`, or
+/// an MCX holiday early close such as 1 Jan 17:00), `Cause::NoCandles` only
+/// emits its `DHAN-FEED-TIME-01` message and daily latch — never a `.hold`
+/// file — so a finished NSE day is never held out of archive/export. Pure, O(1).
+#[must_use]
+pub const fn no_candles_may_hold_at(sod: u64) -> bool {
+    sod >= NO_CANDLES_HOLD_START_SECS_OF_DAY_IST && sod < TICK_PERSIST_END_SECS_OF_DAY_IST as u64
+}
 
 /// Which cause fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,11 +116,11 @@ impl Cause {
 }
 
 /// Computes `(in_gate_a, in_gate_b)` for `Cause::PricesOutsideSession` (Cause A)
-/// and `Cause::NoCandles` (Cause B) (Wave 48 C1):
+/// and `Cause::NoCandles` (Cause B) (Wave 48 C1; hardened 2026-12-29):
 /// - `in_gate_a` stays strictly gated to NSE/Muhurat hours (index ticks only).
-/// - `in_gate_b` stays active through `mcx_close_secs_of_day_ist(date)` when
-///   `mcx_tracked` is true on a regular trading day so evening MCX frame-bursts
-///   with zero sealed candles still trip `Cause::NoCandles`.
+/// - `in_gate_b` stays active through `mcx_close_secs_of_day_ist(date)` on
+///   weekdays when `mcx_tracked` is true (i.e. at least one open contract
+///   socket actually holds a confirmed `MCX_COMM` instrument).
 /// Pure, O(1).
 #[must_use]
 pub fn feed_time_gates(
@@ -124,7 +139,8 @@ pub fn feed_time_gates(
             && page_allowed_today
             && mcx_tracked
             && date.is_some_and(|d| {
-                sod >= u64::from(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
+                !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+                    && sod >= u64::from(tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST)
                     && sod
                         < u64::from(tickvault_common::session_window::mcx_close_secs_of_day_ist(
                             d,
@@ -271,13 +287,24 @@ impl FeedTimeEpisode {
     }
 }
 
+/// Hand-off payload to the background persistence thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PersistJob {
+    date: NaiveDate,
+    cause: Cause,
+    write_hold: bool,
+}
+
 /// The drain-side page: the episode plus the hand-off to the writer thread.
 #[derive(Debug)]
 pub(super) struct FeedTimePage {
     episode: FeedTimeEpisode,
     restored_day: i64,
     restored: [bool; 2],
-    persist: Option<SyncSender<(NaiveDate, Cause)>>,
+    persist: Option<SyncSender<PersistJob>>,
+    /// IST seconds-of-day of the current scan, used by `fire` to gate
+    /// `Cause::NoCandles` `.hold` writes strictly to `[09:15, 15:45)` IST.
+    last_scan_sod: u64,
     /// Reversion pages already seen (the guard's count).
     reversion_pages_seen: u32,
     /// The last day a reversion hold was handed off (once per day).
@@ -316,47 +343,57 @@ fn restore_latch_in(
     states.map(|state| state == crate::daily_task_marker::MarkerState::Present)
 }
 
-fn run_persist(rx: &Receiver<(NaiveDate, Cause)>) {
-    while let Ok((date, cause)) = rx.recv() {
+fn run_persist(rx: &Receiver<PersistJob>) {
+    while let Ok(job) = rx.recv() {
         persist_one(
-            date,
-            cause,
+            job.date,
+            job.cause,
+            job.write_hold,
             |reason| {
                 tickvault_storage::held_days::write_day_marker(
                     std::path::Path::new(tickvault_storage::held_days::HELD_DAYS_DIR),
                     tickvault_storage::held_days::MarkerKind::Hold,
-                    date,
+                    job.date,
                     tickvault_storage::held_days::today_ist(),
                     reason,
                 )
             },
-            |task| crate::daily_task_marker::try_write_daily_marker(task, date),
+            |task| crate::daily_task_marker::try_write_daily_marker(task, job.date),
         );
     }
 }
 
-/// Writes one firing's hold, THEN its page latch (2026-12-24 audit). With the
-/// latch first, a crash between the two left a day whose page said it was held
-/// with no hold, and the restored latch stopped the page from ever firing again
-/// to write it. Now that crash costs one repeat page. The latch is written even
-/// when the hold failed: that failure has its own line, and the latch also keeps
-/// new paper entries blocked after a restart (UTC-SAFETY).
+/// Writes one firing's hold (when `write_hold_file` is true), THEN its page
+/// latch (2026-12-24 audit). With the latch first, a crash between the two left
+/// a day whose page said it was held with no hold, and the restored latch
+/// stopped the page from ever firing again to write it. Now that crash costs
+/// one repeat page. The latch is written even when the hold failed: that
+/// failure has its own line, and the latch also keeps new paper entries blocked
+/// after a restart (UTC-SAFETY).
+///
+/// Outside `[09:15, 15:45)` IST, `Cause::NoCandles` passes `write_hold_file =
+/// false` (2026-12-29): no `.hold` marker is written, and only the daily latch
+/// is persisted so the message stays once-per-day across restarts without
+/// holding a finished NSE day.
 fn persist_one<T>(
     date: NaiveDate,
     cause: Cause,
+    write_hold_file: bool,
     write_hold: impl FnOnce(&str) -> std::io::Result<()>,
     write_latch: impl FnOnce(&'static str) -> std::io::Result<T>,
 ) {
-    let reason = format!("feed-time page {}", cause.label());
-    if let Err(err) = write_hold(&reason) {
-        error!(
-            code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
-            source = "feed_time_hold_write_failed",
-            %date,
-            %err,
-            "Could not hold today out of the archive after the feed-time page. Write \
-             data/state/held-days/<date>.hold by hand before the evening archive runs."
-        );
+    if write_hold_file {
+        let reason = format!("feed-time page {}", cause.label());
+        if let Err(err) = write_hold(&reason) {
+            error!(
+                code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
+                source = "feed_time_hold_write_failed",
+                %date,
+                %err,
+                "Could not hold today out of the archive after the feed-time page. Write \
+                 data/state/held-days/<date>.hold by hand before the evening archive runs."
+            );
+        }
     }
     if let Some(task) = cause.task()
         && let Err(err) = write_latch(task)
@@ -402,7 +439,7 @@ impl FeedTimePage {
     fn with_writer(
         day: i64,
         restored: [bool; 2],
-        persist: Option<SyncSender<(NaiveDate, Cause)>>,
+        persist: Option<SyncSender<PersistJob>>,
         safety: &'static crate::trade_safety::SafetySwitch,
     ) -> Self {
         Self {
@@ -410,6 +447,7 @@ impl FeedTimePage {
             restored_day: day,
             restored,
             persist,
+            last_scan_sod: NO_CANDLES_HOLD_START_SECS_OF_DAY_IST,
             reversion_pages_seen: 0,
             reversion_held_day: i64::MIN,
             reversion_pending_day: None,
@@ -437,13 +475,18 @@ impl FeedTimePage {
                     c.special_window_in_force(date, u32::try_from(sod).unwrap_or(u32::MAX))
                 })
         });
-        let mcx_tracked = !super::MCX_FUTCOM_SPOT_IDS.load().is_empty();
+        // 2026-12-29: count MCX `no_candles` ONLY when at least one open
+        // contract socket actually holds a confirmed `MCX_COMM` subscription —
+        // never from `MCX_FUTCOM_SPOT_IDS`, which is populated earlier when
+        // `load_contract_universe` picks a list (before contract sockets open
+        // at 09:08–09:10 or after a 16:00 restart whose sockets hold only NSE).
+        let mcx_live = tickvault_core::websocket::held_set_audit::any_live_mcx_contract_socket();
         let (in_gate_a, in_gate_b) = feed_time_gates(
             date,
             sod,
             muhurat,
             super::silence_page_allowed_today(),
-            mcx_tracked,
+            mcx_live,
         );
         ingest.feed_time.window = if let Some((start, end)) = muhurat {
             // The PUBLISHED Muhurat session (review fix 2026-11-21: a fixed
@@ -472,6 +515,7 @@ impl FeedTimePage {
             self.restored,
             (t.index_ticks, t.index_bad, t.main_frames, seals),
         );
+        self.last_scan_sod = sod;
         for cause in fired.into_iter().flatten() {
             self.fire(day, cause);
         }
@@ -502,7 +546,7 @@ impl FeedTimePage {
             self.reversion_pending_day = None;
             return false;
         };
-        if !self.hand_off(pending, date, Cause::FormatReverted) {
+        if !self.hand_off(pending, date, Cause::FormatReverted, true) {
             return false;
         }
         self.reversion_held_day = pending;
@@ -525,6 +569,15 @@ impl FeedTimePage {
             Cause::NoCandles => "no candle has formed for 10 minutes while prices arrive",
             Cause::FormatReverted => return,
         };
+        let write_hold = match cause {
+            Cause::NoCandles => no_candles_may_hold_at(self.last_scan_sod),
+            Cause::PricesOutsideSession | Cause::FormatReverted => true,
+        };
+        let hold_note = if write_hold {
+            "Today is held out of the archive and the export until it is repaired; raw data is kept."
+        } else {
+            "Outside 09:15-15:45 IST, so today is NOT held out of the archive or the export; message only."
+        };
         // UTC-SAFETY (§28.7): block today's new paper entries FIRST, before
         // the page and before the hand-off, so a full queue or a missing
         // writer thread still blocks in RAM. One CAS, no allocation.
@@ -538,8 +591,8 @@ impl FeedTimePage {
             code = ErrorCode::DhanFeedTime01TradeTimesWrong.code_str(),
             cause = cause.label(),
             trade_safety_engaged = true,
-            "Dhan feed times look wrong during the session: {what}. Today is held out of the \
-             archive and the export until it is repaired; raw data is kept. New paper \
+            day_held = write_hold,
+            "Dhan feed times look wrong during the session: {what}. {hold_note} New paper \
              entries are paused for today; exits still go out."
         );
         if let Some(index) = self.restored.get_mut(cause.index()) {
@@ -548,14 +601,20 @@ impl FeedTimePage {
         let Some(date) = ist_day_date(day) else {
             return;
         };
-        self.hand_off(day, date, cause);
+        self.hand_off(day, date, cause, write_hold);
     }
 
     /// Hands `date` to the writer thread. Returns true when it was queued; a
     /// failure logs one DHAN-LTT-02 line per cause per day.
-    fn hand_off(&mut self, day: i64, date: NaiveDate, cause: Cause) -> bool {
+    fn hand_off(&mut self, day: i64, date: NaiveDate, cause: Cause, write_hold: bool) -> bool {
         let queued = match &self.persist {
-            Some(tx) => tx.try_send((date, cause)).is_ok(),
+            Some(tx) => tx
+                .try_send(PersistJob {
+                    date,
+                    cause,
+                    write_hold,
+                })
+                .is_ok(),
             None => false,
         };
         if queued {
@@ -574,17 +633,23 @@ impl FeedTimePage {
         } else {
             "feed_time_writer_missing"
         };
-        let what = match cause {
-            Cause::FormatReverted => "the day's hold",
-            Cause::PricesOutsideSession | Cause::NoCandles => "today's latch and hold",
+        let what = match (cause, write_hold) {
+            (Cause::FormatReverted, _) => "the day's hold",
+            (Cause::PricesOutsideSession | Cause::NoCandles, true) => "today's latch and hold",
+            (Cause::PricesOutsideSession | Cause::NoCandles, false) => "today's latch",
+        };
+        let action_note = if write_hold {
+            "Write data/state/held-days/<date>.hold by hand before the evening archive runs."
+        } else {
+            "No .hold file was requested (outside 09:15-15:45 IST); a restart today may page again."
         };
         error!(
             code = ErrorCode::DhanLtt02RecordUnsettled.code_str(),
             source,
             cause = cause.label(),
+            day_held = write_hold,
             %date,
-            "The feed-time page could not hand {what} to its writer. Write \
-             data/state/held-days/<date>.hold by hand before the evening archive runs."
+            "The feed-time page could not hand {what} to its writer. {action_note}"
         );
         false
     }
@@ -710,16 +775,18 @@ mod tests {
 
     /// Regression, 2026-12-24 audit: the latch was saved before the hold, so a
     /// crash between them left the day unheld for good. The hold goes first,
-    /// the latch is written even when the hold failed, and a reversion hold
-    /// writes no latch.
+    /// the latch is written even when the hold failed, a reversion hold writes
+    /// no latch, and `write_hold_file = false` (2026-12-29: `no_candles`
+    /// outside 09:15–15:45 IST) skips `.hold` and writes only the latch.
     #[test]
     fn test_regression_persist_one_writes_the_hold_before_the_latch() {
         let date = ist_day_date(DAY).expect("date");
-        let run = |cause: Cause, hold_ok: bool| {
+        let run = |cause: Cause, write_hold_file: bool, hold_ok: bool| {
             let order = std::cell::RefCell::new(Vec::new());
             persist_one(
                 date,
                 cause,
+                write_hold_file,
                 |reason| {
                     order.borrow_mut().push(reason.to_string());
                     if hold_ok {
@@ -739,15 +806,20 @@ mod tests {
             "feed-time page no_candles".to_string(),
             TASK_CAUSE_B.to_string(),
         ];
-        assert_eq!(run(Cause::NoCandles, true), both);
-        assert_eq!(run(Cause::NoCandles, false), both);
+        assert_eq!(run(Cause::NoCandles, true, true), both);
+        assert_eq!(run(Cause::NoCandles, true, false), both);
         assert_eq!(
-            run(Cause::FormatReverted, true),
+            run(Cause::NoCandles, false, true),
+            vec![TASK_CAUSE_B.to_string()],
+            "outside 09:15-15:45 IST must write no .hold marker"
+        );
+        assert_eq!(
+            run(Cause::FormatReverted, true, true),
             vec!["feed-time page dhan_time_format_reverted".to_string()]
         );
     }
 
-    fn page_with(tx: Option<SyncSender<(NaiveDate, Cause)>>) -> FeedTimePage {
+    fn page_with(tx: Option<SyncSender<PersistJob>>) -> FeedTimePage {
         FeedTimePage::with_writer(DAY, [false; 2], tx, crate::trade_safety::default_switch())
     }
 
@@ -763,7 +835,14 @@ mod tests {
         assert!(!page.hold_after_reversion_page(0, 0), "no page yet");
         assert!(rx.try_recv().is_err());
         assert!(page.hold_after_reversion_page(1, DAY));
-        assert_eq!(rx.try_recv().ok(), Some((date, Cause::FormatReverted)));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(PersistJob {
+                date,
+                cause: Cause::FormatReverted,
+                write_hold: true,
+            })
+        );
         // Unchanged count: nothing more.
         assert!(!page.hold_after_reversion_page(1, DAY));
         // The second segment pages the same day: already held.
@@ -773,7 +852,11 @@ mod tests {
         assert!(page.hold_after_reversion_page(3, DAY + 1));
         assert_eq!(
             rx.try_recv().ok(),
-            Some((ist_day_date(DAY + 1).expect("date"), Cause::FormatReverted))
+            Some(PersistJob {
+                date: ist_day_date(DAY + 1).expect("date"),
+                cause: Cause::FormatReverted,
+                write_hold: true,
+            })
         );
         // The hold carries no latch marker and names the reason.
         assert_eq!(Cause::FormatReverted.task(), None);
@@ -799,8 +882,12 @@ mod tests {
         // A hand-off refused by a full queue is tried again at the next scan
         // and the day is held once there is room.
         let (tx, rx) = sync_channel(1);
-        tx.try_send((ist_day_date(DAY).expect("date"), Cause::NoCandles))
-            .expect("fill");
+        tx.try_send(PersistJob {
+            date: ist_day_date(DAY).expect("date"),
+            cause: Cause::NoCandles,
+            write_hold: true,
+        })
+        .expect("fill");
         let mut page = page_with(Some(tx));
         assert!(!page.hold_after_reversion_page(1, DAY), "queue full");
         assert_eq!(page.reversion_pending_day, Some(DAY));
@@ -811,7 +898,11 @@ mod tests {
         );
         assert_eq!(
             rx.try_recv().ok(),
-            Some((ist_day_date(DAY).expect("date"), Cause::FormatReverted))
+            Some(PersistJob {
+                date: ist_day_date(DAY).expect("date"),
+                cause: Cause::FormatReverted,
+                write_hold: true,
+            })
         );
         assert_eq!(page.reversion_pending_day, None);
         assert!(!page.hold_after_reversion_page(1, DAY), "once a day");
@@ -837,6 +928,144 @@ mod tests {
             page.safety.blocked_on(DAY + 1),
             None,
             "ends at the day roll"
+        );
+    }
+
+    #[test]
+    fn test_no_candles_may_hold_at_strictly_0915_to_1545_ist() {
+        assert!(!no_candles_may_hold_at(9 * 3_600)); // 09:00:00
+        assert!(!no_candles_may_hold_at(9 * 3_600 + 14 * 60 + 59)); // 09:14:59
+        assert!(no_candles_may_hold_at(9 * 3_600 + 15 * 60)); // 09:15:00
+        assert!(no_candles_may_hold_at(12 * 3_600)); // 12:00:00
+        assert!(no_candles_may_hold_at(15 * 3_600 + 44 * 60 + 59)); // 15:44:59
+        assert!(!no_candles_may_hold_at(15 * 3_600 + 45 * 60)); // 15:45:00
+        assert!(!no_candles_may_hold_at(16 * 3_600 + 11 * 60 + 10)); // 28 Dec 16:11:10
+        assert!(!no_candles_may_hold_at(17 * 3_600 + 10 * 60)); // 1 Jan 17:10 early close
+        assert!(!no_candles_may_hold_at(23 * 3_600 + 54 * 60 + 59)); // 23:54:59
+    }
+
+    #[test]
+    fn test_regression_2026_12_28_and_2027_01_01_no_candles_outside_0915_1545_never_writes_hold() {
+        let date = ist_day_date(DAY).expect("date");
+        // Inside [09:15, 15:45): Cause::NoCandles writes a `.hold`.
+        let (tx, rx) = sync_channel(PERSIST_DEPTH);
+        let mut page = page_with(Some(tx));
+        page.last_scan_sod = 9 * 3_600 + 15 * 60;
+        page.fire(DAY, Cause::NoCandles);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(PersistJob {
+                date,
+                cause: Cause::NoCandles,
+                write_hold: true,
+            })
+        );
+
+        // At 16:11:10 (28 Dec) and 17:10 (1 Jan MCX early close): message + latch only, NO `.hold`.
+        for sod in [
+            9 * 3_600 + 14 * 60 + 59,
+            15 * 3_600 + 45 * 60,
+            16 * 3_600 + 11 * 60 + 10,
+            17 * 3_600 + 10 * 60,
+        ] {
+            let (tx, rx) = sync_channel(PERSIST_DEPTH);
+            let mut page = page_with(Some(tx));
+            page.last_scan_sod = sod;
+            page.fire(DAY, Cause::NoCandles);
+            assert_eq!(
+                rx.try_recv().ok(),
+                Some(PersistJob {
+                    date,
+                    cause: Cause::NoCandles,
+                    write_hold: false,
+                }),
+                "sod={sod} must not write .hold"
+            );
+        }
+
+        // Cause A (PricesOutsideSession) still holds even on evening Muhurat sessions.
+        let (tx, rx) = sync_channel(PERSIST_DEPTH);
+        let mut page = page_with(Some(tx));
+        page.last_scan_sod = 18 * 3_600 + 30 * 60;
+        page.fire(DAY, Cause::PricesOutsideSession);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(PersistJob {
+                date,
+                cause: Cause::PricesOutsideSession,
+                write_hold: true,
+            })
+        );
+
+        // Writer-missing hand-off outside 09:15-15:45 logs message-only latch failure cleanly.
+        let mut lonely = page_with(None);
+        lonely.last_scan_sod = 17 * 3_600 + 10 * 60;
+        lonely.fire(DAY, Cause::NoCandles);
+        assert_eq!(
+            lonely.handoff_failures_logged,
+            (DAY, 1 << Cause::NoCandles.index())
+        );
+    }
+
+    #[test]
+    fn test_regression_2026_12_28_and_29_mcx_no_candles_waits_for_open_mcx_contract_socket() {
+        let mon_28 = NaiveDate::from_ymd_opt(2026, 12, 28);
+        let tue_29 = NaiveDate::from_ymd_opt(2026, 12, 29);
+        let budget_sat = NaiveDate::from_ymd_opt(2026, 2, 7);
+
+        // 28 Dec 16:01:14..16:11:10 after restart with NSE-only morning list:
+        // zero commodities on any open contract socket -> in_gate_b stays false.
+        let mut ep = FeedTimeEpisode::new(DAY, [false; 2]);
+        let mut totals = (0u64, 0u64, 0u64, 0u64);
+        for step in 0u64..25 {
+            let sod = 16 * 3_600 + 60 + step * 30;
+            let (in_a, in_b) = feed_time_gates(mon_28, sod, None, true, false);
+            assert_eq!((in_a, in_b), (false, false));
+            totals.2 += 20;
+            assert_eq!(
+                ep.scan_with_gates(DAY, in_a, in_b, [false; 2], totals),
+                [None, None]
+            );
+        }
+
+        // 29 Dec 09:00..09:10:08 before contract sockets open with commodities:
+        // 20 scans elapse with frames arriving on Socket 0 and zero candles ->
+        // in_gate_b stays false so b_streak stays 0! Once the contract socket
+        // opens with MCX at 09:10:08, counting starts fresh from 0 and does not
+        // fire when a candle seals at 09:11.
+        let mut ep = FeedTimeEpisode::new(DAY, [false; 2]);
+        let mut totals = (0u64, 0u64, 0u64, 0u64);
+        for step in 0u64..21 {
+            let sod = 9 * 3_600 + step * 30; // 09:00:00 .. 09:10:00
+            let (in_a, in_b) = feed_time_gates(tue_29, sod, None, true, false);
+            assert_eq!((in_a, in_b), (false, false));
+            totals.2 += 15;
+            assert_eq!(
+                ep.scan_with_gates(DAY, in_a, in_b, [false; 2], totals),
+                [None, None]
+            );
+        }
+        // Contract socket opens at 09:10:08 with MCX -> in_gate_b opens at 09:10:30 with streak=1.
+        let (in_a, in_b) = feed_time_gates(tue_29, 9 * 3_600 + 10 * 60 + 30, None, true, true);
+        assert_eq!((in_a, in_b), (false, true));
+        totals.2 += 15;
+        assert_eq!(
+            ep.scan_with_gates(DAY, in_a, in_b, [false; 2], totals),
+            [None, None],
+            "must NOT fire on first scan after contract socket opens"
+        );
+        // Candle seals at 09:11:00 -> resets streak cleanly.
+        totals.2 += 15;
+        totals.3 += 1;
+        assert_eq!(
+            ep.scan_with_gates(DAY, in_a, in_b, [false; 2], totals),
+            [None, None]
+        );
+
+        // Weekend / Budget Saturday never opens an evening MCX gate even if mcx_tracked is true.
+        assert_eq!(
+            feed_time_gates(budget_sat, 18 * 3_600, None, true, true),
+            (false, false)
         );
     }
 

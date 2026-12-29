@@ -14,9 +14,11 @@
 //! carries the whole set again, so the record heals itself.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use tickvault_common::error_code::ErrorCode;
+use tickvault_common::types::ExchangeSegment;
 use tokio::sync::mpsc;
 use tracing::error;
 
@@ -43,6 +45,39 @@ pub struct HeldSetEvent {
 static HELD_SET_TX: OnceLock<mpsc::Sender<HeldSetEvent>> = OnceLock::new();
 static DROPS: DropLatch = DropLatch::new();
 
+/// Bitmask of open `MainFeed` contract sockets (`pool_index > 0`, bit
+/// `1 << slot.global_index`) whose confirmed `SubscribeGuard` currently carries
+/// at least one `ExchangeSegment::McxComm` instrument.
+///
+/// Updated on every confirmed subscribe / in-place `Extend` / `Resubscribe`
+/// ([`publish_held_set`]) and cleared on every disconnect / park / fresh dial /
+/// task exit ([`clear_held_set`] + [`LiveMcxSocketGuard`]). Wait-free O(1)
+/// query so `feed_time_page` only opens its MCX `no_candles` window once a
+/// contract socket is actually open with a commodity on the wire.
+static LIVE_MCX_CONTRACT_SOCKETS_MASK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+const fn mcx_contract_socket_bit(slot: ConnectionSlot) -> Option<u64> {
+    if matches!(slot.endpoint, DhanEndpointType::MainFeed)
+        && slot.pool_index > 0
+        && slot.global_index < 64
+    {
+        Some(1u64 << slot.global_index)
+    } else {
+        None
+    }
+}
+
+/// True iff at least one open `MainFeed` contract socket (`pool_index > 0`)
+/// currently holds a confirmed `ExchangeSegment::McxComm` subscription.
+///
+/// Wait-free O(1) atomic load, zero allocation, zero lock.
+#[inline]
+#[must_use]
+pub fn any_live_mcx_contract_socket() -> bool {
+    LIVE_MCX_CONTRACT_SOCKETS_MASK.load(Ordering::Acquire) != 0
+}
+
 /// Installs the process's held-set channel. `false` when one is already
 /// installed (the first one stays).
 pub fn install_held_set_audit(tx: mpsc::Sender<HeldSetEvent>) -> bool {
@@ -50,11 +85,51 @@ pub fn install_held_set_audit(tx: mpsc::Sender<HeldSetEvent>) -> bool {
     HELD_SET_TX.set(tx).is_ok()
 }
 
-/// Hands `slot`'s current set to the installed channel, if any. O(held), once
-/// per confirmed change; never blocks and never awaits.
+/// Hands `slot`'s current set to the installed channel, if any, and updates
+/// the wait-free live MCX contract-socket bitmask. O(held), once per confirmed
+/// change; never blocks and never awaits.
 pub(crate) fn publish_held_set(slot: ConnectionSlot, guard: &SubscribeGuard) {
+    if let Some(bit) = mcx_contract_socket_bit(slot) {
+        if guard.has_segment(ExchangeSegment::McxComm) {
+            LIVE_MCX_CONTRACT_SOCKETS_MASK.fetch_or(bit, Ordering::Release);
+        } else {
+            LIVE_MCX_CONTRACT_SOCKETS_MASK.fetch_and(!bit, Ordering::Release);
+        }
+    }
     if let Some(tx) = HELD_SET_TX.get() {
         let _delivered = send_held_set(tx, slot, guard);
+    }
+}
+
+/// Shared test-only lock serializing tests in `tickvault-core` that observe or
+/// mutate the process-wide `LIVE_MCX_CONTRACT_SOCKETS_MASK`.
+#[cfg(test)]
+pub(crate) static LIVE_MCX_MASK_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+/// Clears `slot` from the live MCX contract-socket register when a socket
+/// disconnects, backs off, parks, or begins a fresh dial. O(1), wait-free.
+// TEST-EXEMPT: covered by test_any_live_mcx_contract_socket_tracks_open_mcx_sockets_and_ignores_non_contract_slots
+pub(crate) fn clear_held_set(slot: ConnectionSlot) {
+    if let Some(bit) = mcx_contract_socket_bit(slot) {
+        LIVE_MCX_CONTRACT_SOCKETS_MASK.fetch_and(!bit, Ordering::Release);
+    }
+}
+
+/// RAII drop guard ensuring a connection task's live MCX bit is always cleared
+/// on return, cancellation, or unwind. O(1).
+pub(crate) struct LiveMcxSocketGuard(ConnectionSlot);
+
+impl LiveMcxSocketGuard {
+    #[inline]
+    pub(crate) const fn new(slot: ConnectionSlot) -> Self {
+        Self(slot)
+    }
+}
+
+impl Drop for LiveMcxSocketGuard {
+    fn drop(&mut self) {
+        clear_held_set(self.0);
     }
 }
 
@@ -147,5 +222,82 @@ mod tests {
             seen |= event.connection_index == 29 && event.instruments.len() == 2;
         }
         assert!(seen, "publish_held_set reached the installed channel");
+    }
+
+    fn slot_of(endpoint: DhanEndpointType, pool_index: u8, global_index: u8) -> ConnectionSlot {
+        ConnectionSlot {
+            account: DhanAccount::Primary,
+            endpoint,
+            pool_index,
+            global_index,
+        }
+    }
+
+    fn guard_with(endpoint: DhanEndpointType, items: &[(u64, ExchangeSegment)]) -> SubscribeGuard {
+        let set = items
+            .iter()
+            .map(|&(security_id, segment)| SubscribeInstrument {
+                security_id,
+                segment,
+            })
+            .collect();
+        SubscribeGuard::try_new(endpoint, set).expect("under the cap")
+    }
+
+    #[test]
+    fn test_any_live_mcx_contract_socket_tracks_open_mcx_sockets_and_ignores_non_contract_slots() {
+        let _lock = LIVE_MCX_MASK_TEST_LOCK.blocking_lock();
+        LIVE_MCX_CONTRACT_SOCKETS_MASK.store(0, Ordering::SeqCst);
+
+        assert!(!any_live_mcx_contract_socket(), "empty before any dial");
+
+        // Socket 0 (spots), Depth20, and out-of-range global_index >= 64 never count.
+        let spot_slot = slot_of(DhanEndpointType::MainFeed, 0, 0);
+        let depth_slot = slot_of(DhanEndpointType::Depth20, 1, 5);
+        let huge_slot = slot_of(DhanEndpointType::MainFeed, 1, 64);
+        let mcx_guard = guard_with(
+            DhanEndpointType::MainFeed,
+            &[(51_001, ExchangeSegment::McxComm)],
+        );
+        let depth_mcx = guard_with(
+            DhanEndpointType::Depth20,
+            &[(51_001, ExchangeSegment::McxComm)],
+        );
+        publish_held_set(spot_slot, &mcx_guard);
+        publish_held_set(depth_slot, &depth_mcx);
+        publish_held_set(huge_slot, &mcx_guard);
+        assert!(!any_live_mcx_contract_socket());
+
+        // Contract socket 1 with NSE-only contracts (28 Dec 16:00 morning list): still false.
+        let c1 = slot_of(DhanEndpointType::MainFeed, 1, 1);
+        let c2 = slot_of(DhanEndpointType::MainFeed, 2, 2);
+        let nse_only = guard_with(
+            DhanEndpointType::MainFeed,
+            &[(100, ExchangeSegment::NseFno)],
+        );
+        publish_held_set(c1, &nse_only);
+        assert!(!any_live_mcx_contract_socket());
+
+        // Contract socket 1 admits MCX_COMM (confirmed subscribe / Extend): flips true!
+        publish_held_set(c1, &mcx_guard);
+        assert!(any_live_mcx_contract_socket());
+
+        // Second contract socket 2 also holds MCX_COMM; disconnecting c1 keeps mask live.
+        publish_held_set(c2, &mcx_guard);
+        clear_held_set(c1);
+        assert!(any_live_mcx_contract_socket());
+
+        // In-place Resubscribe replacing c2's set with NSE-only clears c2's bit -> false.
+        publish_held_set(c2, &nse_only);
+        assert!(!any_live_mcx_contract_socket());
+
+        // RAII drop guard clears bit even if caller never calls clear_held_set directly.
+        {
+            let _drop_guard = LiveMcxSocketGuard::new(c1);
+            publish_held_set(c1, &mcx_guard);
+            assert!(any_live_mcx_contract_socket());
+        }
+        assert!(!any_live_mcx_contract_socket());
+        clear_held_set(spot_slot);
     }
 }

@@ -6550,7 +6550,8 @@ impl SubscribeGuard {
     /// Whether any instrument currently held in this guard belongs to `segment`.
     /// Cold path — called only on subscription commands (`Extend` / `Resubscribe`),
     /// never per frame.
-    fn has_segment(&self, segment: ExchangeSegment) -> bool {
+    // TEST-EXEMPT: covered by test_wave47_extend_and_resubscribe_promote_mcx_silence_gate and test_any_live_mcx_contract_socket_tracks_open_mcx_sockets_and_ignores_non_contract_slots
+    pub(crate) fn has_segment(&self, segment: ExchangeSegment) -> bool {
         // O(1) EXEMPT: cold subscription command path (Extend / Resubscribe), never per frame.
         for instrument in &self.instruments {
             if instrument.segment == segment {
@@ -10055,6 +10056,7 @@ fn note_held_set(supervisor: &mut ConnectionSupervisor, guard: &SubscribeGuard) 
 
 /// The socket holds nothing on the wire (dialing or parked). O(1).
 fn note_held_cleared(supervisor: &mut ConnectionSupervisor) {
+    super::held_set_audit::clear_held_set(supervisor.slot());
     supervisor.set_held_instruments(0);
     if supervisor.slot().endpoint == DhanEndpointType::Depth200 {
         publish_depth200_held(supervisor.slot().global_index, None, 0);
@@ -10192,6 +10194,7 @@ where
 {
     let endpoint = supervisor.slot().endpoint.as_str();
     let pool_index = supervisor.slot().pool_index;
+    let _live_mcx_guard = super::held_set_audit::LiveMcxSocketGuard::new(supervisor.slot());
     // Recorded BEFORE the first dial, and that is the whole point.
     //
     // Every other lifecycle kind presupposes a socket that opened, so a

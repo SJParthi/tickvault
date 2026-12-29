@@ -339,6 +339,9 @@ fn test_frame_silence_gate_mcx_session_ist_bounds_and_nse_isolation() {
 
 #[tokio::test(start_paused = true)]
 async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
+    let _mcx_mask_lock = crate::websocket::held_set_audit::LIVE_MCX_MASK_TEST_LOCK
+        .lock()
+        .await;
     let mcx_optfut = SubscribeInstrument {
         security_id: 450_001,
         segment: ExchangeSegment::McxComm,
@@ -356,6 +359,7 @@ async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
     }));
     let mut sock = fake(&st);
     let mut supervisor = sup(DhanEndpointType::MainFeed, 1, t0());
+    let _clear_sup1 = crate::websocket::held_set_audit::LiveMcxSocketGuard::new(supervisor.slot());
     supervisor.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
     let _ = supervisor.on_event(ConnEvent::BeginDial, t0());
     let _ = supervisor.on_event(ConnEvent::DialSucceeded, t0());
@@ -391,6 +395,10 @@ async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
         FrameSilenceGate::McxSessionIst,
         "non-socket-0 MainFeed must promote ContinuousSessionIst -> McxSessionIst on MCX Extend"
     );
+    assert!(
+        crate::websocket::held_set_audit::any_live_mcx_contract_socket(),
+        "MCX Extend on open contract socket must mark live MCX bit"
+    );
 
     // 2. apply_resubscribe also promotes ContinuousSessionIst -> McxSessionIst on MainFeed pool_index != 0.
     let st2 = std::sync::Arc::new(Mutex::new(FakeState {
@@ -399,6 +407,7 @@ async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
     }));
     let mut sock2 = fake(&st2);
     let mut sup2 = sup(DhanEndpointType::MainFeed, 2, t0());
+    let _clear_sup2 = crate::websocket::held_set_audit::LiveMcxSocketGuard::new(sup2.slot());
     sup2.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
     let mut guard2 =
         SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![nse_fno]).expect("fits");
@@ -419,6 +428,10 @@ async fn test_wave47_extend_and_resubscribe_promote_mcx_silence_gate() {
         sup2.frame_silence_gate(),
         FrameSilenceGate::McxSessionIst,
         "non-socket-0 MainFeed must promote ContinuousSessionIst -> McxSessionIst on MCX Resubscribe"
+    );
+    assert!(
+        crate::websocket::held_set_audit::any_live_mcx_contract_socket(),
+        "MCX Resubscribe on open contract socket must mark live MCX bit"
     );
 
     // 3. Socket 0, Off, AlwaysOn, Depth20, and NSE-only guards must NOT promote.
