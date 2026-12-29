@@ -23,7 +23,8 @@
 use std::collections::HashMap;
 
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MAX_DAILY_UNIVERSE_SIZE,
+    EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+    MAX_DAILY_UNIVERSE_SIZE,
 };
 use tickvault_common::contract_clock::{
     CloseRefusal, DerivativeKind, SessionKind, contract_close, ist_midnight_secs,
@@ -43,7 +44,7 @@ use super::ContractKey;
 use super::flow::FlowState;
 use super::greeks::{GreeksInput, greeks_of};
 use super::history::DayHistory;
-use super::layout::{Layout, LayoutGroup, LayoutRow, McxContractsDay};
+use super::layout::{Layout, LayoutGroup, LayoutRow, McxContractsDay, is_admitted_option_fact};
 use super::tap::{ChainPacket, PacketKind};
 use super::yesterday::YesterdayOpenInterest;
 use crate::contract_facts::ContractFactsDay;
@@ -222,7 +223,7 @@ impl ChainKeeper {
         self.held.retain(|k, _| {
             !matches!(
                 facts.lookup(k.0, k.1),
-                ContractLookup::Known(f) if f.option.is_none()
+                ContractLookup::Known(f) if !is_admitted_option_fact(f)
             )
         });
         if self.held.is_empty() {
@@ -422,7 +423,7 @@ fn ends_of(
     };
     let why = |_: CloseRefusal| Unknown::NoClosingTime;
     match option_segment {
-        EXCHANGE_SEGMENT_NSE_FNO => {
+        EXCHANGE_SEGMENT_NSE_FNO | EXCHANGE_SEGMENT_BSE_FNO => {
             let close = contract_close(kind, expiry_ymd, expiry_ymd, session).map_err(why)?;
             let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
             Ok(midnight.saturating_add(i64::from(close)))
@@ -436,7 +437,7 @@ fn ends_of(
             let midnight = ist_midnight_secs(expiry_ymd).map_err(why)?;
             Ok(midnight.saturating_add(i64::from(close)))
         }
-        // No source for another exchange's closing time is recorded (BSE has no options).
+        // No source for another exchange's closing time is recorded.
         _ => Err(Unknown::NoClosingTime),
     }
 }
@@ -804,9 +805,8 @@ mod wave46_tests {
 mod wave47_tests {
     use chrono::NaiveDate;
     use tickvault_common::constants::{
-        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
-        EXCHANGE_SEGMENT_MCX_COMM, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
-        MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_EQ,
+        MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
     };
 
     use super::super::fixture::{NIFTY_IDS, NS, chain, facts, packet, ten, today};
@@ -866,7 +866,8 @@ mod wave47_tests {
             Ok(winter_mid + i64::from(MCX_CLOSE_WINTER_SECS_OF_DAY_IST))
         );
 
-        // Expired -> Expired; special/unknown on expiry day -> NoClosingTime; BSE -> NoClosingTime.
+        // Expired -> Expired; special/unknown on expiry day -> NoClosingTime;
+        // BSE_FNO matches NSE_FNO closing time; equity/unknown segments -> NoClosingTime.
         assert_eq!(
             ends_of(
                 DerivativeKind::Stock,
@@ -887,6 +888,13 @@ mod wave47_tests {
             ),
             Err(Unknown::NoClosingTime)
         );
+        let nse_index_close = ends_of(
+            DerivativeKind::Index,
+            EXCHANGE_SEGMENT_NSE_FNO,
+            winter,
+            winter,
+            SessionKind::Regular,
+        );
         assert_eq!(
             ends_of(
                 DerivativeKind::Index,
@@ -895,8 +903,41 @@ mod wave47_tests {
                 winter,
                 SessionKind::Regular,
             ),
+            nse_index_close
+        );
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Index,
+                EXCHANGE_SEGMENT_BSE_FNO,
+                winter,
+                winter,
+                SessionKind::Regular,
+            ),
+            Ok(winter_mid + 55_800)
+        );
+        assert_eq!(
+            ends_of(
+                DerivativeKind::Index,
+                EXCHANGE_SEGMENT_BSE_FNO,
+                winter,
+                winter,
+                SessionKind::Special,
+            ),
             Err(Unknown::NoClosingTime)
         );
+        for non_option_seg in [EXCHANGE_SEGMENT_BSE_EQ, 99] {
+            assert_eq!(
+                ends_of(
+                    DerivativeKind::Index,
+                    non_option_seg,
+                    winter,
+                    winter,
+                    SessionKind::Regular,
+                ),
+                Err(Unknown::NoClosingTime),
+                "segment {non_option_seg}"
+            );
+        }
     }
 
     #[test]

@@ -295,7 +295,7 @@ impl Worker {
             .is_some_and(|f| {
                 matches!(
                     f.lookup(security_id, segment),
-                    ContractLookup::Known(cf) if cf.option.is_none()
+                    ContractLookup::Known(cf) if !layout::is_admitted_option_fact(cf)
                 )
             })
     }
@@ -360,7 +360,7 @@ impl Worker {
         self.carry.retain(|(p, _, at_ns)| {
             if matches!(
                 facts.lookup(p.security_id, p.segment),
-                ContractLookup::Known(cf) if cf.option.is_none()
+                ContractLookup::Known(cf) if !layout::is_admitted_option_fact(cf)
             ) {
                 keeper.note_loss(p.loss_seq, *at_ns);
                 false
@@ -1522,8 +1522,8 @@ mod wave47_tests {
     use std::collections::HashMap;
 
     use tickvault_common::constants::{
-        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_FNO,
-        EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+        CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_BSE_EQ,
+        EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
     };
     use tickvault_core::websocket::frame_ring::frame_ring;
 
@@ -1550,10 +1550,13 @@ mod wave47_tests {
             self.moved.take()
         }
         fn owner(&self, option: ContractKey) -> Option<ContractKey> {
-            // Mirror LiveSources: NSE returns NSE spot, MCX returns None so Worker
-            // resolves MCX front-month FUTCOM via McxContractsDay.
+            // Mirror LiveSources: NSE returns NIFTY spot, BSE returns SENSEX spot,
+            // MCX returns None so Worker resolves MCX front-month FUTCOM via
+            // McxContractsDay.
             if option.1 == EXCHANGE_SEGMENT_NSE_FNO {
                 Some((13, 0))
+            } else if option.1 == EXCHANGE_SEGMENT_BSE_FNO {
+                Some((51, 0))
             } else {
                 None
             }
@@ -1603,14 +1606,55 @@ mod wave47_tests {
         let evening = ten() + 12 * 3_600;
         let expiry = 20_261_229;
 
-        // Share security_id = NIFTY_IDS across NSE_FNO and MCX_COMM.
-        let nse_rows = chain(
+        // Share security_id = NIFTY_IDS across NSE_FNO, BSE_FNO, and MCX_COMM.
+        let mut nse_bse_rows = chain(
             "OPTIDX",
             "NIFTY",
             expiry,
             &[2_400_000, 2_405_000],
             NIFTY_IDS,
         );
+        // BSE SENSEX OPTIDX on BSE_FNO (same ids as NSE NIFTY & MCX CRUDEOIL).
+        for (id, strike, leg) in [
+            (NIFTY_IDS, 8_000_000, "CE"),
+            (NIFTY_IDS + 1, 8_000_000, "PE"),
+            (NIFTY_IDS + 2, 8_010_000, "CE"),
+            (NIFTY_IDS + 3, 8_010_000, "PE"),
+        ] {
+            nse_bse_rows.push(ContractRow {
+                i: id,
+                x: "BSE".into(),
+                c: "OPTIDX".into(),
+                e: expiry,
+                s: strike,
+                l: leg.into(),
+                u: "SENSEX".into(),
+                z: 20,
+            });
+        }
+        // BSE SENSEX FUTIDX on BSE_FNO -> must STILL be pruned!
+        nse_bse_rows.push(ContractRow {
+            i: 60_001,
+            x: "BSE".into(),
+            c: "FUTIDX".into(),
+            e: expiry,
+            s: 0,
+            l: String::new(),
+            u: "SENSEX".into(),
+            z: 20,
+        });
+        // Unauthorized BSE BANKEX OPTIDX on BSE_FNO -> pruned by ContractFactsDay!
+        nse_bse_rows.push(ContractRow {
+            i: 70_002,
+            x: "BSE".into(),
+            c: "OPTIDX".into(),
+            e: expiry,
+            s: 6_000_000,
+            l: "CE".into(),
+            u: "BANKEX".into(),
+            z: 30,
+        });
+
         let mcx_rows = vec![
             mcx_row(90_001, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", expiry, 0, ""),
             mcx_row(90_002, CSV_INSTRUMENT_FUTCOM, "CRUDEOIL", 20_270_128, 0, ""),
@@ -1657,6 +1701,13 @@ mod wave47_tests {
             },
         );
         spots.insert(
+            (51, 0),
+            Spot {
+                paise: 8_000_000,
+                trade_ist_secs: ten() + 5 * 3_600 + 1_795, // 15:29:55 IST
+            },
+        );
+        spots.insert(
             (90_001, EXCHANGE_SEGMENT_MCX_COMM),
             Spot {
                 paise: 600_000,
@@ -1665,30 +1716,41 @@ mod wave47_tests {
         );
 
         let mut sources = McxSources {
-            facts: Some(Arc::new(facts(&nse_rows))),
+            facts: Some(Arc::new(facts(&nse_bse_rows))),
             mcx: Some(Arc::new(McxContractsDay::from_rows(&mcx_rows, today()))),
             moved: Some(vec![
                 (NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO),
+                (NIFTY_IDS, EXCHANGE_SEGMENT_BSE_FNO), // BSE SENSEX OPTIDX -> admitted
+                (60_001, EXCHANGE_SEGMENT_BSE_FNO),    // BSE SENSEX FUTIDX -> pruned
+                (70_002, EXCHANGE_SEGMENT_BSE_FNO),    // BSE BANKEX OPTIDX -> refused/pruned
                 (NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM),
                 (90_001, EXCHANGE_SEGMENT_MCX_COMM), // MCX FUTCOM -> ignored
-                (70_001, EXCHANGE_SEGMENT_BSE_FNO),  // BSE FNO -> refused by tap::holds_options
+                (70_001, EXCHANGE_SEGMENT_BSE_EQ), // non-option equity -> refused by tap::holds_options
             ]),
             spots,
         };
         let (tx, rx) = frame_ring(64);
         let mut w = Worker::new(rx, &test_app_config());
 
-        // Send an MCX FUTCOM tick (must be filtered out) + MCX OPTFUT evening tick.
+        // Send filtered packets (MCX FUTCOM, BSE SENSEX FUTIDX, BSE BANKEX OPTIDX) +
+        // admitted packets (MCX OPTFUT + BSE SENSEX OPTIDX).
         let mut fut_pkt = packet(90_001, evening - 15, 6_000.0, 500);
         fut_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
+        let mut bse_fut_pkt = packet(60_001, evening - 14, 80_100.0, 40);
+        bse_fut_pkt.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        let mut bse_bankex_pkt = packet(70_002, evening - 13, 250.0, 60);
+        bse_bankex_pkt.segment = EXCHANGE_SEGMENT_BSE_FNO;
         let mut opt_pkt = packet(NIFTY_IDS, evening - 10, 140.0, 200);
         opt_pkt.segment = EXCHANGE_SEGMENT_MCX_COMM;
-        tx.try_send(fut_pkt).expect("send fut");
-        tx.try_send(opt_pkt).expect("send opt");
+        let mut bse_opt_pkt = packet(NIFTY_IDS, evening - 8, 420.0, 100);
+        bse_opt_pkt.segment = EXCHANGE_SEGMENT_BSE_FNO;
+        for pkt in [fut_pkt, bse_fut_pkt, bse_bankex_pkt, opt_pkt, bse_opt_pkt] {
+            tx.try_send(pkt).expect("send");
+        }
 
         let snap = w
             .pass((evening + 2) * NS, 0, &mut sources, || {})
-            .expect("evening MCX+NSE snapshot");
+            .expect("evening MCX+BSE+NSE snapshot");
         assert_eq!(snap.unplaced, 0);
         assert!(
             w.keeper
@@ -1698,15 +1760,49 @@ mod wave47_tests {
         );
         assert!(
             w.keeper
+                .reading((60_001, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_none(),
+            "BSE SENSEX FUTIDX must never enter keeper.held"
+        );
+        assert!(
+            w.keeper
+                .reading((70_002, EXCHANGE_SEGMENT_BSE_FNO))
+                .is_none(),
+            "unauthorized BSE BANKEX OPTIDX must never enter keeper.held"
+        );
+        assert!(
+            w.keeper
                 .reading((NIFTY_IDS, EXCHANGE_SEGMENT_MCX_COMM))
+                .is_some()
+        );
+        assert!(
+            w.keeper
+                .reading((NIFTY_IDS, EXCHANGE_SEGMENT_BSE_FNO))
                 .is_some()
         );
         assert!(
             w.keeper
                 .reading((NIFTY_IDS, EXCHANGE_SEGMENT_NSE_FNO))
                 .is_none(),
-            "composite key isolation: MCX packet must not populate NSE reading for same id"
+            "composite key isolation: MCX/BSE packets must not populate NSE reading for same id"
         );
+
+        assert_eq!(snap.groups.len(), 3);
+        assert!(snap.groups.iter().all(|g| &*g.underlying != "BANKEX"));
+
+        let bse_group = snap
+            .groups
+            .iter()
+            .find(|g| g.option_segment == EXCHANGE_SEGMENT_BSE_FNO)
+            .expect("BSE SENSEX group");
+        assert_eq!(&*bse_group.underlying, "SENSEX");
+        assert_eq!(bse_group.underlying_key, Some((51, 0)));
+        let bse_ce = &snap.rows[bse_group.rows.start];
+        assert_eq!(bse_ce.segment, EXCHANGE_SEGMENT_BSE_FNO);
+        assert_eq!(bse_ce.last_paise, Some(42_000));
+        assert_eq!(bse_ce.spot_then_paise, Some(8_000_000));
+        let bse_g = bse_ce.greeks.expect("BSE SENSEX Black-Scholes Greeks");
+        assert!(bse_g.rho_per_rate_point > 0.0);
 
         let mcx_group = snap
             .groups

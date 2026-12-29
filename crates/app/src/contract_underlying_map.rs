@@ -76,9 +76,10 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_core::instrument::master_csv::InstrumentClass;
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 
-use crate::dhan_contract_universe::ContractRow;
+use crate::dhan_contract_universe::{ContractRow, authorized_equity_index_option_segment};
 use crate::option_rank::OptionFamily;
 
 /// The I-P1-11 composite identity of a contract. The bare `security_id` is
@@ -361,13 +362,13 @@ pub fn legs_from_artifact(
     let mut legs = Vec::new();
     let mut refusals = Vec::new();
     for row in contracts {
-        let family = match row.c.as_str() {
-            "OPTIDX" => OptionFamily::Index,
-            "OPTSTK" => OptionFamily::Stock,
+        let (class, family) = match row.c.as_str() {
+            "OPTIDX" => (InstrumentClass::IndexOption, OptionFamily::Index),
+            "OPTSTK" => (InstrumentClass::StockOption, OptionFamily::Stock),
             // Futures (`FUTIDX`/`FUTSTK`/`FUTCOM`), MCX commodity options
-            // (`OPTFUT`), and anything else outside the NSE equity/index
-            // option ranker are skipped SILENTLY and never counted: they are
-            // the ordinary contents of the artifact, not a defect, and counting
+            // (`OPTFUT`), and anything else outside the equity/index option
+            // ranker are skipped SILENTLY and never counted: they are the
+            // ordinary contents of the artifact, not a defect, and counting
             // them would make the refusal counter measure the file's shape
             // instead of a problem.
             _ => continue,
@@ -382,11 +383,11 @@ pub fn legs_from_artifact(
                 continue;
             }
         };
-        // BSE derivatives return `None` and are REFUSED, not defaulted. The
-        // selector narrowed to NSE on 2026-08-20 and depth is NSE-only at the
-        // vendor, so a BSE contract filed under an NSE segment would be an
-        // entry no tick can ever match — silently.
-        let Some(contract_segment) = crate::dhan_contract_universe::derivative_segment(&row.x)
+        // NSE equity/index options -> NSE_FNO; BSE SENSEX `OPTIDX` -> BSE_FNO
+        // (Wave 52 Quote 72). All other BSE options (`BANKEX`, `SENSEX50`,
+        // BSE `OPTSTK`, BSE `"NIFTY"`) return `None` and are REFUSED, never
+        // defaulted.
+        let Some(contract_segment) = authorized_equity_index_option_segment(class, &row.x, &row.u)
         else {
             refusals.push((contract_id, LegRefusal::UnsupportedSegment));
             continue;
@@ -1121,13 +1122,56 @@ mod tests {
 
     #[test]
     fn legs_from_artifact_refuses_a_bse_contract_rather_than_defaulting_it() {
-        // Depth is NSE-only at the vendor and the selector narrowed to NSE on
-        // 2026-08-20. Filing a BSE contract under an NSE segment would be an
-        // entry no tick can ever match.
+        // Depth is NSE-only at the vendor and unauthorized BSE contracts must
+        // be refused rather than filed under NSE.
         let rows = [contract(700, "OPTIDX", "NIFTY", "BSE")];
         let (legs, refusals) = legs_from_artifact(&rows, &symbol_map());
         assert!(legs.is_empty());
         assert_eq!(refusals, vec![(700, LegRefusal::UnsupportedSegment)]);
+    }
+
+    #[test]
+    fn legs_and_labels_from_artifact_admit_bse_sensex_optidx_and_refuse_other_bse_options() {
+        let mut symbols = symbol_map();
+        let idx = ExchangeSegment::IdxI.binary_code();
+        symbols.insert("SENSEX".to_owned(), (51_u64, idx));
+        symbols.insert("BANKEX".to_owned(), (69_u64, idx));
+        symbols.insert("SENSEX50".to_owned(), (70_u64, idx));
+
+        let rows = [
+            contract(701, "OPTIDX", "SENSEX", "BSE"),
+            contract(702, "OPTIDX", "BANKEX", "BSE"),
+            contract(703, "OPTIDX", "SENSEX50", "BSE"),
+            contract(704, "OPTIDX", "NIFTY", "BSE"),
+            contract(705, "OPTSTK", "RELIANCE", "BSE"),
+            contract(706, "OPTSTK", "SENSEX", "BSE"),
+        ];
+        let (legs, refusals) = legs_from_artifact(&rows, &symbols);
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0].contract_security_id, 701);
+        assert_eq!(legs[0].underlying_security_id, 51);
+        assert_eq!(legs[0].contract_segment, BFO);
+        assert_eq!(legs[0].family, OptionFamily::Index);
+        assert_eq!(
+            refusals,
+            vec![
+                (702, LegRefusal::UnsupportedSegment),
+                (703, LegRefusal::UnsupportedSegment),
+                (704, LegRefusal::UnsupportedSegment),
+                (705, LegRefusal::UnsupportedSegment),
+                (706, LegRefusal::UnsupportedSegment),
+            ]
+        );
+
+        let labels = labels_from_artifact(&rows);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(
+            labels.get(&(701, BFO)).map(AsRef::as_ref),
+            Some("SENSEX-25Sep2026-25000-CE")
+        );
+        for id in [702_u64, 703, 704, 705, 706] {
+            assert!(!labels.contains_key(&(id, BFO)), "id {id} must be refused");
+        }
     }
 
     #[test]
@@ -2021,13 +2065,16 @@ pub fn labels_from_artifact_selected_first(
             continue;
         }
         for row in contracts {
-            if !matches!(row.c.as_str(), "OPTIDX" | "OPTSTK") {
-                continue;
-            }
+            let class = match row.c.as_str() {
+                "OPTIDX" => InstrumentClass::IndexOption,
+                "OPTSTK" => InstrumentClass::StockOption,
+                _ => continue,
+            };
             if row.i == 0 {
                 continue;
             }
-            let Some(segment) = crate::dhan_contract_universe::derivative_segment(&row.x) else {
+            let Some(segment) = authorized_equity_index_option_segment(class, &row.x, &row.u)
+            else {
                 continue;
             };
             let key = (row.i, segment);

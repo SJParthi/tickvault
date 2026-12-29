@@ -73,7 +73,8 @@ use crate::contract_coverage::{ContractDayRecord, ContractEntry, CoverageKey, Ro
 use crate::contract_underlying_map::row_contract_label;
 use crate::coverage_names::{ListState, NamesRecord};
 use crate::dhan_contract_universe::{
-    ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS, MIN_LEGS_FOR_A_REAL_EXPIRY,
+    BSE_OPTION_INDEX_UNDERLYINGS, ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS,
+    MIN_LEGS_FOR_A_REAL_EXPIRY, authorized_equity_index_option_segment,
 };
 use crate::expiry_scope_check::{artifact_option_segment, build_expiry_index};
 
@@ -512,6 +513,15 @@ fn is_future_contract_row(row: &ContractRow) -> bool {
     matches!(row.c.as_str(), "FUTIDX" | "FUTSTK" | CSV_INSTRUMENT_FUTCOM)
 }
 
+fn is_authorized_bse_option_row(row: &ContractRow) -> bool {
+    row.c == "OPTIDX"
+        && authorized_equity_index_option_segment(
+            tickvault_core::instrument::master_csv::InstrumentClass::IndexOption,
+            &row.x,
+            &row.u,
+        ) == Some(tickvault_common::types::ExchangeSegment::BseFno)
+}
+
 /// Authorized MCX contracts indexed directly from the day's contract file:
 /// per-ID preferred row (live strictly beats expired twin) plus wanted live
 /// major `FUTCOM` (20) and `OPTFUT` (10, real-expiry) underlyings.
@@ -641,20 +651,27 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
     // No record at all: only a side with zero matching candles is certain, and
     // then every wanted underlying of that side is missing. Each side is
     // isolated: a BSE_FNO/NSE future/MCX candle never masks a total loss of NSE
-    // options, an NSE/BSE candle never masks a total loss of MCX futures or MCX
-    // options, and an MCX future candle never masks a total loss of MCX options
-    // (or vice versa).
+    // options, an NSE/BSE future/unauthorized BSE option/MCX candle never masks
+    // a total loss of authorized BSE SENSEX options, an NSE/BSE candle never
+    // masks a total loss of MCX futures or MCX options, and an MCX future
+    // candle never masks a total loss of MCX options (or vice versa).
     let (
         check_missing_nse_options,
+        check_missing_bse_options,
         check_missing_nse_bse_futures,
         check_missing_mcx_options,
         check_missing_mcx_futures,
     ) = match (inputs.record, index.as_ref()) {
-        (Some(_), Some(_)) => (true, true, true, true),
+        (Some(_), Some(_)) => (true, true, true, true, true),
         (None, Some(_)) => {
             let no_nse_option_traded = inputs.candles.is_some_and(|c| {
                 !c.iter().any(|&(id, seg)| {
                     seg == nse_fno && !resolve_row(id, seg).is_some_and(is_future_contract_row)
+                })
+            });
+            let no_bse_option_traded = inputs.candles.is_some_and(|c| {
+                !c.iter().any(|&(id, seg)| {
+                    seg == bse_fno && resolve_row(id, seg).is_none_or(is_authorized_bse_option_row)
                 })
             });
             let no_nse_bse_future_traded = inputs.candles.is_some_and(|c| {
@@ -675,16 +692,18 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
             });
             (
                 no_nse_option_traded,
+                no_bse_option_traded,
                 no_nse_bse_future_traded,
                 no_mcx_option_traded,
                 no_mcx_future_traded,
             )
         }
-        (_, None) => (false, false, false, false),
+        (_, None) => (false, false, false, false, false),
     };
 
     if inputs.record.is_none()
         && !check_missing_nse_options
+        && !check_missing_bse_options
         && !check_missing_nse_bse_futures
         && !check_missing_mcx_options
         && !check_missing_mcx_futures
@@ -693,6 +712,7 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
     }
 
     let mut chosen_nse_option_underlyings: HashSet<&str> = HashSet::new();
+    let mut chosen_bse_option_underlyings: HashSet<&str> = HashSet::new();
     let mut chosen_mcx_option_underlyings: HashSet<&str> = HashSet::new();
     let mut chosen_future_underlyings: HashSet<(u8, &str)> = HashSet::new();
     let chosen = inputs.record.map(ContractDayRecord::sorted);
@@ -735,6 +755,11 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
                         (trimmed.to_owned(), trimmed.to_owned())
                     }
                 }
+                Some(r) if key.1 == bse_fno && is_authorized_bse_option_row(r) => {
+                    let trimmed = r.u.trim();
+                    chosen_bse_option_underlyings.insert(trimmed);
+                    (trimmed.to_owned(), trimmed.to_owned())
+                }
                 Some(r) if key.1 == mcx_comm && is_option_contract_row(r) => {
                     let trimmed = r.u.trim();
                     if trimmed.is_empty() {
@@ -745,11 +770,11 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
                     }
                 }
                 Some(r) => {
-                    // Non-NSE/non-MCX option (e.g. unauthorized BSE option):
-                    // count it under options and qualify its underlying key
-                    // with the segment so it never masks a missing NSE/MCX
-                    // option chain or emits a contradictory `kind = "option"`
-                    // row.
+                    // Unauthorized BSE option (BANKEX, SENSEX50, BSE OPTSTK) or
+                    // any other unexpected segment: count it under options and
+                    // qualify its underlying key with the segment so it never
+                    // masks a missing NSE/BSE-SENSEX/MCX option chain or emits
+                    // a contradictory `kind = "option"` row.
                     let trimmed = r.u.trim();
                     let base = if trimmed.is_empty() {
                         UNLISTED
@@ -801,6 +826,25 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
             .collect();
         for name in wanted {
             if !chosen_nse_option_underlyings.contains(name) {
+                missing_options.insert(name.to_owned());
+            }
+        }
+    }
+    if check_missing_bse_options {
+        // Authorized BSE index option chains (Wave 52: SENSEX OPTIDX).
+        let wanted: BTreeSet<&str> = index
+            .nearest
+            .keys()
+            .filter(|(segment, is_index, underlying)| {
+                *segment == ExchangeSegment::BseFno
+                    && *is_index
+                    && BSE_OPTION_INDEX_UNDERLYINGS.contains(underlying)
+            })
+            .map(|(_, _, underlying)| underlying.trim())
+            .filter(|name| !name.is_empty() && *name != UNLISTED)
+            .collect();
+        for name in wanted {
+            if !chosen_bse_option_underlyings.contains(name) {
                 missing_options.insert(name.to_owned());
             }
         }
@@ -2113,5 +2157,158 @@ mod wave46_tests {
             "unresolved ambiguous GOLD id must report GOLD missing: {:?}",
             ambig_report.without_futures
         );
+    }
+
+    #[test]
+    fn test_wave52_bse_sensex_optidx_coverage_and_unauthorized_bse_isolation() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.extend(option_chain_on("BSE", 7_000, "OPTIDX", "SENSEX"));
+        // Unauthorized BSE options MUST NOT enter wanted options or mask SENSEX.
+        contracts.extend(option_chain_on("BSE", 8_000, "OPTIDX", "BANKEX"));
+        contracts.extend(option_chain_on("BSE", 8_500, "OPTIDX", "SENSEX50"));
+        contracts.extend(option_chain_on("BSE", 9_000, "OPTSTK", "SENSEX"));
+        contracts.push(future_row(50_002, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+
+        let spots = vec![SpotName {
+            key: (1, EQUITY_SEGMENT),
+            symbol: "RELIANCE".to_owned(),
+        }];
+        let subscribed: HashMap<CoverageKey, u32> = [((1, EQUITY_SEGMENT), 32_400)].into();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let make_rec = |keys: &[CoverageKey]| {
+            let mut rec = ContractDayRecord::new(test_day());
+            rec.finished = true;
+            for &key in keys {
+                rec.insert(
+                    key,
+                    ContractEntry {
+                        state: SentState::Sent,
+                        first_secs: Some(33_000),
+                    },
+                );
+            }
+            rec
+        };
+
+        // 1. Healthy day including authorized BSE SENSEX OPTIDX -> Clean, key is "SENSEX" (not "SENSEX (BSE_FNO)").
+        let full_keys = [
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (7_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut full_candles: HashSet<CoverageKey> = full_keys.into_iter().collect();
+        full_candles.insert((1, EQUITY_SEGMENT));
+        let full_rec = make_rec(&full_keys);
+        let clean = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&full_rec),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&full_candles),
+            packets: Some(&full_candles),
+            names: Some(&names),
+        });
+        assert_eq!(clean.verdict, CoverageVerdict::Clean);
+        assert!(clean.without_options.is_empty());
+        assert!(clean.without_futures.is_empty());
+        assert_eq!(
+            clean.underlyings.keys().cloned().collect::<Vec<_>>(),
+            vec!["NIFTY", "RELIANCE", "SENSEX"]
+        );
+        assert!(!clean.underlyings.contains_key("SENSEX (BSE_FNO)"));
+        assert_unique_row_keys(&table_rows(&clean, Some(&names), 5));
+
+        // 2. Missing BSE SENSEX OPTIDX (even when BSE SENSEX FUTIDX + unauthorized
+        //    BSE BANKEX/SENSEX OPTSTK are chosen) -> SENSEX surfaces in without_options!
+        let missing_keys = [
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (8_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (9_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+        ];
+        let mut missing_candles: HashSet<CoverageKey> = missing_keys.into_iter().collect();
+        missing_candles.insert((1, EQUITY_SEGMENT));
+        let missing_rec = make_rec(&missing_keys);
+        let missing = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&missing_rec),
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&missing_candles),
+            packets: Some(&missing_candles),
+            names: Some(&names),
+        });
+        assert_eq!(missing.verdict, CoverageVerdict::Short);
+        assert_eq!(missing.without_options, vec!["SENSEX"]);
+        assert!(missing.underlyings.contains_key("BANKEX (BSE_FNO)"));
+        assert!(missing.underlyings.contains_key("SENSEX (BSE_FNO)"));
+        assert!(!missing.underlyings.contains_key("SENSEX"));
+        assert_unique_row_keys(&table_rows(&missing, Some(&names), 5));
+
+        // 3. No subscribe record: NSE option + BSE SENSEX future + unauthorized BSE
+        //    OPTSTK candles NEVER mask total loss of BSE SENSEX OPTIDX.
+        let no_sensex_opt_candles: HashSet<CoverageKey> = [
+            (1_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (60_001, EXCHANGE_SEGMENT_BSE_FNO),
+            (9_000, EXCHANGE_SEGMENT_BSE_FNO),
+            (1, EQUITY_SEGMENT),
+        ]
+        .into();
+        let no_rec_short = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: None,
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&no_sensex_opt_candles),
+            packets: Some(&no_sensex_opt_candles),
+            names: Some(&names),
+        });
+        assert_eq!(no_rec_short.verdict, CoverageVerdict::Short);
+        assert_eq!(no_rec_short.without_options, vec!["SENSEX"]);
+        assert!(no_rec_short.without_futures.is_empty());
+
+        // 4. No subscribe record: ONLY BSE SENSEX OPTIDX traded NEVER masks total loss
+        //    of NSE options or futures.
+        let sensex_opt_only: HashSet<CoverageKey> =
+            [(7_000, EXCHANGE_SEGMENT_BSE_FNO), (1, EQUITY_SEGMENT)].into();
+        let bse_opt_only = build_coverage(&CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: None,
+            spot_wanted: Some(&spots),
+            fno_spots: Some(&spots),
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&sensex_opt_only),
+            packets: Some(&sensex_opt_only),
+            names: Some(&names),
+        });
+        assert_eq!(bse_opt_only.verdict, CoverageVerdict::Short);
+        assert_eq!(bse_opt_only.without_options, vec!["NIFTY", "RELIANCE"]);
+        assert_eq!(bse_opt_only.without_futures, vec!["RELIANCE", "SENSEX"]);
     }
 }

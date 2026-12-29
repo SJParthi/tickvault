@@ -1024,20 +1024,26 @@ fn test_wave47_full_synthetic_master_all_20_mcx_futures_and_10_mcx_options_fail_
         6_000,
         MasterOptionLeg::Call,
     ));
-    // BSE option -> strictly refused.
-    let bse_opt_id = next_id;
-    next_id += 1;
-    forbidden_ids.insert(bse_opt_id);
-    rows.push(master_option(
-        bse_opt_id,
-        CSV_EXCHANGE_BSE,
-        CSV_SEGMENT_DERIVATIVE,
-        InstrumentClass::IndexOption,
-        "SENSEX",
-        EXP_1,
-        80_000,
-        MasterOptionLeg::Call,
-    ));
+    // Unauthorized BSE options (BANKEX OPTIDX, SENSEX50 OPTIDX, BSE OPTSTK) -> strictly refused.
+    for (cls, sym, strike) in [
+        (InstrumentClass::IndexOption, "BANKEX", 55_000_i64),
+        (InstrumentClass::IndexOption, "SENSEX50", 25_000_i64),
+        (InstrumentClass::StockOption, "RELIANCE", 1_400_i64),
+    ] {
+        let bse_opt_id = next_id;
+        next_id += 1;
+        forbidden_ids.insert(bse_opt_id);
+        rows.push(master_option(
+            bse_opt_id,
+            CSV_EXCHANGE_BSE,
+            CSV_SEGMENT_DERIVATIVE,
+            cls,
+            sym,
+            EXP_1,
+            strike,
+            MasterOptionLeg::Call,
+        ));
+    }
     // Control chars, zero id, zero expiry, invalid strike/leg.
     rows.push(master_future(
         next_id,
@@ -1138,7 +1144,7 @@ fn test_wave47_full_synthetic_master_all_20_mcx_futures_and_10_mcx_options_fail_
     assert_eq!(sel.commodity_underlyings_without_spot, 0);
     assert_eq!(sel.dropped_for_capacity, 1, "GOLD 7th expiry dropped");
     assert_eq!(sel.refused_expired, 30, "20 MCX futures + 10 MCX options");
-    assert_eq!(sel.refused_unknown_segment, 23);
+    assert_eq!(sel.refused_unknown_segment, 25);
     assert_eq!(sel.refused_no_underlying, 2);
     assert_eq!(sel.refused_zero_id, 2);
     assert_eq!(sel.refused_no_expiry, 2);
@@ -1478,7 +1484,8 @@ fn test_wave47_cold_boot_no_mcx_spot_then_front_month_futcom_spot_attaches_optfu
     let mut rows: Vec<MasterRow> = Vec::new();
     let mut next_id: u64 = 50_000;
 
-    // NSE index options (so missing_index_chains is empty) + 2 NSE stock option chains.
+    // NSE + BSE index options (NIFTY, BANKNIFTY, SENSEX so missing_index_chains is empty)
+    // + 2 NSE stock option chains.
     for idx_name in ["NIFTY", "BANKNIFTY"] {
         for k in 0..4_i64 {
             for leg in [MasterOptionLeg::Call, MasterOptionLeg::Put] {
@@ -1494,6 +1501,21 @@ fn test_wave47_cold_boot_no_mcx_spot_then_front_month_futcom_spot_attaches_optfu
                 ));
                 next_id += 1;
             }
+        }
+    }
+    for k in 0..4_i64 {
+        for leg in [MasterOptionLeg::Call, MasterOptionLeg::Put] {
+            rows.push(master_option(
+                next_id,
+                CSV_EXCHANGE_BSE,
+                CSV_SEGMENT_DERIVATIVE,
+                InstrumentClass::IndexOption,
+                "SENSEX",
+                EXP_1,
+                79_900 + k * 100,
+                leg,
+            ));
+            next_id += 1;
         }
     }
     for stock in ["RELIANCE", "TCS"] {
@@ -1550,10 +1572,11 @@ fn test_wave47_cold_boot_no_mcx_spot_then_front_month_futcom_spot_attaches_optfu
     let front_ids = mcx_front_month_futcom_ids(&artifact, TODAY);
     assert_eq!(front_ids.len(), 20);
 
-    // Phase 1: Cold boot — NSE stocks have spot, MCX futures have NOT ticked yet.
+    // Phase 1: Cold boot — NSE stocks and BSE SENSEX have spot, MCX futures have NOT ticked yet.
     let mut spots = HashMap::from([
         ("RELIANCE".to_owned(), 200_000_i64),
         ("TCS".to_owned(), 200_000_i64),
+        ("SENSEX".to_owned(), 8_000_000_i64),
     ]);
     let cold = select_contract_universe(&rows, &spots, TODAY, MAX_TOTAL_SUBSCRIPTIONS);
     assert_eq!(
@@ -1863,16 +1886,18 @@ fn test_wave47_composite_key_isolation_identical_security_id_across_nse_fno_bse_
         Some(612_550)
     );
 
-    // 5. Option chain layout isolates identical option security_id across NSE_FNO and MCX_COMM,
-    //    assigns MCX front-month FUTCOM owner, ignores MCX FUTCOM with unplaced == 0, and refuses BSE options.
+    // 5. Option chain layout isolates identical option security_id across NSE_FNO, BSE_FNO (SENSEX),
+    //    and MCX_COMM, assigns MCX front-month FUTCOM owner, ignores futures with unplaced == 0,
+    //    and refuses unauthorized BSE options (BANKEX).
     const { assert!(holds_options(EXCHANGE_SEGMENT_NSE_FNO)) };
     const { assert!(holds_options(EXCHANGE_SEGMENT_MCX_COMM)) };
-    const { assert!(!holds_options(EXCHANGE_SEGMENT_BSE_FNO)) };
+    const { assert!(holds_options(EXCHANGE_SEGMENT_BSE_FNO)) };
+    const { assert!(!holds_options(EXCHANGE_SEGMENT_BSE_EQ)) };
 
     let today_date = ymd(2026, 12, 15);
     let mut facts_rows = artifact.clone();
     facts_rows.push(contract_option(
-        77_001,
+        SHARED_OPT_ID,
         CSV_EXCHANGE_BSE,
         CSV_INSTRUMENT_OPTIDX,
         "SENSEX",
@@ -1881,25 +1906,45 @@ fn test_wave47_composite_key_isolation_identical_security_id_across_nse_fno_bse_
         "CE",
         20,
     ));
+    facts_rows.push(contract_option(
+        77_001,
+        CSV_EXCHANGE_BSE,
+        CSV_INSTRUMENT_OPTIDX,
+        "BANKEX",
+        EXPIRY,
+        5_500_000,
+        "CE",
+        30,
+    ));
     let facts = build_contract_facts(&facts_rows, today_date, &base_calendar(), &[]);
     let mcx_day = McxContractsDay::from_rows(&artifact, today_date);
     let watched = [
         (SHARED_OPT_ID, EXCHANGE_SEGMENT_NSE_FNO),
+        (SHARED_OPT_ID, EXCHANGE_SEGMENT_BSE_FNO), // authorized BSE SENSEX option
         (SHARED_OPT_ID, EXCHANGE_SEGMENT_MCX_COMM),
         (SHARED_FUT_ID, EXCHANGE_SEGMENT_MCX_COMM), // known MCX FUTCOM -> never unplaced
         (SHARED_FUT_ID, EXCHANGE_SEGMENT_BSE_FNO),  // known BSE SENSEX future -> never unplaced
-        (77_001, EXCHANGE_SEGMENT_BSE_FNO),         // BSE option -> refused from groups
+        (77_001, EXCHANGE_SEGMENT_BSE_FNO),         // unauthorized BSE BANKEX option -> refused
     ];
-    let layout = build_layout_with_mcx(&facts, Some(&mcx_day), &watched, |_| {
-        Some((13, EXCHANGE_SEGMENT_IDX_I))
+    let layout = build_layout_with_mcx(&facts, Some(&mcx_day), &watched, |k| {
+        if k.1 == EXCHANGE_SEGMENT_BSE_FNO {
+            Some((51, EXCHANGE_SEGMENT_IDX_I))
+        } else {
+            Some((13, EXCHANGE_SEGMENT_IDX_I))
+        }
     });
     assert_eq!(layout.unplaced, 0);
-    assert_eq!(layout.groups.len(), 2);
+    assert_eq!(layout.groups.len(), 3);
     let nse_g = layout
         .groups
         .iter()
         .find(|g| g.option_segment == EXCHANGE_SEGMENT_NSE_FNO)
         .expect("NSE NIFTY group");
+    let bse_g = layout
+        .groups
+        .iter()
+        .find(|g| g.option_segment == EXCHANGE_SEGMENT_BSE_FNO)
+        .expect("BSE SENSEX group");
     let mcx_g = layout
         .groups
         .iter()
@@ -1907,16 +1952,16 @@ fn test_wave47_composite_key_isolation_identical_security_id_across_nse_fno_bse_
         .expect("MCX CRUDEOIL group");
     assert_eq!(&*nse_g.underlying, "NIFTY");
     assert_eq!(nse_g.underlying_key, Some((13, EXCHANGE_SEGMENT_IDX_I)));
+    assert_eq!(&*bse_g.underlying, "SENSEX");
+    assert_eq!(bse_g.underlying_key, Some((51, EXCHANGE_SEGMENT_IDX_I)));
     assert_eq!(&*mcx_g.underlying, "CRUDEOIL");
     assert_eq!(
         mcx_g.underlying_key,
         Some((SHARED_FUT_ID, EXCHANGE_SEGMENT_MCX_COMM))
     );
     assert!(
-        layout
-            .groups
-            .iter()
-            .all(|g| g.option_segment != EXCHANGE_SEGMENT_BSE_FNO)
+        layout.groups.iter().all(|g| &*g.underlying != "BANKEX"),
+        "unauthorized BSE BANKEX option must never enter layout groups"
     );
 }
 
@@ -3205,19 +3250,23 @@ fn test_wave47_layer1_and_layer2_expiry_scope_all_20_futures_10_options_and_host
         }
     }
 
-    // - BSE options (SENSEX OPTIDX, RELIANCE OPTSTK)
+    // - Unauthorized BSE options (4-leg BANKEX OPTIDX chain, RELIANCE OPTSTK)
     let bse_optidx_id = next_id;
-    next_id += 1;
-    contracts.push(contract_option(
-        bse_optidx_id,
-        CSV_EXCHANGE_BSE,
-        CSV_INSTRUMENT_OPTIDX,
-        "SENSEX",
-        EXP_1,
-        8_000_000,
-        "CE",
-        20,
-    ));
+    for strike in [5_500_000_i64, 5_550_000] {
+        for leg in ["CE", "PE"] {
+            contracts.push(contract_option(
+                next_id,
+                CSV_EXCHANGE_BSE,
+                CSV_INSTRUMENT_OPTIDX,
+                "BANKEX",
+                EXP_1,
+                strike,
+                leg,
+                30,
+            ));
+            next_id += 1;
+        }
+    }
     let bse_optstk_id = next_id;
     next_id += 1;
     contracts.push(contract_option(
@@ -3299,7 +3348,7 @@ fn test_wave47_layer1_and_layer2_expiry_scope_all_20_futures_10_options_and_host
     );
     assert_eq!(
         hostile_l1.unknown, 15,
-        "2 CARDAMOM + 10 futures-only MCX OPTFUT + 2 BSE options + 1 ambiguous MCX"
+        "2 CARDAMOM + 10 futures-only MCX OPTFUT + 2 unauthorized BSE options + 1 ambiguous MCX"
     );
 
     // `enforce_subscribe_expiry_scope` strips every hostile contract from a mixed selection.
@@ -3415,11 +3464,11 @@ fn test_wave47_layer1_and_layer2_expiry_scope_all_20_futures_10_options_and_host
             ExpiryScopeVerdict::Violation,
         ),
         (
-            "BSE option (thin/no real chain -> unverifiable)",
+            "unauthorized BSE option (BANKEX -> unverifiable)",
             CandleContractRow {
                 security_id: i64::try_from(bse_optidx_id).expect("fits i64"),
                 segment: "BSE_FNO".to_owned(),
-                contract: Some(contract_label("SENSEX", EXP_1, 8_000_000, "CE")),
+                contract: Some(contract_label("BANKEX", EXP_1, 5_500_000, "CE")),
             },
             ExpiryScopeVerdict::Partial,
         ),
@@ -3535,13 +3584,15 @@ fn test_wave47_contract_clock_book_mcx_summer_winter_nse_preserved_and_order_ind
         mcx_keys.push((id, ExchangeSegment::McxComm));
     }
 
-    // NSE expiring index (15:30) + NSE non-expiring stock (15:45) + BSE SENSEX expiring (15:30).
+    // NSE expiring index (15:30) + NSE non-expiring stock (15:45) + BSE SENSEX expiring future (15:30)
+    // + BSE SENSEX non-expiring option (15:45) + unauthorized BSE BANKEX option (VenueNotCovered).
     let nse_expiring_idx_id = 300_001_u64;
     let nse_stock_id = 300_002_u64;
     let bse_sensex_id = 300_003_u64;
     let unauth_mcx_id = 300_004_u64;
     let fut_only_mcx_opt_id = 300_005_u64;
     let bse_opt_id = 300_006_u64;
+    let bse_sensex_opt_id = 300_007_u64;
 
     winter_rows.extend([
         contract_option(
@@ -3592,6 +3643,16 @@ fn test_wave47_contract_clock_book_mcx_summer_winter_nse_preserved_and_order_ind
         ),
         contract_option(
             bse_opt_id,
+            CSV_EXCHANGE_BSE,
+            CSV_INSTRUMENT_OPTIDX,
+            "BANKEX",
+            SUMMER_EXP,
+            5_500_000,
+            "CE",
+            30,
+        ),
+        contract_option(
+            bse_sensex_opt_id,
             CSV_EXCHANGE_BSE,
             CSV_INSTRUMENT_OPTIDX,
             "SENSEX",
@@ -3682,7 +3743,14 @@ fn test_wave47_contract_clock_book_mcx_summer_winter_nse_preserved_and_order_ind
             .close_today_ist_secs,
         winter_mid + 15 * 3_600 + 30 * 60
     );
-    // Unauthorized MCX, futures-only MCX option, and BSE option fail closed with VenueNotCovered.
+    assert_eq!(
+        winter_book
+            .clock((bse_sensex_opt_id, ExchangeSegment::BseFno), winter_day_num)
+            .expect("BSE SENSEX non-expiring option")
+            .close_today_ist_secs,
+        winter_mid + 15 * 3_600 + 45 * 60
+    );
+    // Unauthorized MCX, futures-only MCX option, and unauthorized BSE option fail closed with VenueNotCovered.
     for (id, seg) in [
         (unauth_mcx_id, ExchangeSegment::McxComm),
         (fut_only_mcx_opt_id, ExchangeSegment::McxComm),

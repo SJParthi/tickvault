@@ -57,10 +57,11 @@ pub(crate) use symbol_map_fallback::attached_stock_symbols;
 use std::collections::{HashMap, HashSet};
 
 use tickvault_common::constants::{
-    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_FUTIDX, CSV_INSTRUMENT_FUTSTK,
-    CSV_INSTRUMENT_OPTFUT, CSV_INSTRUMENT_OPTIDX, CSV_INSTRUMENT_OPTSTK, CSV_SEGMENT_COMMODITY,
-    CSV_SEGMENT_DERIVATIVE, EXCHANGE_SEGMENT_MCX_COMM, STOCK_OPTION_ATM_STRIKES_EACH_SIDE,
-    is_mcx_major_future_underlying, is_mcx_major_option_underlying,
+    BSE_SENSEX_INDEX_SECURITY_ID, CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_FUTIDX,
+    CSV_INSTRUMENT_FUTSTK, CSV_INSTRUMENT_OPTFUT, CSV_INSTRUMENT_OPTIDX, CSV_INSTRUMENT_OPTSTK,
+    CSV_SEGMENT_COMMODITY, CSV_SEGMENT_DERIVATIVE, EXCHANGE_SEGMENT_IDX_I,
+    EXCHANGE_SEGMENT_MCX_COMM, STOCK_OPTION_ATM_STRIKES_EACH_SIDE, is_mcx_major_future_underlying,
+    is_mcx_major_option_underlying,
 };
 use tickvault_common::contract_clock::DerivativeKind;
 use tickvault_common::expiry_days::ListedExpiries;
@@ -468,6 +469,17 @@ pub const FULL_CHAIN_INDEX_UNDERLYINGS: [&str; 2] = ["NIFTY", "BANKNIFTY"];
 /// (Wave 46: SENSEX `FUTIDX` joins NSE index and stock futures; BSE options
 /// remain excluded via [`derivative_segment`]).
 pub const BSE_FUTURE_INDEX_UNDERLYINGS: [&str; 1] = ["SENSEX"];
+
+/// BSE index underlyings whose nearest-weekly options are authorized on
+/// `BSE_FNO` (Wave 52 Quote 72: SENSEX `OPTIDX` nearest weekly expiry,
+/// ATM ± 25 strikes CE + PE; `BANKEX`, `SENSEX50`, and BSE `OPTSTK` stay
+/// strictly refused).
+pub const BSE_OPTION_INDEX_UNDERLYINGS: [&str; 1] = ["SENSEX"];
+
+/// ATM half-window (strikes each side of ATM) for BSE SENSEX nearest-weekly
+/// index options (Wave 52 Quote 72: ATM ± 25 strikes = up to 51 strikes × 2
+/// legs = 102 contracts).
+pub const SENSEX_OPTION_ATM_STRIKES_EACH_SIDE: usize = STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
 
 /// Maximum distinct future expiries admitted per `(segment, underlying)`.
 ///
@@ -899,6 +911,10 @@ pub struct ContractSelection {
     /// Sorted unique `ExchangeSegment::McxComm` `FUTCOM` security IDs selected,
     /// ready to publish into the drain's lock-free `SpotPriceStore` allowlist.
     pub mcx_futcom_security_ids: Vec<SecurityId>,
+    /// Authorized BSE index option underlyings (Wave 52 Quote 72: `"SENSEX"`)
+    /// with a real nearest-weekly expiry in the master but lacking a positive
+    /// live spot price in `spot_paise` (cold boot before 09:15; fail-soft).
+    pub bse_index_underlyings_without_spot: usize,
 }
 
 /// Maps a master row's `EXCH_ID` to the derivative segment we subscribe.
@@ -928,6 +944,36 @@ pub fn derivative_segment(exch_id: &str) -> Option<ExchangeSegment> {
         // Refused rows are COUNTED as `refused_unknown_segment`, not dropped:
         // a day where the master suddenly carries only BSE derivatives must
         // read as a refusal, not as a market with no contracts.
+        _ => None,
+    }
+}
+
+/// Authorized equity/index option segment gate (Wave 52 Quote 72).
+/// - NSE `IndexOption` / `StockOption` -> `Some(ExchangeSegment::NseFno)`
+/// - BSE `IndexOption` for `"SENSEX"` ONLY -> `Some(ExchangeSegment::BseFno)`
+/// - Refuses `BANKEX`, `SENSEX50`, ALL BSE `StockOption`, `BSE_EQ`, `MCX`, and control chars.
+#[must_use]
+pub fn authorized_equity_index_option_segment(
+    class: InstrumentClass,
+    exch_id: &str,
+    underlying: &str,
+) -> Option<ExchangeSegment> {
+    if has_control_char(exch_id) || has_control_char(underlying) {
+        return None;
+    }
+    let trimmed = underlying.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match (class, exch_id) {
+        (InstrumentClass::IndexOption | InstrumentClass::StockOption, "NSE") => {
+            derivative_segment(exch_id)
+        }
+        (InstrumentClass::IndexOption, "BSE")
+            if BSE_OPTION_INDEX_UNDERLYINGS.contains(&trimmed) =>
+        {
+            Some(ExchangeSegment::BseFno)
+        }
         _ => None,
     }
 }
@@ -1237,6 +1283,7 @@ pub fn select_contract_universe_with_nse_reserve(
     let mut seen_future_keys: HashMap<(SecurityId, ExchangeSegment), (InstrumentClass, &str, u32)> =
         HashMap::new();
     let mut index_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
+    let mut bse_index_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
     let mut stock_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
     let mut commodity_opt: HashMap<&str, UnderlyingBucket<'_>> = HashMap::new();
 
@@ -1304,7 +1351,8 @@ pub fn select_contract_universe_with_nse_reserve(
             };
             seg
         } else {
-            let Some(seg) = derivative_segment(&row.exch_id) else {
+            let Some(seg) = authorized_equity_index_option_segment(class, &row.exch_id, underlying)
+            else {
                 out.refused_unknown_segment += 1;
                 continue;
             };
@@ -1323,9 +1371,10 @@ pub fn select_contract_universe_with_nse_reserve(
             strike_paise: row.strike_paise,
             underlying,
         };
-        let target = match class {
-            InstrumentClass::IndexOption => &mut index_opt,
-            InstrumentClass::CommodityOption => &mut commodity_opt,
+        let target = match (class, segment) {
+            (InstrumentClass::IndexOption, ExchangeSegment::BseFno) => &mut bse_index_opt,
+            (InstrumentClass::IndexOption, _) => &mut index_opt,
+            (InstrumentClass::CommodityOption, _) => &mut commodity_opt,
             _ => &mut stock_opt,
         };
         target.entry(c.underlying).or_default().options.push(c);
@@ -1455,16 +1504,71 @@ pub fn select_contract_universe_with_nse_reserve(
         }
     }
 
+    // Tier 2b: BSE index options (Wave 52 Quote 72: SENSEX `BSE_FNO` nearest
+    // weekly expiry ONLY, ATM ± 25 strikes CE + PE = up to 102 contracts).
+    // Placed strictly ahead of Tier-3 NSE stock options and Tier-4 MCX options.
+    for underlying in BSE_OPTION_INDEX_UNDERLYINGS {
+        let Some(bucket) = bse_index_opt.get(underlying) else {
+            out.missing_index_chains.push(underlying);
+            continue;
+        };
+        let (expiry, skipped) = nearest_expiry(&bucket.options);
+        out.expiries_skipped_as_stubs += skipped;
+        let Some(expiry) = expiry else {
+            out.missing_index_chains.push(underlying);
+            continue;
+        };
+        let Some(spot) = spot_paise.get(underlying).copied().filter(|&p| p > 0) else {
+            out.bse_index_underlyings_without_spot += 1;
+            continue;
+        };
+        let (ladder, deduped) = build_ladder_for_expiry(&bucket.options, expiry, spot);
+        out.deduped += deduped;
+        let Some(ladder) = ladder else {
+            continue;
+        };
+        let reference = ladder.strikes.get(ladder.atm).copied().unwrap_or(0);
+        // Nearest ATM first so if capacity binds inside Tier 2b, the strikes
+        // closest to ATM survive deterministically regardless of master order.
+        let mut selected_legs: Vec<&Contract<'_>> =
+            ladder.within(SENSEX_OPTION_ATM_STRIKES_EACH_SIDE).collect();
+        selected_legs.sort_unstable_by_key(|c| {
+            (
+                c.strike_paise.saturating_sub(reference).saturating_abs(),
+                c.strike_paise,
+                c.security_id,
+            )
+        });
+        for c in selected_legs {
+            match push_contract(c, TIER_INDEX_OPTION, capacity, &mut chosen, &mut picked) {
+                PushOutcome::Added => {
+                    out.index_options += 1;
+                    ranked.push(BackupRankEntry::new(c, reference, 0));
+                }
+                PushOutcome::Duplicate => out.deduped += 1,
+                PushOutcome::NoRoom => out.dropped_for_capacity += 1,
+            }
+        }
+    }
+
     // Tier 3: Stock options — current expiry, ATM ± window, both legs. Fitted
     // strictly ahead of Tier-4 MCX options so NSE stock options keep their full
-    // ±25 before MCX options take any remaining room.
+    // ±25 before MCX options take any remaining room, while respecting Tier-2b
+    // unpriced SENSEX reservation during daytime hours (Wave 52 RT Defect #2).
     //
     // The window is chosen BEFORE anything is pushed so the result is the
     // same window for every underlying: an asymmetric selection where early
     // stocks got 25 strikes and late ones got 3 would be a silent, ordering-
     // dependent bias in what the strategy can see.
+    let unpriced_sensex_opt_reserve = if reserve_unpriced_nse {
+        unpriced_bse_index_opt_reserve(&bse_index_opt, spot_paise)
+    } else {
+        0
+    };
     let ladders = build_ladders(&stock_opt, spot_paise, today_ymd, &mut out);
-    let remaining = capacity.saturating_sub(picked.len());
+    let remaining = capacity
+        .saturating_sub(picked.len())
+        .saturating_sub(unpriced_sensex_opt_reserve);
     match fit_atm_window(&ladders, remaining) {
         Some(window) => {
             out.atm_window_used = window;
@@ -1514,7 +1618,8 @@ pub fn select_contract_universe_with_nse_reserve(
     // ATM ± window priced off front-month FUTCOM. Shrinks gracefully FIRST
     // whenever the 25,000 cap binds, before Tier-3 NSE ±25 stock options
     // (including unpriced NSE underlyings reserved for 09:15 open, RT2-F2),
-    // Tier-2 index options, or Tier 0/1 futures ever yield a single slot.
+    // Tier-2 index options (including unpriced BSE SENSEX reserved for 09:15
+    // open, Wave 52), or Tier 0/1 futures ever yield a single slot.
     let commodity_ladders = build_commodity_ladders(&commodity_opt, spot_paise, &mut out);
     let unpriced_nse_stock_opt_reserve = if reserve_unpriced_nse {
         unpriced_nse_stock_opt_reserve(&stock_opt, spot_paise, today_ymd)
@@ -1523,7 +1628,8 @@ pub fn select_contract_universe_with_nse_reserve(
     };
     let remaining_mcx = capacity
         .saturating_sub(picked.len())
-        .saturating_sub(unpriced_nse_stock_opt_reserve);
+        .saturating_sub(unpriced_nse_stock_opt_reserve)
+        .saturating_sub(unpriced_sensex_opt_reserve);
     match fit_atm_window(&commodity_ladders, remaining_mcx) {
         Some(window) => {
             out.commodity_atm_window_used = window;
@@ -2006,6 +2112,48 @@ fn unpriced_nse_stock_opt_reserve(
             continue;
         }
         let (expiry, _skipped) = current_stock_expiry(&bucket.options, today_ymd);
+        let Some(expiry) = expiry else {
+            continue;
+        };
+        let mut strikes: Vec<i64> = bucket
+            .options
+            .iter()
+            .filter(|c| c.expiry_ymd == expiry)
+            .map(|c| c.strike_paise)
+            .collect();
+        strikes.sort_unstable();
+        strikes.dedup();
+        let legs = strikes.len().min(max_strikes).saturating_mul(2);
+        reserve = reserve.saturating_add(legs);
+    }
+    reserve
+}
+
+/// Worst-case Tier-2b BSE index-option leg count (`±25` strikes, both CE & PE,
+/// up to 102 contracts for SENSEX) reserved ahead of Tier-4 MCX `OPTFUT`
+/// whenever an authorized BSE index underlying has a real nearest-weekly expiry
+/// in `bse_index_opt` but no positive live spot price yet (Wave 52 Quote 72).
+///
+/// Gated by `reserve_unpriced_nse` (09:00–15:45 IST) so a 09:08 cold boot
+/// shrinks Tier-4 MCX gracefully (`~14 -> ~11`) and never starves SENSEX when
+/// it prints at 09:15, while post-close evening MCX restarts release those
+/// slots back to MCX. Cold, O(unpriced rows).
+fn unpriced_bse_index_opt_reserve(
+    bse_index_opt: &HashMap<&str, UnderlyingBucket<'_>>,
+    spot_paise: &HashMap<String, i64>,
+) -> usize {
+    let max_strikes = SENSEX_OPTION_ATM_STRIKES_EACH_SIDE
+        .saturating_mul(2)
+        .saturating_add(1);
+    let mut reserve = 0usize;
+    for underlying in BSE_OPTION_INDEX_UNDERLYINGS {
+        if spot_paise.get(underlying).is_some_and(|&paise| paise > 0) {
+            continue;
+        }
+        let Some(bucket) = bse_index_opt.get(underlying) else {
+            continue;
+        };
+        let (expiry, _skipped) = nearest_expiry(&bucket.options);
         let Some(expiry) = expiry else {
             continue;
         };
@@ -2703,7 +2851,12 @@ pub fn option_labels_from(
             continue;
         }
         let segment = match row.c.as_str() {
-            "OPTIDX" | "OPTSTK" => derivative_segment(&row.x),
+            "OPTIDX" => {
+                authorized_equity_index_option_segment(InstrumentClass::IndexOption, &row.x, &row.u)
+            }
+            "OPTSTK" => {
+                authorized_equity_index_option_segment(InstrumentClass::StockOption, &row.x, &row.u)
+            }
             CSV_INSTRUMENT_OPTFUT => {
                 commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
             }
@@ -2806,10 +2959,22 @@ pub(crate) fn derivative_labels_from(
                 if has_control_char(&row.u) {
                     continue;
                 }
-                let segment = if row.c == CSV_INSTRUMENT_OPTFUT {
-                    commodity_option_segment(InstrumentClass::CommodityOption, &row.x, row.u.trim())
-                } else {
-                    derivative_segment(&row.x)
+                let segment = match row.c.as_str() {
+                    "OPTIDX" => authorized_equity_index_option_segment(
+                        InstrumentClass::IndexOption,
+                        &row.x,
+                        &row.u,
+                    ),
+                    "OPTSTK" => authorized_equity_index_option_segment(
+                        InstrumentClass::StockOption,
+                        &row.x,
+                        &row.u,
+                    ),
+                    _ => commodity_option_segment(
+                        InstrumentClass::CommodityOption,
+                        &row.x,
+                        row.u.trim(),
+                    ),
                 };
                 let Some(segment) = segment else {
                     continue;
@@ -3618,8 +3783,9 @@ struct PricedAttach<'a> {
 ///   authorized future on `(id, NseFno)` strictly evicts any expired option
 ///   sharing that key), plus zero-id option rows so `legs_from_artifact` still
 ///   flags broken-artifact sentinels.
-/// - `option_selected`: the `ExchangeSegment::NseFno` subset of `selected`
-///   excluding every composite key owned by a live authorized future.
+/// - `option_selected`: the `ExchangeSegment::NseFno | ExchangeSegment::BseFno`
+///   subset of `selected` excluding every composite key owned by a live
+///   authorized future.
 fn attach_option_view_from_preferred(
     contracts: &[ContractRow],
     preferred: &[&ContractRow],
@@ -3658,11 +3824,63 @@ fn attach_option_view_from_preferred(
         .iter()
         .copied()
         .filter(|inst| {
-            inst.segment == ExchangeSegment::NseFno
-                && !live_future_keys.contains(&(inst.security_id, inst.segment))
+            matches!(
+                inst.segment,
+                ExchangeSegment::NseFno | ExchangeSegment::BseFno
+            ) && !live_future_keys.contains(&(inst.security_id, inst.segment))
         })
         .collect();
     (named_rows, option_selected)
+}
+
+/// Degraded symbol-map fallback for BSE SENSEX spot price (Wave 52 Quote 72).
+///
+/// Whenever `symbols` already maps `"SENSEX"`, its dynamic `(security_id, segment)`
+/// entry takes strict precedence (never overridden even when it has not ticked yet,
+/// preserving renumbered-ID safety). Only when BOTH `spot` and `symbols` lack
+/// `"SENSEX"`, falls back to the canonical
+/// `(BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I)` (`(51, 0)`) price if
+/// strictly positive (`> 0`). Pure, O(1).
+fn overlay_bse_sensex_spot_fallback(
+    symbols: &HashMap<String, (u64, u8)>,
+    prices: &HashMap<(u64, u8), i64>,
+    spot: &mut HashMap<String, i64>,
+) -> bool {
+    if !spot.contains_key("SENSEX")
+        && !symbols.contains_key("SENSEX")
+        && let Some(&paise) = prices.get(&(BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I))
+        && paise > 0
+    {
+        spot.insert("SENSEX".to_owned(), paise);
+        return true;
+    }
+    false
+}
+
+/// Augments `symbols` with canonical `("SENSEX", (51, IDX_I))` ONLY when
+/// `symbols` lacks `"SENSEX"` and either the degraded spot fallback fired or
+/// the selection carries at least one `BseFno` instrument (Wave 52 Defect #1).
+/// Never overrides an existing `symbols["SENSEX"]` entry; zero-copy otherwise.
+fn symbols_with_sensex_fallback<'a>(
+    symbols: &'a HashMap<String, (u64, u8)>,
+    used_sensex_fallback: bool,
+    selected: &[SubscribeInstrument],
+) -> std::borrow::Cow<'a, HashMap<String, (u64, u8)>> {
+    if !symbols.contains_key("SENSEX")
+        && (used_sensex_fallback
+            || selected
+                .iter()
+                .any(|i| i.segment == ExchangeSegment::BseFno))
+    {
+        let mut augmented = symbols.clone();
+        augmented.insert(
+            "SENSEX".to_owned(),
+            (BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I),
+        );
+        std::borrow::Cow::Owned(augmented)
+    } else {
+        std::borrow::Cow::Borrowed(symbols)
+    }
 }
 
 /// The blocking half of [`load_contract_universe`]: selects the contracts and
@@ -3682,6 +3900,7 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         dialed_spots,
     } = attach;
     let mut spot = spot_paise_by_symbol(&symbols, &prices);
+    let used_sensex_fallback = overlay_bse_sensex_spot_fallback(&symbols, &prices, &mut spot);
     symbol_map_fallback::refuse_unproven_prices(&symbol_map_source, &mut spot, &contracts);
     let mcx_futcom_spots = overlay_mcx_futcom_spots(&contracts, &prices, today_ymd, &mut spot);
     hold_dialed_spots(&mut spot, dialed_spots);
@@ -3785,6 +4004,8 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
             &selection.instruments,
             today_ymd,
         );
+        let symbols =
+            symbols_with_sensex_fallback(&symbols, used_sensex_fallback, &selection.instruments);
         let (legs, artifact_refusals) =
             crate::contract_underlying_map::legs_from_artifact(&named_rows, &symbols);
         // Counted by REASON, not just totalled. The count alone is what the
@@ -3921,6 +4142,7 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         commodity_atm_window_reason = selection.commodity_atm_window_reason,
         underlyings_total = selection.stock_option_underlyings,
         without_spot = selection.underlyings_without_spot,
+        bse_index_without_spot = selection.bse_index_underlyings_without_spot,
         commodity_underlyings_total = selection.commodity_option_underlyings,
         commodity_without_spot = selection.commodity_underlyings_without_spot,
         dropped_for_capacity = selection.dropped_for_capacity,
@@ -4611,17 +4833,35 @@ mod tests {
         };
         rows.extend(chain(900_000, "BANKNIFTY", TODAY));
         rows.extend(chain(910_000, "NIFTY", TODAY - 1));
+        // Real BSE SENSEX chain (unpriced): must NOT trigger `missing_index_chains`,
+        // only track `bse_index_underlyings_without_spot == 1`.
+        let sensex_chain: Vec<MasterRow> = chain(930_000, "SENSEX", TODAY)
+            .into_iter()
+            .map(|mut r| {
+                r.exch_id = "BSE".to_owned();
+                r
+            })
+            .collect();
+        let mut with_sensex = rows.clone();
+        with_sensex.extend(sensex_chain.clone());
         let prices = spot("RELIANCE", 1_400);
-        let sel = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        let sel = select_contract_universe(&with_sensex, &prices, TODAY, 25_000);
         assert_eq!(sel.missing_index_chains, vec!["NIFTY"]);
+        assert_eq!(sel.bse_index_underlyings_without_spot, 1);
         assert!(contract_verdict_reasons(&sel).contains(&MISSING_INDEX_CHAIN_REASON));
         assert!(sel.index_options > 0, "the chain that is there is taken");
         record_contract_verdict(&sel);
 
-        rows.extend(chain(920_000, "NIFTY", TODAY));
-        let whole = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        with_sensex.extend(chain(920_000, "NIFTY", TODAY));
+        let whole = select_contract_universe(&with_sensex, &prices, TODAY, 25_000);
         assert!(whole.missing_index_chains.is_empty());
         assert!(!contract_verdict_reasons(&whole).contains(&MISSING_INDEX_CHAIN_REASON));
+
+        // Master with NIFTY + BANKNIFTY but no BSE SENSEX chain names SENSEX.
+        rows.extend(chain(920_000, "NIFTY", TODAY));
+        let without_sensex = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        assert_eq!(without_sensex.missing_index_chains, vec!["SENSEX"]);
+        assert!(contract_verdict_reasons(&without_sensex).contains(&MISSING_INDEX_CHAIN_REASON));
     }
 
     /// The reason is logged, never counted: the counter pages, and a new page
@@ -5864,14 +6104,34 @@ mod tests {
                 OptionLeg::Put,
             ));
         }
-        // The BSE row carries id 7 — the same id as the first NSE leg.
+        // Unauthorized BSE options carrying NSE leg ids (7, 8, 9): BANKEX,
+        // SENSEX50, and BSE OPTSTK stay refused under Wave 52 Quote 72 and must
+        // land in `refused_unknown_segment`, never `deduped`.
         rows.push(contract(
             7,
             InstrumentClass::IndexOption,
             "BSE",
-            "SENSEX",
+            "BANKEX",
             20260828,
-            80_000,
+            55_000,
+            OptionLeg::Call,
+        ));
+        rows.push(contract(
+            8,
+            InstrumentClass::IndexOption,
+            "BSE",
+            "SENSEX50",
+            20260828,
+            25_000,
+            OptionLeg::Put,
+        ));
+        rows.push(contract(
+            9,
+            InstrumentClass::StockOption,
+            "BSE",
+            "RELIANCE",
+            20260828,
+            1_400,
             OptionLeg::Call,
         ));
         let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
@@ -5880,14 +6140,14 @@ mod tests {
             sel.instruments
                 .iter()
                 .all(|i| i.segment == ExchangeSegment::NseFno),
-            "and every survivor is NSE, never the BSE one"
+            "and every survivor is NSE, never an unauthorized BSE option"
         );
         assert_eq!(
-            sel.refused_unknown_segment, 1,
-            "the BSE row is refused BY SEGMENT — the counter that says \
-             'out of scope', not the one that says 'seen twice'"
+            sel.refused_unknown_segment, 3,
+            "unauthorized BSE rows (BANKEX, SENSEX50, BSE OPTSTK) are refused BY SEGMENT — \
+             the counter that says 'out of scope', not the one that says 'seen twice'"
         );
-        assert_eq!(sel.deduped, 0, "it was never a duplicate");
+        assert_eq!(sel.deduped, 0, "none was a duplicate");
     }
 
     #[test]
@@ -7181,18 +7441,22 @@ mod tests {
             fut(200, "NSE", "FUTSTK", 20260129, "RELIANCE"),
             fut(201, "NSE", "FUTIDX", 20260129, "NIFTY"),
             opt(201, "NSE", "OPTIDX", 20260101, 2_450_000, "CE", "OLDOPT"),
-            // Live authorized BSE SENSEX future strictly beats unauthorized BSE option on shared key.
-            opt(300, "BSE", "OPTIDX", 20260129, 8_000_000, "CE", "SENSEX"),
+            // Live authorized BSE SENSEX future strictly beats unauthorized BSE BANKEX option on shared key.
+            opt(300, "BSE", "OPTIDX", 20260129, 5_500_000, "CE", "BANKEX"),
             fut(300, "BSE", "FUTIDX", 20260129, "SENSEX"),
-            // Case-insensitive NSETEST and control-char underlyings must be rejected.
+            // Live authorized BSE SENSEX OPTIDX (Wave 52 Quote 72) is labeled on BSE_FNO.
+            opt(301, "BSE", "OPTIDX", 20260129, 8_000_000, "CE", "SENSEX"),
+            // Case-insensitive NSETEST, control-char, and unauthorized BSE options must be rejected.
             fut(400, "NSE", "FUTIDX", 20260129, "nsetest"),
             fut(401, "NSE", "FUTSTK", 20260129, "011NseTest"),
             fut(402, "NSE", "FUTIDX", 20260129, "\x00"),
             fut(403, "NSE", "FUTIDX", 20260129, "NIFTY\nX"),
             opt(404, "NSE", "OPTIDX", 20260129, 2_450_000, "CE", "NIFTY\nX"),
+            opt(405, "BSE", "OPTIDX", 20260129, 2_500_000, "PE", "SENSEX50"),
+            opt(406, "BSE", "OPTSTK", 20260129, 140_000, "CE", "RELIANCE"),
         ];
         let labels = derivative_labels_from(&rows, today);
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
         assert_eq!(
             labels.get(&(100, "NSE_FNO")).map(|s| &**s),
             Some("NIFTY-29Jan2026-24500-CE")
@@ -7213,6 +7477,12 @@ mod tests {
             labels.get(&(300, "BSE_FNO")).map(|s| &**s),
             Some("SENSEX-29Jan2026-FUT")
         );
+        assert_eq!(
+            labels.get(&(301, "BSE_FNO")).map(|s| &**s),
+            Some("SENSEX-29Jan2026-80000-CE")
+        );
+        assert!(!labels.contains_key(&(405, "BSE_FNO")));
+        assert!(!labels.contains_key(&(406, "BSE_FNO")));
 
         let fut_only = future_labels_from(&rows, today);
         for rejected in [400_i64, 401, 402, 403] {
@@ -7245,7 +7515,7 @@ mod tests {
                 u: "NIFTY".to_owned(),
                 z: 75,
             },
-            // Live NSE option (60, NseFno) alongside an unsubscribed BSE option sharing bare id 60.
+            // Live NSE option (60, NseFno) alongside an unsubscribed unauthorized BSE BANKEX option sharing bare id 60.
             ContractRow {
                 i: 60,
                 x: "NSE".to_owned(),
@@ -7261,12 +7531,12 @@ mod tests {
                 x: "BSE".to_owned(),
                 c: "OPTIDX".to_owned(),
                 e: 20260129,
-                s: 8_000_000,
+                s: 5_500_000,
                 l: "CE".to_owned(),
-                u: "SENSEX".to_owned(),
-                z: 10,
+                u: "BANKEX".to_owned(),
+                z: 15,
             },
-            // Live BSE SENSEX future (70, BseFno) alongside an unsubscribed BSE option sharing key.
+            // Live BSE SENSEX future (70, BseFno) alongside an unsubscribed unauthorized BSE BANKEX option sharing key.
             ContractRow {
                 i: 70,
                 x: "BSE".to_owned(),
@@ -7282,10 +7552,21 @@ mod tests {
                 x: "BSE".to_owned(),
                 c: "OPTIDX".to_owned(),
                 e: 20260129,
-                s: 8_000_000,
+                s: 5_500_000,
                 l: "PE".to_owned(),
+                u: "BANKEX".to_owned(),
+                z: 15,
+            },
+            // Live authorized BSE SENSEX option (80, BseFno).
+            ContractRow {
+                i: 80,
+                x: "BSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: 20260129,
+                s: 8_000_000,
+                l: "CE".to_owned(),
                 u: "SENSEX".to_owned(),
-                z: 10,
+                z: 20,
             },
         ];
         let selected = vec![
@@ -7317,6 +7598,29 @@ mod tests {
                 segment: ExchangeSegment::NseFno,
             }],
             "option_selected must exclude live NSE and BSE futures"
+        );
+        // Wave 52: a subscribed live BSE SENSEX option (80, BseFno) is kept in
+        // `option_selected` while live BSE SENSEX future (70, BseFno) stays excluded.
+        let mut selected_with_sensex_opt = selected.clone();
+        selected_with_sensex_opt.push(SubscribeInstrument {
+            security_id: 80,
+            segment: ExchangeSegment::BseFno,
+        });
+        let (_, option_selected_with_sensex) =
+            attach_option_view_from_preferred(&rows, &preferred, &selected_with_sensex_opt, today);
+        assert_eq!(
+            option_selected_with_sensex,
+            vec![
+                SubscribeInstrument {
+                    security_id: 60,
+                    segment: ExchangeSegment::NseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 80,
+                    segment: ExchangeSegment::BseFno,
+                },
+            ],
+            "option_selected must keep live BseFno SENSEX options while excluding live BseFno futures"
         );
 
         let mut symbols: HashMap<String, (u64, u8)> = HashMap::new();
@@ -8827,6 +9131,462 @@ mod wave47_mcx_tests {
                 .all(|inst| inst.segment != ExchangeSegment::McxComm),
             "Tier-4 MCX OPTFUT must never enter backup_rank: {:?}",
             sel.backup_rank
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave52_sensex_option_tests {
+    use super::*;
+    use tickvault_common::constants::MCX_MAJOR_OPTION_UNDERLYINGS;
+
+    const TODAY: u32 = 20_261_215;
+
+    #[allow(clippy::too_many_arguments)]
+    fn opt_row(
+        id: u64,
+        class: InstrumentClass,
+        exch: &str,
+        segment: &str,
+        underlying: &str,
+        expiry: u32,
+        strike_rupees: i64,
+        leg: OptionLeg,
+    ) -> MasterRow {
+        MasterRow {
+            security_id: id,
+            isin: String::new(),
+            symbol_name: format!("{underlying}-{id}"),
+            exch_id: exch.into(),
+            segment: segment.into(),
+            series: String::new(),
+            class,
+            expiry_ymd: expiry,
+            strike_paise: strike_rupees * 100,
+            option_leg: leg,
+            underlying_symbol: underlying.into(),
+            lot_size: 20,
+        }
+    }
+
+    #[test]
+    fn test_authorized_equity_index_option_segment_and_sensex_atm25_selection() {
+        // 1. Preserved Wave 46/47 pins + Wave 52 constants.
+        assert_eq!(FULL_CHAIN_INDEX_UNDERLYINGS, ["NIFTY", "BANKNIFTY"]);
+        assert_eq!(BSE_FUTURE_INDEX_UNDERLYINGS, ["SENSEX"]);
+        assert_eq!(BSE_OPTION_INDEX_UNDERLYINGS, ["SENSEX"]);
+        assert_eq!(SENSEX_OPTION_ATM_STRIKES_EACH_SIDE, 25);
+        assert_eq!(derivative_segment("NSE"), Some(ExchangeSegment::NseFno));
+        assert_eq!(derivative_segment("BSE"), None);
+
+        // 2. `authorized_equity_index_option_segment` positive & negative matrix.
+        assert_eq!(
+            authorized_equity_index_option_segment(InstrumentClass::IndexOption, "NSE", "NIFTY"),
+            Some(ExchangeSegment::NseFno)
+        );
+        assert_eq!(
+            authorized_equity_index_option_segment(
+                InstrumentClass::StockOption,
+                "NSE",
+                " RELIANCE "
+            ),
+            Some(ExchangeSegment::NseFno)
+        );
+        assert_eq!(
+            authorized_equity_index_option_segment(InstrumentClass::IndexOption, "BSE", "SENSEX"),
+            Some(ExchangeSegment::BseFno)
+        );
+        assert_eq!(
+            authorized_equity_index_option_segment(
+                InstrumentClass::IndexOption,
+                "BSE",
+                "  SENSEX  "
+            ),
+            Some(ExchangeSegment::BseFno)
+        );
+        for (class, exch, underlying) in [
+            (InstrumentClass::IndexOption, " BSE ", "SENSEX"),
+            (InstrumentClass::IndexOption, " NSE ", "NIFTY"),
+            (InstrumentClass::StockOption, " NSE ", "RELIANCE"),
+            (InstrumentClass::IndexOption, "BSE", "BANKEX"),
+            (InstrumentClass::IndexOption, "BSE", "SENSEX50"),
+            (InstrumentClass::IndexOption, "BSE", "sensex"),
+            (InstrumentClass::IndexOption, "BSE", ""),
+            (InstrumentClass::IndexOption, "BSE", "   "),
+            (InstrumentClass::IndexOption, "BSE", "SENSEX\n"),
+            (InstrumentClass::IndexOption, "BSE", "SENSEX\x00"),
+            (InstrumentClass::IndexOption, "BSE\r", "SENSEX"),
+            (InstrumentClass::IndexOption, "NSE\t", "NIFTY"),
+            (InstrumentClass::IndexOption, "NSE", "NIFTY\nX"),
+            (InstrumentClass::IndexOption, "NSE", ""),
+            (InstrumentClass::StockOption, "BSE", "SENSEX"),
+            (InstrumentClass::StockOption, "BSE", "RELIANCE"),
+            (InstrumentClass::Equity, "BSE", "RELIANCE"),
+            (InstrumentClass::Index, "BSE", "SENSEX"),
+            (InstrumentClass::IndexFuture, "BSE", "SENSEX"),
+            (InstrumentClass::IndexFuture, "NSE", "NIFTY"),
+            (InstrumentClass::StockFuture, "NSE", "RELIANCE"),
+            (InstrumentClass::CommodityOption, CSV_EXCHANGE_MCX, "GOLD"),
+            (InstrumentClass::IndexOption, CSV_EXCHANGE_MCX, "GOLD"),
+        ] {
+            assert_eq!(
+                authorized_equity_index_option_segment(class, exch, underlying),
+                None,
+                "must refuse ({class:?}, {exch:?}, {underlying:?})"
+            );
+        }
+
+        // 3. SENSEX nearest weekly expiry ONLY, ATM ± 25 = 102 legs, explicit
+        //    exclusions, I-P1-11 composite key coexistence, and order independence.
+        let mut rows = Vec::new();
+        // NSE NIFTY 4-leg chain sharing id 1_070 with the SENSEX ATM leg (`step = 0`).
+        let mut id = 1_070_u64;
+        for strike in [24_000_i64, 24_050] {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(opt_row(
+                    id,
+                    InstrumentClass::IndexOption,
+                    "NSE",
+                    CSV_SEGMENT_DERIVATIVE,
+                    "NIFTY",
+                    TODAY,
+                    strike,
+                    leg,
+                ));
+                id += 1;
+            }
+        }
+        // Expired SENSEX row (< TODAY).
+        rows.push(opt_row(
+            900,
+            InstrumentClass::IndexOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "SENSEX",
+            TODAY - 1,
+            80_000,
+            OptionLeg::Call,
+        ));
+        // Stub earlier SENSEX expiry (2 legs < MIN_LEGS_FOR_A_REAL_EXPIRY = 4).
+        rows.push(opt_row(
+            901,
+            InstrumentClass::IndexOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "SENSEX",
+            TODAY,
+            80_000,
+            OptionLeg::Call,
+        ));
+        rows.push(opt_row(
+            902,
+            InstrumentClass::IndexOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "SENSEX",
+            TODAY,
+            80_000,
+            OptionLeg::Put,
+        ));
+        // Nearest REAL weekly SENSEX expiry: 71 strikes (76,500 ..= 83,500 step 100) × 2 = 142 legs.
+        // Starts at id 1_000 so ATM (`step = 0`, index 35) has id 1_070, colliding numerically
+        // with NSE NIFTY id 1_070 (I-P1-11).
+        let nearest_weekly = TODAY + 2;
+        let mut sensex_id = 1_000_u64;
+        for step in -35_i64..=35 {
+            let strike = 80_000 + step * 100;
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                rows.push(opt_row(
+                    sensex_id,
+                    InstrumentClass::IndexOption,
+                    "BSE",
+                    CSV_SEGMENT_DERIVATIVE,
+                    "SENSEX",
+                    nearest_weekly,
+                    strike,
+                    leg,
+                ));
+                sensex_id += 1;
+            }
+        }
+        // Later weekly/monthly SENSEX expiry: MUST NOT be selected.
+        let far_expiry_start_id = 50_000_u64;
+        for step in -2_i64..=2 {
+            let offset = u64::try_from(step + 2).unwrap_or(0) * 2;
+            rows.push(opt_row(
+                far_expiry_start_id + offset,
+                InstrumentClass::IndexOption,
+                "BSE",
+                CSV_SEGMENT_DERIVATIVE,
+                "SENSEX",
+                TODAY + 9,
+                80_000 + step * 100,
+                OptionLeg::Call,
+            ));
+            rows.push(opt_row(
+                far_expiry_start_id + offset + 1,
+                InstrumentClass::IndexOption,
+                "BSE",
+                CSV_SEGMENT_DERIVATIVE,
+                "SENSEX",
+                TODAY + 9,
+                80_000 + step * 100,
+                OptionLeg::Put,
+            ));
+        }
+        // Explicitly excluded BSE options: BANKEX, SENSEX50, BSE OPTSTK.
+        rows.push(opt_row(
+            60_001,
+            InstrumentClass::IndexOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "BANKEX",
+            nearest_weekly,
+            55_000,
+            OptionLeg::Call,
+        ));
+        rows.push(opt_row(
+            60_002,
+            InstrumentClass::IndexOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "SENSEX50",
+            nearest_weekly,
+            25_000,
+            OptionLeg::Put,
+        ));
+        rows.push(opt_row(
+            60_003,
+            InstrumentClass::StockOption,
+            "BSE",
+            CSV_SEGMENT_DERIVATIVE,
+            "RELIANCE",
+            nearest_weekly,
+            1_400,
+            OptionLeg::Call,
+        ));
+
+        let mut spots = HashMap::new();
+        spots.insert("SENSEX".to_owned(), 80_000 * 100);
+        let sel = select_contract_universe(&rows, &spots, TODAY, 25_000);
+        let reversed: Vec<MasterRow> = rows.iter().rev().cloned().collect();
+        let sel_rev = select_contract_universe(&reversed, &spots, TODAY, 25_000);
+        assert_eq!(sel.instruments, sel_rev.instruments);
+        assert_eq!(sel.index_options, 4 + 102);
+        assert_eq!(
+            sel.index_futures
+                + sel.stock_futures
+                + sel.commodity_futures
+                + sel.index_options
+                + sel.stock_options
+                + sel.commodity_options,
+            sel.instruments.len()
+        );
+        assert_eq!(sel.bse_index_underlyings_without_spot, 0);
+        assert_eq!(sel.refused_unknown_segment, 3);
+        assert_eq!(sel.expiries_skipped_as_stubs, 1);
+        assert!(
+            sel.instruments.contains(&SubscribeInstrument {
+                security_id: 1_070,
+                segment: ExchangeSegment::NseFno,
+            }) && sel.instruments.contains(&SubscribeInstrument {
+                security_id: 1_070,
+                segment: ExchangeSegment::BseFno,
+            }),
+            "I-P1-11: shared numeric id 1_070 must survive in both NseFno and BseFno"
+        );
+        let bse_selected: Vec<SubscribeInstrument> = sel
+            .instruments
+            .iter()
+            .copied()
+            .filter(|i| i.segment == ExchangeSegment::BseFno)
+            .collect();
+        assert_eq!(bse_selected.len(), 102, "ATM ± 25 = 51 strikes × 2 legs");
+        assert!(
+            bse_selected
+                .iter()
+                .all(|i| i.security_id < far_expiry_start_id),
+            "far weekly/monthly SENSEX expiry must never be selected"
+        );
+        assert!(
+            sel.backup_rank
+                .iter()
+                .any(|i| i.segment == ExchangeSegment::BseFno),
+            "SENSEX nearest-weekly options must enter backup_rank"
+        );
+
+        // 4. Cold-boot `unpriced_sensex_opt_reserve` & dynamic MCX shrink (14 -> 11).
+        let mut mcx_only_rows = Vec::new();
+        let mut mcx_spots = HashMap::new();
+        let mut mcx_id = 100_000_u64;
+        for &sym in &MCX_MAJOR_OPTION_UNDERLYINGS {
+            mcx_spots.insert(sym.to_owned(), 5_000 * 100);
+            for step in -30_i64..=29 {
+                for leg in [OptionLeg::Call, OptionLeg::Put] {
+                    mcx_only_rows.push(opt_row(
+                        mcx_id,
+                        InstrumentClass::CommodityOption,
+                        CSV_EXCHANGE_MCX,
+                        CSV_SEGMENT_COMMODITY,
+                        sym,
+                        nearest_weekly,
+                        5_000 + step * 50,
+                        leg,
+                    ));
+                    mcx_id += 1;
+                }
+            }
+        }
+        // 580 slots = exact room for 10 MCX underlyings × (2 * 14 + 1) strikes × 2 legs.
+        let cap_for_mcx_14 = 580_usize;
+        let baseline_mcx =
+            select_contract_universe(&mcx_only_rows, &mcx_spots, TODAY, cap_for_mcx_14);
+        assert_eq!(baseline_mcx.commodity_atm_window_used, 14);
+        assert_eq!(baseline_mcx.commodity_options, 580);
+
+        // Add the 71-strike SENSEX nearest-weekly chain with NO SENSEX spot (09:08 cold boot).
+        let mut combined_rows = mcx_only_rows;
+        let mut s_id = 200_000_u64;
+        for step in -35_i64..=35 {
+            for leg in [OptionLeg::Call, OptionLeg::Put] {
+                combined_rows.push(opt_row(
+                    s_id,
+                    InstrumentClass::IndexOption,
+                    "BSE",
+                    CSV_SEGMENT_DERIVATIVE,
+                    "SENSEX",
+                    nearest_weekly,
+                    80_000 + step * 100,
+                    leg,
+                ));
+                s_id += 1;
+            }
+        }
+        let cold = select_contract_universe(&combined_rows, &mcx_spots, TODAY, cap_for_mcx_14);
+        assert_eq!(cold.bse_index_underlyings_without_spot, 1);
+        assert!(
+            !cold.missing_index_chains.contains(&"SENSEX"),
+            "unpriced SENSEX with real expiry must NEVER be flagged in missing_index_chains"
+        );
+        assert_eq!(cold.index_options, 0);
+        // 580 - 102 reserved = 478 -> 10 × (2*11 + 1) × 2 = 460 (window 12 needs 500 > 478).
+        assert_eq!(
+            cold.commodity_atm_window_used, 11,
+            "cold-boot SENSEX reserve (102 slots) must shrink MCX from 14 -> 11 ahead of 09:15"
+        );
+        assert_eq!(cold.commodity_options, 460);
+
+        // Evening MCX restart (`reserve_unpriced_nse == false`): releases SENSEX reserve -> MCX 14.
+        let evening = select_contract_universe_with_nse_reserve(
+            &combined_rows,
+            &mcx_spots,
+            TODAY,
+            cap_for_mcx_14,
+            false,
+        );
+        assert_eq!(evening.bse_index_underlyings_without_spot, 1);
+        assert_eq!(evening.commodity_atm_window_used, 14);
+        assert_eq!(evening.commodity_options, 580);
+
+        // Warm boot (09:15): SENSEX spot arrives -> 102 SENSEX legs + MCX stays at window 11 (460).
+        let mut warm_spots = mcx_spots;
+        warm_spots.insert("SENSEX".to_owned(), 80_000 * 100);
+        let warm = select_contract_universe(&combined_rows, &warm_spots, TODAY, cap_for_mcx_14);
+        assert_eq!(warm.bse_index_underlyings_without_spot, 0);
+        assert_eq!(warm.index_options, 102);
+        assert_eq!(warm.commodity_atm_window_used, 11);
+        assert_eq!(warm.commodity_options, 460);
+        assert_eq!(warm.instruments.len(), 562);
+
+        // 5. `option_labels_from` labels BSE SENSEX OPTIDX and rejects BANKEX/SENSEX50/BSE OPTSTK.
+        let crow = |i: u64, exch: &str, c: &str, u: &str| ContractRow {
+            i,
+            x: exch.to_owned(),
+            c: c.to_owned(),
+            e: nearest_weekly,
+            s: 8_000_000,
+            l: "CE".to_owned(),
+            u: u.to_owned(),
+            z: 20,
+        };
+        let label_rows = vec![
+            crow(70_001, "BSE", "OPTIDX", "SENSEX"),
+            crow(70_002, "BSE", "OPTIDX", "BANKEX"),
+            crow(70_003, "BSE", "OPTIDX", "SENSEX50"),
+            crow(70_004, "BSE", "OPTSTK", "RELIANCE"),
+        ];
+        let olabels = option_labels_from(&label_rows, TODAY);
+        assert_eq!(olabels.len(), 1);
+        assert_eq!(
+            olabels.get(&(70_001, "BSE_FNO")).map(|s| &**s),
+            Some("SENSEX-17Dec2026-80000-CE")
+        );
+
+        // 6. Degraded SENSEX spot map fallback preserves dynamic renumbered ID precedence.
+        let mut prices: HashMap<(u64, u8), i64> = HashMap::new();
+        prices.insert(
+            (BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I),
+            8_000_000,
+        );
+        let empty_symbols: HashMap<String, (u64, u8)> = HashMap::new();
+        let mut fallback_spot: HashMap<String, i64> = HashMap::new();
+        assert!(overlay_bse_sensex_spot_fallback(
+            &empty_symbols,
+            &prices,
+            &mut fallback_spot
+        ));
+        assert_eq!(fallback_spot.get("SENSEX").copied(), Some(8_000_000));
+
+        // Non-positive price is never inserted.
+        prices.insert((BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I), 0);
+        let mut zero_spot: HashMap<String, i64> = HashMap::new();
+        assert!(!overlay_bse_sensex_spot_fallback(
+            &empty_symbols,
+            &prices,
+            &mut zero_spot
+        ));
+        assert!(!zero_spot.contains_key("SENSEX"));
+
+        // Dynamic renumbered symbol-map entry takes strict precedence even before it ticks.
+        prices.insert(
+            (BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I),
+            8_000_000,
+        );
+        let mut dynamic_symbols: HashMap<String, (u64, u8)> = HashMap::new();
+        dynamic_symbols.insert("SENSEX".to_owned(), (999, EXCHANGE_SEGMENT_IDX_I));
+        let mut dynamic_spot = spot_paise_by_symbol(&dynamic_symbols, &prices);
+        assert!(!overlay_bse_sensex_spot_fallback(
+            &dynamic_symbols,
+            &prices,
+            &mut dynamic_spot
+        ));
+        assert!(!dynamic_spot.contains_key("SENSEX"));
+
+        // 7. Degraded symbol-map fallback augments `symbols` for `legs_from_artifact`
+        //    without ever overriding an existing `symbols["SENSEX"]`.
+        let sensex_sub = [SubscribeInstrument {
+            security_id: 70_001,
+            segment: ExchangeSegment::BseFno,
+        }];
+        let aug = symbols_with_sensex_fallback(&empty_symbols, true, &[]);
+        assert_eq!(
+            aug.get("SENSEX").copied(),
+            Some((BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I))
+        );
+        let (degraded_legs, degraded_refusals) =
+            crate::contract_underlying_map::legs_from_artifact(&label_rows[..1], &aug);
+        assert_eq!(degraded_legs.len(), 1);
+        assert_eq!(degraded_legs[0].underlying_security_id, 51);
+        assert!(degraded_refusals.is_empty());
+        let aug_by_sel = symbols_with_sensex_fallback(&empty_symbols, false, &sensex_sub);
+        assert_eq!(
+            aug_by_sel.get("SENSEX").copied(),
+            Some((BSE_SENSEX_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I))
+        );
+        let kept = symbols_with_sensex_fallback(&dynamic_symbols, true, &sensex_sub);
+        assert_eq!(
+            kept.get("SENSEX").copied(),
+            Some((999, EXCHANGE_SEGMENT_IDX_I))
         );
     }
 }

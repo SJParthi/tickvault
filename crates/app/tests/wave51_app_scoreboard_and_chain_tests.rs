@@ -27,9 +27,9 @@ use tickvault_app::tf_consistency_retry::other_day_fits_on;
 use tickvault_app::ws_connection_rollup::{open_outage_end_micros, rollup_retry_delay_secs};
 use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
-    IST_UTC_OFFSET_SECONDS, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST, MCX_CLOSE_WINTER_SECS_OF_DAY_IST,
-    TICK_PERSIST_END_SECS_OF_DAY_IST,
+    EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM,
+    EXCHANGE_SEGMENT_NSE_FNO, IST_UTC_OFFSET_SECONDS, MCX_CLOSE_SUMMER_SECS_OF_DAY_IST,
+    MCX_CLOSE_WINTER_SECS_OF_DAY_IST, TICK_PERSIST_END_SECS_OF_DAY_IST,
 };
 use tickvault_common::special_days::{SpecialDayEntry, SpecialDayKind, SpecialSessionsConfig};
 use tickvault_common::trading_calendar::TradingCalendar;
@@ -463,6 +463,18 @@ fn test_options_close_ist_secs_for_segment_budget_saturday_and_weekdays() {
     );
     assert_eq!(
         options_close_ist_secs_for_segment(&cal, budget_sat, EXCHANGE_SEGMENT_BSE_FNO),
+        options_close_ist_secs_for_segment(&cal, budget_sat, EXCHANGE_SEGMENT_NSE_FNO)
+    );
+    assert_eq!(
+        options_close_ist_secs_for_segment(&cal, winter_fri, EXCHANGE_SEGMENT_BSE_FNO),
+        options_close_ist_secs_for_segment(&cal, winter_fri, EXCHANGE_SEGMENT_NSE_FNO)
+    );
+    assert_eq!(
+        options_close_ist_secs_for_segment(&cal, summer_thu, EXCHANGE_SEGMENT_BSE_FNO),
+        options_close_ist_secs_for_segment(&cal, summer_thu, EXCHANGE_SEGMENT_NSE_FNO)
+    );
+    assert_eq!(
+        options_close_ist_secs_for_segment(&cal, budget_sat, EXCHANGE_SEGMENT_BSE_EQ),
         None
     );
 }

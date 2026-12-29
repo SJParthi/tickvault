@@ -40,12 +40,14 @@ use tickvault_common::constants::{
     is_mcx_major_option_underlying,
 };
 use tickvault_common::error_code::ErrorCode;
+use tickvault_common::types::ExchangeSegment;
+use tickvault_core::instrument::master_csv::InstrumentClass;
 use tracing::{error, info};
 
 use super::{ARTIFACT_RETENTION_DAYS, MAPPING_DIR};
 use crate::dhan_contract_universe::{
-    ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS, contract_artifact_path, day_key,
-    write_contract_artifact, write_contract_artifact_in,
+    ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS, authorized_equity_index_option_segment,
+    contract_artifact_path, day_key, write_contract_artifact, write_contract_artifact_in,
 };
 use crate::dhan_live_universe::earlier_ist_dates;
 
@@ -135,6 +137,21 @@ fn is_sensex_future_row(r: &ContractRow) -> bool {
     r.i != 0 && r.x == "BSE" && r.c == "FUTIDX" && r.u.trim() == "SENSEX"
 }
 
+/// Whether `r` is an authorized BSE `SENSEX` index option (`OPTIDX`) row
+/// (non-zero id, positive strike, `CE`/`PE` leg, no control characters;
+/// excludes `BANKEX`, `SENSEX50`, and all BSE `OPTSTK`).
+fn is_sensex_option_row(r: &ContractRow) -> bool {
+    r.i != 0
+        && r.x == "BSE"
+        && r.s > 0
+        && matches!(r.l.as_str(), "CE" | "PE")
+        && authorized_equity_index_option_segment(
+            InstrumentClass::from_master_field(&r.c),
+            &r.x,
+            &r.u,
+        ) == Some(ExchangeSegment::BseFno)
+}
+
 /// Whether `r` is an authorized NSE index future (`FUTIDX`) row
 /// (non-zero id, non-blank underlying, excluding vendor `NSETEST` rows).
 fn is_nse_index_future_row(r: &ContractRow) -> bool {
@@ -209,6 +226,13 @@ fn live_sensex_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
         .count()
 }
 
+/// Live authorized BSE `SENSEX` index option (`OPTIDX`) contracts in `rows`.
+fn live_sensex_option_count(rows: &[ContractRow], today_ymd: u32) -> usize {
+    rows.iter()
+        .filter(|r| r.e >= today_ymd && is_sensex_option_row(r))
+        .count()
+}
+
 /// Live authorized MCX commodity futures (`FUTCOM`) contracts in `rows`.
 fn live_mcx_future_count(rows: &[ContractRow], today_ymd: u32) -> usize {
     rows.iter()
@@ -235,23 +259,20 @@ fn read_live(dir: &Path, day: &str, today_ymd: u32) -> Option<Vec<ContractRow>> 
 /// The newest earlier day selected by completeness preference (normally one
 /// file read on a healthy day; at most [`ARTIFACT_RETENTION_DAYS`]):
 /// 1. Both index option chains (`NIFTY` & `BANKNIFTY`) + live NSE index futures
-///    + live BSE `SENSEX` futures + live MCX `FUTCOM` + live MCX `OPTFUT`
-///    (returned immediately).
-/// 2. Same as (1) with live MCX `FUTCOM` (no MCX `OPTFUT` yet).
-/// 3. Both index option chains + live NSE index futures + live BSE `SENSEX`
-///    futures (backward compatibility with Wave 46 files).
-/// 4. Both index option chains + live futures + live BSE `SENSEX` futures.
-/// 5. Both index option chains + live futures.
-/// 6. Both index option chains (backward compatibility with pre-Wave-46
-///    options-only files).
-/// 7. Newest readable live file.
+///    + live BSE `SENSEX` futures + live BSE `SENSEX` options + live MCX
+///    `FUTCOM` + live MCX `OPTFUT` (returned immediately).
+/// 2. Same as (1) without BSE `SENSEX` options (Wave 47 full files).
+/// 3. Both index chains + NSE/SENSEX futures + MCX `FUTCOM` (preferring days
+///    that also carry BSE `SENSEX` options).
+/// 4. Both index chains + NSE index futures + BSE `SENSEX` futures (preferring
+///    days that also carry BSE `SENSEX` options).
+/// 5. Both index chains + live futures + BSE `SENSEX` futures.
+/// 6. Both index chains + live futures.
+/// 7. Both index chains (pre-Wave-46 options-only compatibility).
+/// 8. Newest readable live file.
 fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<ContractRow>)> {
-    let mut with_mcx_futures = None;
-    let mut with_nse_idx_and_sensex = None;
-    let mut with_chains_and_sensex_futures = None;
-    let mut with_chains_and_futures = None;
-    let mut with_chains = None;
-    let mut newest = None;
+    const MAX_TIER: u8 = 9;
+    let mut best: Option<(u8, String, Vec<ContractRow>)> = None;
     for day in earlier_ist_dates(date, ARTIFACT_RETENTION_DAYS) {
         let Some(rows) = read_live(dir, &day, today_ymd) else {
             continue;
@@ -259,41 +280,63 @@ fn last_good(dir: &Path, date: &str, today_ymd: u32) -> Option<(String, Vec<Cont
         let has_chains = FULL_CHAIN_INDEX_UNDERLYINGS
             .iter()
             .all(|index| chain_len(&rows, index, today_ymd) > 0);
-        if has_chains {
+        let tier = if has_chains {
             let has_futures = live_future_count(&rows, today_ymd) > 0;
             let has_nse_idx_futures = live_nse_index_future_count(&rows, today_ymd) > 0;
             let has_sensex_futures = live_sensex_future_count(&rows, today_ymd) > 0;
+            let has_sensex_options = live_sensex_option_count(&rows, today_ymd) > 0;
             let has_mcx_futures = live_mcx_future_count(&rows, today_ymd) > 0;
             let has_mcx_options = live_mcx_option_count(&rows, today_ymd) > 0;
             if has_futures
                 && has_nse_idx_futures
                 && has_sensex_futures
+                && has_sensex_options
                 && has_mcx_futures
                 && has_mcx_options
             {
-                return Some((day, rows));
-            }
-            if has_futures && has_nse_idx_futures && has_sensex_futures && has_mcx_futures {
-                with_mcx_futures.get_or_insert((day, rows));
+                MAX_TIER
+            } else if has_futures
+                && has_nse_idx_futures
+                && has_sensex_futures
+                && has_mcx_futures
+                && has_mcx_options
+            {
+                8
+            } else if has_futures
+                && has_nse_idx_futures
+                && has_sensex_futures
+                && has_sensex_options
+                && has_mcx_futures
+            {
+                7
+            } else if has_futures && has_nse_idx_futures && has_sensex_futures && has_mcx_futures {
+                6
+            } else if has_futures && has_nse_idx_futures && has_sensex_futures && has_sensex_options
+            {
+                5
             } else if has_futures && has_nse_idx_futures && has_sensex_futures {
-                with_nse_idx_and_sensex.get_or_insert((day, rows));
+                4
             } else if has_futures && has_sensex_futures {
-                with_chains_and_sensex_futures.get_or_insert((day, rows));
+                3
             } else if has_futures {
-                with_chains_and_futures.get_or_insert((day, rows));
+                2
             } else {
-                with_chains.get_or_insert((day, rows));
+                1
             }
         } else {
-            newest.get_or_insert((day, rows));
+            0
+        };
+        if tier == MAX_TIER {
+            return Some((day, rows));
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_tier, _, _)| tier > *best_tier)
+        {
+            best = Some((tier, day, rows));
         }
     }
-    with_mcx_futures
-        .or(with_nse_idx_and_sensex)
-        .or(with_chains_and_sensex_futures)
-        .or(with_chains_and_futures)
-        .or(with_chains)
-        .or(newest)
+    best.map(|(_, day, rows)| (day, rows))
 }
 
 /// What a contract is, without its id and lot.
@@ -310,6 +353,7 @@ struct CompletionScope<'a> {
     futures_cut: bool,
     nse_index_futures_cut: bool,
     sensex_futures_cut: bool,
+    sensex_options_cut: bool,
     mcx_futures_cut: bool,
     mcx_options_cut: bool,
 }
@@ -324,15 +368,16 @@ impl CompletionScope<'_> {
             || (self.futures_cut && is_authorized_future_row(row))
             || (self.nse_index_futures_cut && is_nse_index_future_row(row))
             || (self.sensex_futures_cut && is_sensex_future_row(row))
+            || (self.sensex_options_cut && is_sensex_option_row(row))
             || (self.mcx_futures_cut && is_mcx_future_row(row))
             || (self.mcx_options_cut && is_mcx_option_row(row))
     }
 }
 
 /// The rows of `earlier` to add to `fresh`: all of them when the file is
-/// `cut`, else those matching lost index option chains and/or cut futures/MCX
-/// sets, and never one whose id (with its exchange) or terms today's file
-/// already holds. Cold path, O(rows of both).
+/// `cut`, else those matching lost index option chains and/or cut futures/BSE
+/// SENSEX options/MCX sets, and never one whose id (with its exchange) or terms
+/// today's file already holds. Cold path, O(rows of both).
 fn rows_to_add_for(
     fresh: &[ContractRow],
     earlier: Vec<ContractRow>,
@@ -364,6 +409,7 @@ fn rows_to_add(
             futures_cut: false,
             nse_index_futures_cut: false,
             sensex_futures_cut: false,
+            sensex_options_cut: false,
             mcx_futures_cut: false,
             mcx_options_cut: false,
         },
@@ -372,8 +418,8 @@ fn rows_to_add(
 
 /// Today's contracts, completed from the last good day in `dir` when `fresh`
 /// is badly cut, lacks an index chain, or loses live futures / NSE index
-/// futures / BSE SENSEX futures / MCX commodity futures or options; the note
-/// says what was done.
+/// futures / BSE SENSEX futures or options / MCX commodity futures or options;
+/// the note says what was done.
 fn complete_from_last_good(
     dir: &Path,
     date: &str,
@@ -404,6 +450,9 @@ fn complete_from_last_good(
     let fresh_sensex_futures = live_sensex_future_count(&fresh, today);
     let earlier_sensex_futures = live_sensex_future_count(&earlier, today);
     let sensex_futures_cut = is_cut(fresh_sensex_futures, earlier_sensex_futures);
+    let fresh_sensex_options = live_sensex_option_count(&fresh, today);
+    let earlier_sensex_options = live_sensex_option_count(&earlier, today);
+    let sensex_options_cut = is_cut(fresh_sensex_options, earlier_sensex_options);
     let fresh_mcx_futures = live_mcx_future_count(&fresh, today);
     let earlier_mcx_futures = live_mcx_future_count(&earlier, today);
     let mcx_futures_cut = is_cut(fresh_mcx_futures, earlier_mcx_futures);
@@ -415,6 +464,7 @@ fn complete_from_last_good(
         && !futures_cut
         && !nse_index_futures_cut
         && !sensex_futures_cut
+        && !sensex_options_cut
         && !mcx_futures_cut
         && !mcx_options_cut
     {
@@ -426,6 +476,7 @@ fn complete_from_last_good(
         futures_cut,
         nse_index_futures_cut,
         sensex_futures_cut,
+        sensex_options_cut,
         mcx_futures_cut,
         mcx_options_cut,
     };
@@ -466,6 +517,11 @@ fn complete_from_last_good(
         if sensex_futures_cut {
             parts.push(format!(
                 "BSE SENSEX futures missing or cut ({fresh_sensex_futures} vs {earlier_sensex_futures} last good)"
+            ));
+        }
+        if sensex_options_cut {
+            parts.push(format!(
+                "BSE SENSEX options missing or cut ({fresh_sensex_options} vs {earlier_sensex_options} last good)"
             ));
         }
         if mcx_futures_cut {
@@ -1356,5 +1412,166 @@ mod wave46_tests {
             chosen_day, TWO_DAYS_AGO,
             "day with MCX FUTCOM+OPTFUT must be preferred over newer MCX-less day"
         );
+    }
+
+    #[test]
+    fn test_wave52_bse_sensex_options_drop_triggers_backfill_without_unauthorized_bse() {
+        const TWO_DAYS_AGO: &str = "2026-12-22";
+        let bse_opt =
+            |id: u64, class: &str, underlying: &str, expiry: u32, strike: i64, leg: &str| {
+                ContractRow {
+                    i: id,
+                    x: "BSE".to_owned(),
+                    c: class.to_owned(),
+                    e: expiry,
+                    s: strike,
+                    l: leg.to_owned(),
+                    u: underlying.to_owned(),
+                    z: 20,
+                }
+            };
+
+        // 1. Predicate positive & negative matrix.
+        assert!(is_sensex_option_row(&bse_opt(
+            80_001, "OPTIDX", "SENSEX", LIVE, 8_000_000, "CE"
+        )));
+        assert!(is_sensex_option_row(&bse_opt(
+            80_002, "OPTIDX", " SENSEX ", LIVE, 8_000_000, "PE"
+        )));
+        for refused in [
+            bse_opt(80_003, "OPTIDX", "BANKEX", LIVE, 5_500_000, "CE"),
+            bse_opt(80_004, "OPTIDX", "SENSEX50", LIVE, 2_500_000, "CE"),
+            bse_opt(80_005, "OPTSTK", "SENSEX", LIVE, 8_000_000, "CE"),
+            bse_opt(80_006, "OPTSTK", "RELIANCE", LIVE, 130_000, "CE"),
+            bse_opt(0, "OPTIDX", "SENSEX", LIVE, 8_000_000, "CE"),
+            bse_opt(80_007, "OPTIDX", "SENSEX", LIVE, 0, "CE"),
+            bse_opt(80_008, "OPTIDX", "SENSEX", LIVE, 8_000_000, ""),
+            bse_opt(80_009, "OPTIDX", "SENSEX\n", LIVE, 8_000_000, "CE"),
+            ContractRow {
+                i: 80_010,
+                x: "NSE".to_owned(),
+                c: "OPTIDX".to_owned(),
+                e: LIVE,
+                s: 8_000_000,
+                l: "CE".to_owned(),
+                u: "SENSEX".to_owned(),
+                z: 20,
+            },
+        ] {
+            assert!(
+                !is_sensex_option_row(&refused),
+                "row must be refused by is_sensex_option_row: {refused:?}"
+            );
+        }
+
+        // 2. Truncated or missing BSE SENSEX OPTIDX chain triggers backfill even
+        //    when NSE chains + NSE/BSE futures are intact; composite (id, exch)
+        //    isolation ensures NSE id 1_000 never blocks BSE SENSEX id 1_000.
+        let sensex_opts: Vec<ContractRow> = (0..5_u64)
+            .flat_map(|step| {
+                let strike = 8_000_000 + i64::try_from(step).unwrap_or(0) * 10_000;
+                [
+                    bse_opt(1_000 + step * 2, "OPTIDX", "SENSEX", LIVE, strike, "CE"),
+                    bse_opt(1_000 + step * 2 + 1, "OPTIDX", "SENSEX", LIVE, strike, "PE"),
+                ]
+            })
+            .collect();
+
+        let mut yesterday = base_chains();
+        yesterday.extend(nse_live_futures());
+        yesterday.extend(sensex_live_futures());
+        yesterday.extend(sensex_opts.clone());
+        // Expired SENSEX option + unauthorized BSE BANKEX/SENSEX50/OPTSTK must never backfill.
+        yesterday.push(bse_opt(
+            89_001, "OPTIDX", "SENSEX", EXPIRED, 8_000_000, "CE",
+        ));
+        yesterday.push(bse_opt(89_002, "OPTIDX", "BANKEX", LIVE, 5_500_000, "CE"));
+        yesterday.push(bse_opt(89_003, "OPTIDX", "SENSEX50", LIVE, 2_500_000, "CE"));
+        yesterday.push(bse_opt(89_004, "OPTSTK", "RELIANCE", LIVE, 130_000, "CE"));
+
+        let dir = TempDir::new("sensex-opt-drop");
+        dir.put(YESTERDAY, &yesterday);
+
+        // Today keeps only 2 of 10 live BSE SENSEX options -> sensex_options_cut triggers.
+        let mut fresh = base_chains();
+        fresh.extend(nse_live_futures());
+        fresh.extend(sensex_live_futures());
+        fresh.extend(sensex_opts[8..10].iter().cloned());
+
+        let (rows, note) = complete_from_last_good(&dir.0, TODAY, fresh);
+        let note = note.expect("cut BSE SENSEX options must trigger backfill");
+        assert_eq!(note.from_day, YESTERDAY);
+        assert_eq!(note.added, 8);
+        assert!(
+            note.why
+                .contains("BSE SENSEX options missing or cut (2 vs 10 last good)"),
+            "{}",
+            note.why
+        );
+        assert_eq!(live_sensex_option_count(&rows, day_key(TODAY)), 10);
+        assert!(
+            rows.iter()
+                .any(|r| r.i == 1_000 && r.x == "BSE" && r.c == "OPTIDX" && r.u == "SENSEX"),
+            "BSE SENSEX id 1_000 must backfill despite NSE NIFTY id 1_000"
+        );
+        assert!(!rows.iter().any(|r| r.e < day_key(TODAY)));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r.u.as_str(), "BANKEX" | "SENSEX50"))
+        );
+        assert!(!rows.iter().any(|r| r.x == "BSE" && r.c == "OPTSTK"));
+
+        // 3. `last_good` prefers earlier day with SENSEX options over newer day missing them.
+        let dir_pref = TempDir::new("sensex-opt-pref");
+        dir_pref.put(TWO_DAYS_AGO, &yesterday);
+        let mut d1_no_sensex_opt = base_chains();
+        d1_no_sensex_opt.extend(nse_live_futures());
+        d1_no_sensex_opt.extend(sensex_live_futures());
+        dir_pref.put(YESTERDAY, &d1_no_sensex_opt);
+        let (picked, _) = last_good(&dir_pref.0, TODAY, day_key(TODAY)).expect("last_good");
+        assert_eq!(picked, TWO_DAYS_AGO);
+
+        // 4. Tier 9 (`MAX_TIER`, full Wave 52 day with MCX FUTCOM+OPTFUT + SENSEX opts)
+        //    beats newer Tier 8 (Wave 47 day without SENSEX opts), and returns early
+        //    when present on YESTERDAY.
+        let mcx_fut = future_row(
+            91_001,
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            "GOLD",
+            LIVE,
+        );
+        let mcx_opt = mcx_optfut_row(91_002, "GOLD", LIVE, 7_500_000, "CE");
+        let mut tier9_day = yesterday.clone();
+        tier9_day.push(mcx_fut.clone());
+        tier9_day.push(mcx_opt.clone());
+        let mut tier8_day = d1_no_sensex_opt.clone();
+        tier8_day.push(mcx_fut.clone());
+        tier8_day.push(mcx_opt);
+
+        let dir_t9_d2 = TempDir::new("sensex-opt-tier9-d2");
+        dir_t9_d2.put(TWO_DAYS_AGO, &tier9_day);
+        dir_t9_d2.put(YESTERDAY, &tier8_day);
+        let (picked_t9_d2, _) = last_good(&dir_t9_d2.0, TODAY, day_key(TODAY)).expect("tier 9");
+        assert_eq!(picked_t9_d2, TWO_DAYS_AGO);
+
+        let dir_t9_d1 = TempDir::new("sensex-opt-tier9-d1");
+        dir_t9_d1.put(TWO_DAYS_AGO, &tier8_day);
+        dir_t9_d1.put(YESTERDAY, &tier9_day);
+        let (picked_t9_d1, _) = last_good(&dir_t9_d1.0, TODAY, day_key(TODAY)).expect("tier 9");
+        assert_eq!(picked_t9_d1, YESTERDAY);
+
+        // 5. Tier 7 (chains + NSE/SENSEX futs + SENSEX opts + MCX futs, no MCX opts)
+        //    beats newer Tier 6 (same minus SENSEX opts).
+        let mut tier7_day = yesterday;
+        tier7_day.push(mcx_fut.clone());
+        let mut tier6_day = d1_no_sensex_opt;
+        tier6_day.push(mcx_fut);
+        let dir_t7 = TempDir::new("sensex-opt-tier7");
+        dir_t7.put(TWO_DAYS_AGO, &tier7_day);
+        dir_t7.put(YESTERDAY, &tier6_day);
+        let (picked_t7, _) = last_good(&dir_t7.0, TODAY, day_key(TODAY)).expect("tier 7");
+        assert_eq!(picked_t7, TWO_DAYS_AGO);
     }
 }

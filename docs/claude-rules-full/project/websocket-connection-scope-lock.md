@@ -9959,4 +9959,45 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
 
+---
 
+## 2026-12-29 — BSE SENSEX NEAREST-WEEKLY ATM ±25 OPTIONS (`BSE_FNO`, UP TO 102 CONTRACTS) AUTHORIZED (Quote 72)
+
+**Cross-reference:** `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` **Quote 72 (2026-12-29)**.
+
+**Owner authorization (2026-12-29, verbatim — preserve EXACTLY):**
+> "Please record the SENSEX calls and puts as well, from the next trading day on. Only the nearest weekly expiry, the strike next to the price and 25 strikes on each side, call and put (about 102 contracts, segment BSE_FNO), with the same candles, prices and seconds in the bucket as the NIFTY options have. This widens my own words of 15 and 20 August 2026 (options only of NIFTY and BANKNIFTY in full, NSE alone) for SENSEX alone. BANKEX, SENSEX50 and the shares of BSE stay out. The 25,000 places are full, so let the strikes of the commodity options shrink for it (now 14 on each side, about 3 fewer). Places in the code: derivative_segment and FULL_CHAIN_INDEX_UNDERLYINGS in crates/app/src/dhan_contract_universe.rs, and the refusals of BSE options in expiry_scope_check.rs and option_chain/layout.rs. Never deploy it during market hours, nor while the export runs (from 00:01)."
+
+**Scope of supersession.** Supersedes **ONLY** the BSE `SENSEX` `OPTIDX` exclusion in the `2026-08-15` / `2026-08-20` index-option rulings and the `2026-12-27` Quote 70 / Quote 71 sections above — exclusively for **BSE `SENSEX` `OPTIDX` (`BSE_FNO`, wire code `8`), nearest weekly expiry ONLY, ATM `± 25` strikes (up to 102 contracts: 51 strikes × CE + PE)**. Every other standing lock remains intact:
+- `≤ 5` MainFeed sockets × `5,000` instruments = **`25,000` total MainFeed envelope** (`MAX_DAILY_UNIVERSE_SIZE = 25_000`, `0` extra WebSocket connections, `$0` AWS delta);
+- `FULL_CHAIN_INDEX_UNDERLYINGS` stays `["NIFTY", "BANKNIFTY"]` (2 entries, NSE full-chain unchanged) and `derivative_segment` stays strictly NSE-only (SENSEX options are admitted solely via the dedicated `BSE_OPTION_INDEX_UNDERLYINGS = ["SENSEX"]` / `authorized_equity_index_option_segment` gate);
+- `depth_sockets_enabled = false`, and `depth-20` / `depth-200` on `BSE_FNO` remain **STRICTLY REFUSED** (Dhan vendor limit: depth is NSE-only);
+- order-update WS unchanged, NSE/BSE `[09:00, 15:45)` / `09:15–15:30 IST` untouched, Choice B MCX `09:00–23:30 / 23:55 IST` & `$80/mo` ceiling & `00:35 IST` weekday EC2 stop untouched, `dry_run = true`, `[live_fill] enabled = false`, zero new CloudWatch alarms/metric filters/EMF names/phone pages, and frozen §28 `crates/trading/src/{indicator,strategy}/` untouched.
+
+**Authorized addition inside the existing 5 × 5,000 = 25,000 MainFeed envelope:**
+
+| # | Asset class | Segment / Wire code | Allowlisted underlying | Expiry & strike rule | Pipeline & bucket parity |
+|---|---|---|---|---|---|
+| 1 | **BSE SENSEX Index Options** | `BSE_FNO` (`8`), `OPTIDX` | **`"SENSEX"` ONLY** (`BSE_OPTION_INDEX_UNDERLYINGS = ["SENSEX"]`) | **Nearest weekly expiry ONLY** (keeps nearest expiry on expiry day, matching NIFTY/BANKNIFTY); **ATM `± 25` strikes** (`SENSEX_OPTION_ATM_STRIKES_EACH_SIDE = 25`, up to **102 contracts**: 51 strikes × CE + PE) | Full bucket parity with NIFTY options: `ticks`, `tick_quotes`, `feed_aux_packets`, `candles_{1s,1m,3m,5m,10m,15m,30m,60m}`, `option_chain` (`option_pcr_1m`, `option_greeks_1m`), Brutex daily export, and `expiry_scope_check` |
+
+**Priority tiering & capacity budget (`MAX_DAILY_UNIVERSE_SIZE = 25_000` unchanged):**
+1. **Tier 0 — Index Futures:** ALL NSE `FUTIDX` + BSE SENSEX `FUTIDX` (`BSE_FNO`), all active expiries (`expiry_ymd >= today_ymd`).
+2. **Tier 1 — Stock Futures:** ALL NSE `FUTSTK` (excluding `NSETEST` dummies), all active expiries (`expiry_ymd >= today_ymd`).
+3. **Tier 2 — Index Options:** NIFTY and BANKNIFTY full chains (`NSE_FNO`, `OPTIDX`, nearest expiry) **+ BSE SENSEX nearest-weekly ATM `± 25` (`BSE_FNO`, `OPTIDX`, up to 102 contracts)**.
+4. **Tier 3 — Stock Options:** NSE stock options ATM `± 25` (`NSE_FNO`, `OPTSTK`).
+5. **Tier 4 — MCX Commodities (`MCX_COMM` code `5`):** All 20 Major MCX `FUTCOM` futures (all active expiries) + All 10 Major MCX `OPTFUT` option chains (current expiry, ATM window dynamically trimmed via `fit_atm_window` — ~14 → ~11 strikes/side — to fund SENSEX options inside the 25,000 cap, with cold-boot reservation `unpriced_sensex_opt_reserve` holding up to 102 slots ahead of MCX until SENSEX spot `51` prices).
+
+**Deployment constraint preserved:**
+- **NEVER deploy during market hours (`08:40–15:52 IST`)** nor **while the daily export runs (`00:01` onward)**; deploy cleanly outside both freezes.
+
+**Honest limits.** Subscribing up to 102 BSE SENSEX nearest-weekly ATM `± 25` options inside the full `5 × 5,000 = 25,000` envelope shrinks Tier 4 MCX `OPTFUT` ATM half-window by ~3 strikes/side (~14 → ~11 strikes/side) via `fit_atm_window`; before SENSEX spot (`51`) prices at cold boot, `unpriced_sensex_opt_reserve` holds the SENSEX option budget ahead of Tier 4 MCX `OPTFUT` so SENSEX options attach cleanly once priced without starving. Dhan does not serve `depth-20` or `depth-200` for `BSE_FNO` (vendor NSE-only limit), so SENSEX options remain MainFeed-only.
+
+**REJECT:**
+- Opening a 6th MainFeed WebSocket, exceeding `5 × 5,000 = 25,000` MainFeed instruments (`MAX_DAILY_UNIVERSE_SIZE`), or enabling `depth_sockets_enabled = true` / admitting `BSE_FNO` on `depth-20` or `depth-200` (Dhan NSE-only vendor limit).
+- Subscribing `BANKEX`, `SENSEX50`, ALL BSE equities (`BSE_EQ`), ALL BSE stock options (`OPTSTK`), any BSE index option other than `SENSEX`, or far-weekly / monthly `SENSEX` option expiries beyond the nearest weekly expiry.
+- Widening `derivative_segment` to accept `"BSE"` generically, widening `FULL_CHAIN_INDEX_UNDERLYINGS` beyond `["NIFTY", "BANKNIFTY"]`, or subscribing the full unbounded SENSEX option chain instead of ATM `± 25` (up to 102 contracts).
+- Shrinking NSE `± 25` stock options or dropping any Tier 0/1/MCX futures before shrinking Tier 4 MCX `OPTFUT` ATM windows, or letting Tier 4 MCX consume the cold-boot `unpriced_sensex_opt_reserve` slots.
+- Deploying during market hours (`08:40–15:52 IST`) or while the daily export runs (`00:01` onward).
+- Adding any new CloudWatch alarm, metric filter, EMF metric name, or phone page; raising the `$80/mo` budget ceiling; flipping `dry_run` or `[live_fill] enabled`; or touching frozen §28 `crates/trading/src/{indicator,strategy}/`.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."

@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO, MCX_OPEN_SECS_OF_DAY_IST,
-    TICK_PERSIST_END_SECS_OF_DAY_IST,
+    EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
+    MCX_OPEN_SECS_OF_DAY_IST, TICK_PERSIST_END_SECS_OF_DAY_IST,
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::option_chain::{ChainSnapshot, latest_option_chain};
@@ -44,7 +44,7 @@ const RETRY_SECS: u64 = 60;
 const RETRY_EVERY: Duration = Duration::from_secs(RETRY_SECS);
 
 /// Whether the minute starting at `minute_ist_secs` belongs in the table for
-/// NSE F&O (`09:15..15:45 IST`, or Muhurat/special session hours). Pure.
+/// NSE/BSE F&O (`09:15..15:45 IST`, or Muhurat/special session hours). Pure.
 #[must_use]
 pub fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
     let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
@@ -67,16 +67,16 @@ pub fn is_saved(calendar: &TradingCalendar, minute_ist_secs: i64) -> bool {
     (i64::from(session.open())..i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST)).contains(&sod)
 }
 
-/// Segment-aware version of [`is_saved`]: `NSE_FNO` keeps `09:15..15:45 IST`
-/// (or Muhurat/special windows), `MCX_COMM` runs `09:00` through
-/// `mcx_close_secs_of_day_ist` (`23:30` summer / `23:55` winter IST) on
-/// weekdays, `09:00..15:45 IST` on weekend `FullDay` sessions (e.g. Union
-/// Budget Saturday), or Muhurat/special windows; all other segments
-/// (including `BSE_FNO`) are refused. Pure.
+/// Segment-aware version of [`is_saved`]: `NSE_FNO` and `BSE_FNO` keep
+/// `09:15..15:45 IST` (or Muhurat/special windows), `MCX_COMM` runs `09:00`
+/// through `mcx_close_secs_of_day_ist` (`23:30` summer / `23:55` winter IST)
+/// on weekdays, `09:00..15:45 IST` on weekend `FullDay` sessions (e.g. Union
+/// Budget Saturday), or Muhurat/special windows; all other segments are
+/// refused. Pure.
 #[must_use]
 pub fn is_saved_for_segment(calendar: &TradingCalendar, segment: u8, minute_ist_secs: i64) -> bool {
     match segment {
-        EXCHANGE_SEGMENT_NSE_FNO => is_saved(calendar, minute_ist_secs),
+        EXCHANGE_SEGMENT_NSE_FNO | EXCHANGE_SEGMENT_BSE_FNO => is_saved(calendar, minute_ist_secs),
         EXCHANGE_SEGMENT_MCX_COMM => {
             let Some(date) = ist_day_date(minute_ist_secs.div_euclid(SECS_PER_DAY)) else {
                 return false;
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn test_wave47_is_saved_for_segment_and_filter_saved_picture() {
         use chrono::NaiveDate;
-        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+        use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_EQ;
         use tickvault_storage::ltt_correction::date_ist_day;
 
         let c = calendar();
@@ -508,18 +508,75 @@ mod tests {
             at(summer, 23, 30)
         ));
 
-        // BSE_FNO is always refused.
+        // BSE_FNO matches NSE_FNO ([09:15, 15:45) IST on regular sessions).
+        for (h, m, expected) in [
+            (9, 14, false),
+            (9, 15, true),
+            (10, 0, true),
+            (15, 44, true),
+            (15, 45, false),
+            (19, 0, false),
+        ] {
+            let minute = at(winter, h, m);
+            assert_eq!(
+                is_saved_for_segment(&c, EXCHANGE_SEGMENT_BSE_FNO, minute),
+                expected,
+                "BSE_FNO at {h:02}:{m:02}"
+            );
+            assert_eq!(
+                is_saved_for_segment(&c, EXCHANGE_SEGMENT_BSE_FNO, minute),
+                is_saved_for_segment(&c, EXCHANGE_SEGMENT_NSE_FNO, minute),
+                "BSE_FNO must match NSE_FNO at {h:02}:{m:02}"
+            );
+        }
+
+        // Equity and unknown segments remain refused.
         assert!(!is_saved_for_segment(
             &c,
-            EXCHANGE_SEGMENT_BSE_FNO,
+            EXCHANGE_SEGMENT_BSE_EQ,
             at(winter, 10, 0)
         ));
+        assert!(!is_saved_for_segment(&c, 99, at(winter, 10, 0)));
 
-        // Mixed NSE + MCX + BSE picture at 19:00 IST winter -> only MCX group survives.
+        // Mixed NSE + MCX + BSE_FNO + BSE_EQ picture:
+        // - at 10:00 IST winter -> NSE, MCX, and BSE_FNO survive; BSE_EQ is filtered out.
+        // - at 19:00 IST winter -> only MCX group survives.
         let mut mcx_group = group("CRUDEOIL", 20_261_229, 110);
         mcx_group.option_segment = EXCHANGE_SEGMENT_MCX_COMM;
         let mut bse_group = group("SENSEX", 20_261_229, 90);
         bse_group.option_segment = EXCHANGE_SEGMENT_BSE_FNO;
+        let mut eq_group = group("EQUITY", 20_261_229, 50);
+        eq_group.option_segment = EXCHANGE_SEGMENT_BSE_EQ;
+
+        let daytime = Arc::new(ChainSnapshot {
+            minute_ist_secs: at(winter, 10, 0),
+            built_ist_ns: 0,
+            since_ist_ns: Some((at(winter, 10, 0) + 10) * NANOS_PER_SEC),
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![
+                group("NIFTY", 20_261_229, 120),
+                mcx_group.clone(),
+                bse_group.clone(),
+                eq_group.clone(),
+            ],
+            rows: Vec::new(),
+        });
+        let filtered_day = filter_saved_picture(&c, daytime).expect("daytime groups saved");
+        let kept_segs: Vec<u8> = filtered_day
+            .groups
+            .iter()
+            .map(|g| g.option_segment)
+            .collect();
+        assert_eq!(
+            kept_segs,
+            vec![
+                EXCHANGE_SEGMENT_NSE_FNO,
+                EXCHANGE_SEGMENT_MCX_COMM,
+                EXCHANGE_SEGMENT_BSE_FNO,
+            ]
+        );
 
         let mixed = Arc::new(ChainSnapshot {
             minute_ist_secs: at(winter, 19, 0),
@@ -528,7 +585,12 @@ mod tests {
             packets_missed: 0,
             unplaced: 0,
             old_after_secs: 5,
-            groups: vec![group("NIFTY", 20_261_229, 120), mcx_group, bse_group],
+            groups: vec![
+                group("NIFTY", 20_261_229, 120),
+                mcx_group,
+                bse_group,
+                eq_group,
+            ],
             rows: Vec::new(),
         });
         let mut saver = Saver::new(None);

@@ -24,9 +24,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tickvault_common::constants::{
     DEPTH_LEVEL_OFFSET_ASK_PRICE, DEPTH_LEVEL_OFFSET_ASK_QTY, DEPTH_LEVEL_OFFSET_BID_PRICE,
-    DEPTH_LEVEL_OFFSET_BID_QTY, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
-    FULL_OFFSET_DEPTH_START, IST_UTC_OFFSET_NANOS, RESPONSE_CODE_FULL, RESPONSE_CODE_INDEX_TICKER,
-    RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER,
+    DEPTH_LEVEL_OFFSET_BID_QTY, EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM,
+    EXCHANGE_SEGMENT_NSE_FNO, FULL_OFFSET_DEPTH_START, IST_UTC_OFFSET_NANOS, RESPONSE_CODE_FULL,
+    RESPONSE_CODE_INDEX_TICKER, RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER,
 };
 use tickvault_common::tick_types::ParsedTick;
 use tickvault_core::websocket::frame_ring::{
@@ -79,15 +79,18 @@ pub struct ChainPacket {
 
 const _: () = assert!(std::mem::size_of::<ChainPacket>() == 56);
 
-/// Whether a segment holds options (`2` = `NSE_FNO`, `5` = `MCX_COMM`).
-/// Wave 46/47 NSE and MCX futures share these wire segments and are filtered
-/// out by `Worker` via `ContractFactsDay` / `McxContractsDay` (and ignored by
-/// `layout`). `BSE_FNO` (`8`) is refused: BSE carries SENSEX spot & futures
-/// only, never BSE options.
+/// Whether a segment holds options (`2` = `NSE_FNO`, `5` = `MCX_COMM`,
+/// `8` = `BSE_FNO`).
+/// Wave 46/47/52 NSE, MCX, and BSE futures share these wire segments and are
+/// filtered out by `Worker` via `ContractFactsDay` / `McxContractsDay` (and
+/// ignored by `layout`). On `BSE_FNO`, only SENSEX `OPTIDX` is admitted by
+/// `layout` (`BANKEX`, `SENSEX50`, and BSE stock options remain refused).
 #[must_use]
 #[inline]
 pub const fn holds_options(segment: u8) -> bool {
-    segment == EXCHANGE_SEGMENT_NSE_FNO || segment == EXCHANGE_SEGMENT_MCX_COMM
+    segment == EXCHANGE_SEGMENT_NSE_FNO
+        || segment == EXCHANGE_SEGMENT_BSE_FNO
+        || segment == EXCHANGE_SEGMENT_MCX_COMM
 }
 
 #[inline]
@@ -203,7 +206,10 @@ impl ChainTap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tickvault_common::constants::EXCHANGE_SEGMENT_BSE_FNO;
+    use tickvault_common::constants::{
+        EXCHANGE_SEGMENT_BSE_CURRENCY, EXCHANGE_SEGMENT_BSE_EQ, EXCHANGE_SEGMENT_IDX_I,
+        EXCHANGE_SEGMENT_NSE_CURRENCY, EXCHANGE_SEGMENT_NSE_EQ,
+    };
     use tickvault_core::parser::dispatcher::dispatch_frame_uncounted_unstamped;
     use tickvault_core::parser::types::ParsedFrame;
 
@@ -303,20 +309,31 @@ mod tests {
         assert_eq!(tap.missed(), 0);
         let mut rx = tap.arm(2).expect("the first arm");
         assert!(tap.arm(2).is_none(), "one reader");
-        // Indices, shares, currency, and BSE F&O (spot/futures only) are not options.
-        for segment in [0, 1, 3, 4, 7, BSE_FNO] {
+        // Indices, shares, currency, and unknown segment bytes are not options.
+        for segment in [
+            EXCHANGE_SEGMENT_IDX_I,
+            EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_CURRENCY,
+            EXCHANGE_SEGMENT_BSE_EQ,
+            EXCHANGE_SEGMENT_BSE_CURRENCY,
+            6,
+            9,
+            99,
+        ] {
             tap.offer(&packet, &tick(segment), RECEIPT_UTC_NS);
         }
         assert!(rx.try_recv().is_none());
-        for segment in [NSE_FNO, MCX_COMM, NSE_FNO] {
+        for segment in [NSE_FNO, MCX_COMM, BSE_FNO] {
             tap.offer(&packet, &tick(segment), RECEIPT_UTC_NS);
         }
         assert_eq!(tap.missed(), 1, "the third found the ring full");
         let first = rx.try_recv().expect("queued");
+        assert_eq!(first.segment, NSE_FNO);
         assert_eq!(rx.try_recv().map(|p| p.segment), Some(MCX_COMM));
-        // The next one says something was lost before it.
-        tap.offer(&packet, &tick(NSE_FNO), RECEIPT_UTC_NS);
+        // BSE_FNO also reaches the ring and carries the bumped loss_seq.
+        tap.offer(&packet, &tick(BSE_FNO), RECEIPT_UTC_NS);
         let next = rx.try_recv().expect("queued");
+        assert_eq!(next.segment, BSE_FNO);
         assert_ne!(next.loss_seq, first.loss_seq);
         // The reader is gone: counted, never a wait or a crash.
         drop(rx);
@@ -327,8 +344,21 @@ mod tests {
     #[test]
     fn test_holds_options_is_the_two_derivative_segments() {
         let held: Vec<u8> = (0..=u8::MAX).filter(|s| holds_options(*s)).collect();
-        assert_eq!(held, [NSE_FNO, MCX_COMM]);
-        assert_eq!((NSE_FNO, MCX_COMM), (2, 5));
-        assert!(!holds_options(BSE_FNO));
+        assert_eq!(held, [NSE_FNO, MCX_COMM, BSE_FNO]);
+        assert_eq!((NSE_FNO, MCX_COMM, BSE_FNO), (2, 5, 8));
+        assert!(holds_options(BSE_FNO));
+        for non_option in [
+            EXCHANGE_SEGMENT_IDX_I,
+            EXCHANGE_SEGMENT_NSE_EQ,
+            EXCHANGE_SEGMENT_NSE_CURRENCY,
+            EXCHANGE_SEGMENT_BSE_EQ,
+            EXCHANGE_SEGMENT_BSE_CURRENCY,
+            6,
+            9,
+            99,
+            u8::MAX,
+        ] {
+            assert!(!holds_options(non_option), "segment {non_option}");
+        }
     }
 }
