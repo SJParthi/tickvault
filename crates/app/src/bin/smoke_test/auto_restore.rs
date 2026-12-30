@@ -77,25 +77,20 @@ fn install_age_secs(root: &Path) -> Option<u64> {
         .map(|age| age.as_secs())
 }
 
-/// `None`: there was nothing to do.
-#[cfg(test)]
-pub(in super::super) fn auto_restore(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
-    let _held = try_one_at_a_time(root)?;
-    auto_restore_locked(root, host)
-}
-
-fn auto_restore_locked(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
+/// Waits WITHOUT holding `.restore-lock` while a deploy started within
+/// [`INSTALL_SECS`] is still active, polling until either the app recovers
+/// (returns `Ok(false)`) or the deploy window expires (returns `Ok(true)`).
+/// Holding `.restore-lock` across this 1-hour wait would deadlock the deploy's
+/// own `--restore-deploy` (which blocks on `one_at_a_time`).
+fn wait_out_young_deploy(root: &Path, host: &impl Host) -> Result<bool> {
     let mut waited = false;
-    loop {
+    while install_age_secs(root).is_some_and(|age| age < INSTALL_SECS) {
         let unit = host.show()?;
         if !unit.gave_up() || unit.unit_file == "disabled" {
             eprintln!(
                 "DEPLOY_RESTORE: the app is switched off, or not held down by its start limit"
             );
-            return Ok(None);
-        }
-        if install_age_secs(root).is_none_or(|age| age >= INSTALL_SECS) {
-            break;
+            return Ok(false);
         }
         if !waited {
             say(
@@ -106,6 +101,45 @@ fn auto_restore_locked(root: &Path, host: &impl Host) -> Result<Option<Outcome>>
             waited = true;
         }
         host.pause();
+    }
+    Ok(true)
+}
+
+/// Acquires `.restore-lock` only after [`wait_out_young_deploy`] finishes, and
+/// drops it immediately if a brand-new deploy raced in before lock acquisition.
+fn acquire_lock_after_young_deploy(
+    root: &Path,
+    host: &impl Host,
+) -> Result<Option<Option<super::RestoreLock>>> {
+    loop {
+        if install_age_secs(root).is_some_and(|age| age < INSTALL_SECS)
+            && !wait_out_young_deploy(root, host)?
+        {
+            return Ok(None);
+        }
+        let held = try_one_at_a_time(root)?;
+        if install_age_secs(root).is_some_and(|age| age < INSTALL_SECS) {
+            drop(held);
+            continue;
+        }
+        return Ok(Some(held));
+    }
+}
+
+/// `None`: there was nothing to do.
+#[cfg(test)]
+pub(in super::super) fn auto_restore(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
+    let Some(_held) = acquire_lock_after_young_deploy(root, host)? else {
+        return Ok(None);
+    };
+    auto_restore_locked(root, host)
+}
+
+fn auto_restore_locked(root: &Path, host: &impl Host) -> Result<Option<Outcome>> {
+    let unit = host.show()?;
+    if !unit.gave_up() || unit.unit_file == "disabled" {
+        eprintln!("DEPLOY_RESTORE: the app is switched off, or not held down by its start limit");
+        return Ok(None);
     }
     let good = load(root, LAST_GOOD)?;
     let mut same = true;
@@ -217,10 +251,14 @@ pub(super) fn start_again_with_clock(
 }
 
 /// [`auto_restore`], and when that leaves the app down, start it again.
-/// Holds `.restore-lock` across both steps so concurrent auto-restores (or a
-/// deploy restore) never race on `STARTS`, snapshots, or `systemctl`.
+/// Waits out any young deploy (`< INSTALL_SECS`) WITHOUT holding `.restore-lock`
+/// so the deploy's own `--restore-deploy` never deadlocks against this helper,
+/// then holds `.restore-lock` across restore / `start_again` so concurrent
+/// restores never race on `STARTS`, snapshots, or `systemctl`.
 pub(in super::super) fn restore_or_start_again(root: &Path, host: &impl Host) -> Result<()> {
-    let _held = try_one_at_a_time(root)?;
+    let Some(_held) = acquire_lock_after_young_deploy(root, host)? else {
+        return Ok(());
+    };
     let Err(reason) = auto_restore_locked(root, host) else {
         return Ok(());
     };

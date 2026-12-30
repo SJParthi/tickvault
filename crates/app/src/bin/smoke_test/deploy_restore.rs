@@ -1988,4 +1988,62 @@ mod tests {
             "{err_big}"
         );
     }
+
+    #[test]
+    fn test_wave57_auto_restore_young_deploy_wait_does_not_block_deploy_restore() {
+        // Crash loop right after a deploy (age = 0s < INSTALL_SECS): while
+        // `restore_or_start_again` is paused waiting for the deploy to act,
+        // `.restore-lock` MUST remain unlocked so `--restore-deploy` can
+        // acquire it immediately without a 60-minute AB-BA deadlock.
+        struct DeployRestoresDuringPause {
+            inner: TestBox,
+            checked_lock: Cell<bool>,
+        }
+        impl Host for DeployRestoresDuringPause {
+            fn show(&self) -> Result<UnitState> {
+                self.inner.show()
+            }
+            fn exe(&self, pid: u32) -> Option<(u64, u64)> {
+                self.inner.exe(pid)
+            }
+            fn uptime_secs(&self) -> Option<u64> {
+                self.inner.uptime_secs()
+            }
+            fn systemctl(&self, args: &[&str]) -> Result<()> {
+                self.inner.systemctl(args)
+            }
+            fn database_up(&self) -> bool {
+                self.inner.database_up()
+            }
+            fn start_database(&self) {
+                self.inner.start_database();
+            }
+            fn pause(&self) {
+                // Prove `.restore-lock` is NOT held while waiting out a young deploy.
+                let lock = try_one_at_a_time(&self.inner.root).expect(
+                    "deploy restore must not be blocked by auto_restore's young-deploy wait",
+                );
+                assert!(lock.is_some(), "expected real flock on .restore-lock");
+                drop(lock);
+                self.checked_lock.set(true);
+                // Simulate the deploy's own `--restore-deploy` bringing the app back.
+                self.inner.script(vec![state("active", "running", 900)]);
+            }
+        }
+
+        let host = DeployRestoresDuringPause {
+            inner: TestBox::crash_looped(0),
+            checked_lock: Cell::new(false),
+        };
+        restore_or_start_again(&host.inner.root, &host)
+            .expect("auto_restore exits cleanly once deploy restores app");
+        assert!(
+            host.checked_lock.get(),
+            "test must have exercised the young-deploy pause loop"
+        );
+        assert!(
+            host.inner.calls.borrow().is_empty(),
+            "auto_restore must not invoke systemctl when deploy restored the app"
+        );
+    }
 }

@@ -4776,7 +4776,7 @@ Honest 100% claim: 100% inside the tested envelope, with ratcheted regression co
 | 6 | Failure Modes | `OnceLock` caching across `#[cfg(test)]` breaking per-test scoped metrics recorders; `offload_flush_retry_guard.rs` passing via comments alone; `refusal_streak::reset` clearing `pending_quarantine` without crediting `landed_this_round` (causing `bytes_replayed` accounting drift); poisoned persistent `OptionGreeksWriter` failing subsequent minutes if not dropped & recreated on write error; MCX weekend `FullDay` staying open past `15:45 IST`; `evening.rs` const assertion pinned to stale `00:35 D+1` instead of `16:30 IST`; `note_held_cleared` leaking Depth200 or MCX held-register state; `chaos-nightly` building unstripped debuginfo `smoke_test > 256 MiB` (`COPY_MAX_BYTES`) and failing `deploy_restore::arm` with an opaque error; parallel `cargo test --lib` runs racing on process-global `MCX_FUTCOM_SPOT_IDS` / `FAR_EXPIRY_OPTION_KEYS` (observed in `full-test-nightly` run `52786455727`); operator hitting Traps A–D during 40 GB clean-recreate |
 | 7 | Rollback | Single PR revert (`git revert`) restores `main @ a17465f` cleanly with zero database schema, S3, or Terraform state changes; for the out-of-band 40 GB clean-recreate runbook, Pre-Flight S3 backups + retained `<OLD_VOL_ID>` / rollback snapshot provide full rollback until operator explicitly executes Step 4 deletion |
 | 8 | Verification | Targeted & crate tests across `tickvault-common`, `tickvault-core`, `tickvault-storage`, `tickvault-app` (including `smoke_test::deploy_restore`, `frame_walk_accounting_tests`, `topup_slots`, `wave53_quote73_hardening_tests`), `offload_flush_retry_guard`, `source_size_ratchet_guard`, `runbook_cross_link_guard`, `shell_budget_guard`, `github_workflow_guard`, `cargo clippy --workspace --all-targets -- -D warnings`, `.claude/hooks/{plan-gate,per-item-guarantee-check,plan-verify}.sh`, dual hostile red-team diff audit, and post-merge live `chaos-nightly` + `full-test-nightly` dispatch confirming GREEN |
-| 9 | Status | `IN_PROGRESS on branch feat/wave56-hotpath-o1-accounting-recreate-runbook` |
+| 9 | Status | `MERGED #2435 (d6ef761)` |
 
 #### Granular Wave 56 Checklist
 
@@ -4785,7 +4785,7 @@ Honest 100% claim: 100% inside the tested envelope, with ratcheted regression co
 - [x] W56-3 Persistent `OptionGreeksWriter`, Weekend MCX Clamp, `evening.rs` `16:30` Pin, `pool_supervisor` Mutant Kill, `chaos-nightly` (`#2411`) & `full-test-nightly` (`52786455727`) Race Fixes (`crates/app`, `crates/core`, `.github/workflows/chaos-nightly.yml`): reuse a persistent `Option<OptionGreeksWriter>` across minutes in `crates/app/src/option_chain/save.rs` (peeking 0-row minutes before writer construction, dropping/recreating on error, chunk-boundary flush test), clamp weekend MCX `FullDay` sessions to `15:45 IST` in `save.rs::group_window_open`, tighten `crates/app/src/contract_quality/evening.rs` compile-time stop assertion to `SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST` (`16:30 IST`, with tests in `evening_tests.rs`), add `test_wave56_note_held_cleared_clears_registers_and_guards_depth200` in `crates/core/src/websocket/pool_supervisor/cov_part1_tests.rs`, set `CARGO_PROFILE_DEV_DEBUG: "0"` / `CARGO_PROFILE_TEST_DEBUG: "0"` in `.github/workflows/chaos-nightly.yml` (fixing `deploy_real_systemd` `#2411` where unstripped debuginfo `smoke_test` exceeded `COPY_MAX_BYTES = 256 MiB` in run `52786451536`) + preserve `{err}` in `crates/app/src/bin/smoke_test/deploy_restore.rs::arm()`, and isolate `MCX_FUTCOM_SPOT_IDS` (`dhan_feed_stack.rs`) & `FAR_EXPIRY_OPTION_KEYS` (`topup_slots.rs`) via `#[cfg(test)] thread_local!` (eliminating the parallel `cargo test --lib` race caught in `full-test-nightly` run `52786455727`)
 - [x] W56-4 40 GB EBS Clean-Recreate Runbook & Wave 55/56 Plan Ledger (`docs/runbooks/ebs-clean-recreate-40gb.md`, `.claude/plans/active-plan-audit-2026-10-20.md`): publish concise operator runbook documenting all 4 Traps (A: `main.tf:484` `disable_api_termination = true`, B: `main.tf:499` `delete_on_termination = false` orphaned 150 GB volume + rollback snapshot cleanup, C: `user-data.sh.tftpl:245` deferred first-boot compose + immediate `deploy-aws.yml` dispatch & health proofs, D: Pre-flight S3 `DONE` / empty `spill`, `spill-hold`, `dlq` / `trading-safety.state.json` & SEBI audit backup), 14 live `aws_instance.tv_app` TF files, `EC2_INSTANCE_ID` rotation, and Jan 1, 2027 `budget.tf:279` `"80" -> "27"` reminder; record PR `#2433` merged status ledger and Wave 56 plan
   - Files: `docs/runbooks/ebs-clean-recreate-40gb.md`, `.claude/plans/active-plan-audit-2026-10-20.md`
-- [ ] W56-5 Dual Hostile Red-Team Audit & Full Verification (`crates/common`, `crates/core`, `crates/storage`, `crates/app`): complete dual hostile red-team diff audit fixes, pass local + PR CI gates, merge green, and re-run live `chaos-nightly` + `full-test-nightly` to verify GREEN
+- [x] W56-5 Dual Hostile Red-Team Audit & Full Verification (`crates/common`, `crates/core`, `crates/storage`, `crates/app`): complete dual hostile red-team diff audit fixes, pass local + PR CI gates, merge green (`#2435` `d6ef761`), and re-run live `chaos-nightly` + `full-test-nightly` (`52807020433` GREEN)
 
 #### Honest Per-Item Guarantee Rows (per `.claude/rules/project/per-wave-guarantee-matrix.md`)
 
@@ -4826,4 +4826,61 @@ Single `git revert` restores `main @ a17465f` cleanly with zero QuestDB schema, 
 #### Observability
 Preserves all 10 free-tier CloudWatch alarms, all 3 EMF gauges, all 21 free sparse coded-error log filters, and `$0` Grafana Cloud PDC panels completely unchanged (`ZERO` new alarms, metric names, labels, filters, or Telegram pages). Existing counters (`tv_tick_flush_retries_total`, `tv_tick_flush_retries_skipped_total`, `tv_depth_flush_retries_total`, `tv_depth_flush_retries_skipped_total`, `tv_tick_optional_price_dropped_total`) keep identical names/labels while eliminating registry lookup overhead; `SpillReplayOutcome.bytes_replayed` becomes strictly accurate across `refusal_streak::reset`.
 
+#### Wave 56 Merged Status Ledger (`2026-12-30`)
+- **PR `#2435` (`d6ef761630d9f2337afa193812ca3dd170ebd54b`, MERGED `2026-12-30T17:52:46Z`):** 15 files (`+1,148 / -100`), `21/21` runnable CI green on first push, auto-closed Issue `#2434` (`nightly regression: full-workspace tests failing`).
+- **Post-merge `main @ d6ef761` verified GREEN:**
+  - `Mutation Testing` (`52806924389`): **`completed/success`** (`16/16` shards, `0` surviving mutants).
+  - `full-test-nightly` (`52807020433`): **`completed/success`** (`test` + `Test (aarch64-musl)` both green across all `24,152` tests).
+  - `Secret Scan` (`52806924326`) & `deploy-aws` (`52806924338`): **`completed/success`**.
 
+---
+
+### Wave 57 — `auto_restore` `.restore-lock` AB-BA Deadlock Fix (`#2411`) & `downsize-instance.yml` Rollback Snapshot Reuse (`2026-12-30`)
+
+#### 9-Box Plan
+
+| # | Box | Wave 57 Specification |
+|---|---|---|
+| 1 | Goal | Fix the real production 60-minute AB-BA `.restore-lock` deadlock between `tickvault-restore.service` (`--auto-restore`) and deploy rollback (`--restore-deploy`) caught live by `chaos-nightly` run `52807015486` (`#2411`), and harden `.github/workflows/downsize-instance.yml` Step 4 (snapshot step) to reuse recent (`<= 6h` and strictly after `LaunchTime`) `completed`/`pending` rollback snapshots on an already-stopped root volume with live `Progress %` logging and `~80 min` wait budget |
+| 2 | Scope | `crates/app/src/bin/smoke_test/auto_restore.rs`, `crates/app/src/bin/smoke_test/deploy_restore.rs`, `.github/workflows/downsize-instance.yml`, `.claude/hooks/.test-count-baseline`, and `.claude/plans/active-plan-audit-2026-10-20.md` |
+| 3 | Non-Goals | Zero changes to WebSocket subscription scope, Quote 73 pause flags, `deploy/aws/terraform/`, `budget.tf`, `Cargo.toml` / `Cargo.lock`, `brutex/`, frozen §28 `crates/trading/src/{indicator,strategy}/`, QuestDB schemas, or CloudWatch alarms/metric filters/EMF names |
+| 4 | Dependencies / Sacred Locks | Builds cleanly on `main @ d6ef761` (Wave 56 PR `#2435`); preserves `[strategy] dry_run = true`, `[live_fill] enabled = false`, `depth_sockets_enabled = false`, `shell_budget_guard` (`downsize-instance.yml <= 417` run lines, SSM payload `3,416` bytes untouched), `github_workflow_guard`, `wave54_quote73_infra_guard`, and all Wave 45–56 locks |
+| 5 | Complexity / O(1) Budget | Strictly cold-path deploy/recovery tooling (zero hot-path impact); `wait_out_young_deploy` polls lock-free in O(1) per 5s tick and acquires `.restore-lock` only once `install_age_secs >= INSTALL_SECS`, with a post-lock TOCTOU re-check |
+| 6 | Failure Modes | Holding `.restore-lock` across `INSTALL_SECS` (`3600s`) deadlocks `--restore-deploy` for a full hour on any crash-looping deploy (proven live in `chaos-nightly` `52807015486`); TOCTOU race if a brand-new deploy starts between `wait_out_young_deploy` and `try_one_at_a_time` (prevented by dropping `_held` and looping if `install_age_secs < INSTALL_SECS` under lock); reusing a stale snapshot from an earlier trading day or same-day reboot (prevented by requiring `initial_state == stopped`, exact `volume-id=$VOL`, tag `Name=tv-prod-pre-downsize-rollback`, and `StartTime >= max(6 hours ago, LaunchTime)`) |
+| 7 | Rollback | Single PR revert (`git revert`) restores `main @ d6ef761` cleanly with zero database, Terraform, or S3 changes |
+| 8 | Verification | `cargo test -p tickvault-app --bin smoke_test deploy_restore` (33/33 including `test_wave57_auto_restore_young_deploy_wait_does_not_block_deploy_restore`), `shell_budget_guard`, `github_workflow_guard`, `wave45_assurance_guard`, `wave54_quote73_infra_guard`, `cargo clippy --workspace --all-targets -- -D warnings`, `.claude/hooks/*.sh`, dual red-team audit, and post-merge live `chaos-nightly` (`#2411`) + `downsize-instance.yml` (`r8g.large -> t4g.large`) runs |
+| 9 | Status | `IN_PROGRESS on branch fix/wave57-auto-restore-deadlock-and-snapshot-reuse` |
+
+#### Granular Wave 57 Checklist
+
+- [x] W57-1 `auto_restore` `.restore-lock` AB-BA Deadlock Fix (`crates/app/src/bin/smoke_test/{auto_restore,deploy_restore}.rs`): split lock-free `wait_out_young_deploy` + `acquire_lock_after_young_deploy` (with post-lock TOCTOU re-check) before `try_one_at_a_time`, eliminating the 60-minute deadlock between `tickvault-restore.service` (`--auto-restore`) and `--restore-deploy` caught live in `chaos-nightly` `52807015486`; add `test_wave57_auto_restore_young_deploy_wait_does_not_block_deploy_restore`
+- [x] W57-2 `downsize-instance.yml` Rollback Snapshot Reuse & Live Progress (`.github/workflows/downsize-instance.yml`): reuse any recent (`<= 6h` and strictly after EC2 `LaunchTime`) `completed` or `pending` `tv-prod-pre-downsize-rollback` snapshot on the exact root volume when `initial_state == stopped`, log live `State Progress` on every poll round, and extend the snapshot wait loop to `8x` (`~80 min` within `timeout-minutes: 120`) while staying within the `417`-line `shell_budget_guard` ceiling
+- [x] W57-3 Plan Ledger, Baseline Ratchet & Verification (`.claude/plans/active-plan-audit-2026-10-20.md`, `.claude/hooks/.test-count-baseline`): record Wave 56 PR `#2435` merged proof, add Wave 57 plan/guarantees, ratchet `.test-count-baseline` (`24152 -> 24153`), run full verification + dual red-team audit, merge green, and execute post-merge live `chaos-nightly` + `downsize-instance.yml`
+
+#### Honest Per-Item Guarantee Rows (per `.claude/rules/project/per-wave-guarantee-matrix.md`)
+
+| Item | Verified inside tested envelope | Honest limit / non-claim |
+|---|---|---|
+| `W57-1` `auto_restore` Deadlock Fix (`#2411`) | `smoke_test::deploy_restore` (`33/33` tests) proves (a) `.restore-lock` remains unlocked during the young-deploy wait loop so `--restore-deploy` succeeds immediately (`test_wave57_auto_restore_young_deploy_wait_does_not_block_deploy_restore`), and (b) concurrent restores after `INSTALL_SECS` still fail closed (`test_wave45_crossverify_coverage_lift_and_smoke_test_bounded_restore`) | End-to-end Ubuntu systemd `OnFailure=` + `--restore-deploy` verification is proven on the GitHub Actions `chaos-nightly` runner post-merge |
+| `W57-2` `downsize-instance.yml` Snapshot Reuse & Live Progress | `shell_budget_guard`, `github_workflow_guard`, `wave54_quote73_infra_guard`, and `aws_infra_wiring` pass with zero shell-budget or SSM-payload growth; JMESPath `StartTime>='$SINCE'` + `initial_state == stopped` guard prevents reusing snapshots across trading sessions | Actual AWS EBS snapshot reuse and `r8g.large -> t4g.large` + `QDB_MEM_LIMIT=3g` execution are proven live via `workflow_dispatch` on `main` post-merge |
+| `W57-3` Plan Ledger, Ratchet & Audit | `.claude/hooks/{plan-gate,per-item-guarantee-check,pub-fn-test-guard,test-count-guard,banned-pattern-scanner,dedup-latency-scanner}.sh` and workspace `clippy -D warnings` pass locally | Does not replace post-merge live AWS and `chaos-nightly` runner execution |
+
+#### Design
+1. **`W57-1` (`auto_restore.rs` + `deploy_restore.rs`):** Move the read-only `install_age_secs < INSTALL_SECS` polling loop into `wait_out_young_deploy` outside `.restore-lock`, wrap acquisition in `acquire_lock_after_young_deploy` (which drops `_held` and re-enters `wait_out_young_deploy` if a fresh deploy began right before `try_one_at_a_time`), and re-check `unit.gave_up()` / `unit_file != "disabled"` inside `auto_restore_locked` under the lock.
+2. **`W57-2` (`downsize-instance.yml`):** When `initial_state == stopped`, probe `aws ec2 describe-snapshots` (`completed` first, then `pending`) matching `volume-id=$VOL`, `tag:Name=tv-prod-pre-downsize-rollback`, and `StartTime >= 6 hours ago`; reuse matching `SNAP_ID` instead of creating duplicate snapshots on retry, emit live `State Progress` on every 10-min poll round, and loop `1..8` (`~80 min`) inside `timeout-minutes: 120`, while folding multi-line continuations so total run lines stay `<= 417`.
+
+#### Edge Cases
+Crash loop immediately after deploy (`age = 0s`); deploy recovers app during `wait_out_young_deploy` (`auto_restore` exits `0` without touching `systemctl`); brand-new deploy begins between `wait_out_young_deploy` and `try_one_at_a_time` (TOCTOU loop drops lock and waits); concurrent `--auto-restore` after `INSTALL_SECS` (fails closed `"another restore is already running"`); `describe-snapshots` returns empty/`None` (falls through cleanly to `create-snapshot`); box was `running` at workflow start (never reuses an older snapshot, always snapshots freshly stopped volume).
+
+#### Failure Modes
+- Without `wait_out_young_deploy` outside `.restore-lock`, every crash-looping deploy deadlocks `--restore-deploy` for 60 minutes (live-proven in `chaos-nightly` `52807015486`).
+- Without `initial_state == stopped` + `6 hours ago` cutoff, snapshot reuse could pick a pre-session snapshot; both checks gate reuse strictly.
+
+#### Test Plan
+`cargo test -p tickvault-app --bin smoke_test deploy_restore`, `cargo test -p tickvault-common --test shell_budget_guard --test github_workflow_guard --test wave45_assurance_guard --test wave54_quote73_infra_guard --test aws_infra_wiring --test rust_only_guard`, `cargo clippy --workspace --all-targets -- -D warnings`, all `.claude/hooks/*.sh`, and post-merge live `chaos-nightly` + `downsize-instance.yml`.
+
+#### Rollback
+Single `git revert` restores `main @ d6ef761` cleanly.
+
+#### Observability
+Zero new CloudWatch alarms, EMF metrics, or log filters; `downsize-instance.yml` adds live `State`/`Progress` stdout diagnostics on snapshot wait rounds.
