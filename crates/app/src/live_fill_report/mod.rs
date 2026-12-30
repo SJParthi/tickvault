@@ -274,8 +274,8 @@ pub const fn in_session(sod: u32) -> bool {
 }
 
 /// Whether a whole attempt started at `sod` stays out of the session
-/// (`09:00–15:45` IST) and clear of the scheduled stop window (`00:30–00:50`
-/// IST under Quote 71, plus `STOP_MARGIN_SECS` before it on both the current
+/// (`09:00–15:45` IST) and clear of the scheduled stop window (`16:25–16:45`
+/// IST under Quote 73, plus `STOP_MARGIN_SECS` before it on both the current
 /// wall-clock day and the session-extended `24:30` IST boundary). Pure, O(1).
 #[must_use]
 pub const fn attempt_fits_outside_session(sod: u32) -> bool {
@@ -444,17 +444,18 @@ pub fn lookback_days(today: NaiveDate, is_trading: impl Fn(NaiveDate) -> bool) -
 
 /// Seconds the loop sleeps before it looks again TODAY, when a run is still
 /// owed (today unreported, or a leftover or old day deferred) and the loop
-/// landed inside the scheduled stop dead zone (`!attempt_fits_outside_session`
-/// before `SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST`, i.e., `00:22–00:50` IST
-/// under Quote 71): it wakes at the window's end (`00:50` IST), where a whole
-/// attempt fits (LF-7 review round 3, finding 3). `None` sleeps to the next
-/// IST day as before. Pure, O(1).
+/// landed inside the scheduled stop dead zone (`16:17–16:45` IST under Quote
+/// 73, where a bounded run plus `STOP_MARGIN_SECS` would overlap
+/// `SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST..SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST`):
+/// it wakes at the window's end (`16:45` IST), where a whole attempt fits
+/// (LF-7 review round 3, finding 3). `None` during the NSE session or outside
+/// the stop dead zone (sleeps to the next IST day as before). Pure, O(1).
 #[must_use]
 pub const fn wake_after_stop_window(now_sod: u32, run_owed: bool) -> Option<u64> {
-    if run_owed
-        && !attempt_fits_outside_session(now_sod)
-        && now_sod < SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST
-    {
+    let first_blocked = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST
+        .saturating_sub(REPORT_ATTEMPT_TIMEOUT_SECS as u32)
+        .saturating_sub(STOP_MARGIN_SECS as u32);
+    if run_owed && now_sod >= first_blocked && now_sod < SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST {
         Some((SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST - now_sod) as u64)
     } else {
         None
@@ -1803,25 +1804,30 @@ mod tests {
         assert_eq!(today_step(late, None), Some((2, 0, true)));
         // ... only once.
         assert_eq!(today_step(late + 400, Some(2)), None);
-        // Under Quote 71 (00:35 D+1 IST stop), 16:20 and 23:55 both fit before
-        // the 00:30 stop window opens.
-        assert_eq!(today_step(16 * 3_600 + 20 * 60, None), Some((2, 0, true)));
+        // Under Quote 73 (16:30 IST stop, 16:25–16:45 stop window), 16:20 falls
+        // inside the 16:17–16:45 stop dead zone and is refused, while post-stop
+        // evening starts (16:45, 23:55) still fit.
+        assert_eq!(today_step(16 * 3_600 + 20 * 60, None), None);
+        assert_eq!(
+            today_step(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST, None),
+            Some((2, 0, true))
+        );
         assert_eq!(today_step(23 * 3_600 + 55 * 60, None), Some((2, 0, true)));
         // Done attempts never re-run as a late attempt.
         assert_eq!(today_step(late, Some(0)), None);
     }
 
-    /// LF-7 review round 3, finding 3 (updated Quote 71): a start (or an end)
-    /// in the 00:22–00:50 stop dead zone with a leftover deferred wakes at the
-    /// stop window's end (00:50 IST), where leftovers_allowed lets it run;
-    /// nothing owed, inside the session, or after the window sleeps to the
+    /// LF-7 review round 3, finding 3 (updated Quote 73): a start (or an end)
+    /// in the 16:17–16:45 stop dead zone with a leftover deferred wakes at the
+    /// stop window's end (16:45 IST), where leftovers_allowed lets it run;
+    /// nothing owed, inside the session, or outside the dead zone sleeps to the
     /// next day.
     #[test]
     fn test_wake_after_stop_window_plans_a_run_at_the_window_end() {
         let end = SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST;
         for sod in [
-            22 * 60,
-            25 * 60,
+            16 * 3_600 + 17 * 60,
+            16 * 3_600 + 20 * 60,
             SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
             end - 1,
         ] {
@@ -1829,15 +1835,20 @@ mod tests {
             assert!(!leftovers_allowed(sod), "{sod}");
             let wait = wake_after_stop_window(sod, true).expect("woken today");
             assert_eq!(u64::from(sod) + wait, u64::from(end), "{sod}");
-            // At the wake (00:50 IST): a whole run fits, so leftovers run.
+            // At the wake (16:45 IST): a whole run fits, so leftovers run.
             let at = sod + u32::try_from(wait).unwrap();
             assert!(leftovers_allowed(at), "{sod}");
             assert_eq!(wake_after_stop_window(sod, false), None, "{sod}");
         }
-        // Outside the dead zone (before 00:22, inside session, at/after 00:50):
+        // Outside the dead zone (before 16:17, inside session, at/after 16:45):
         // no stop-window wake needed.
         assert_eq!(wake_after_stop_window(0, true), None);
         assert_eq!(wake_after_stop_window(10 * 3_600, true), None);
+        assert_eq!(
+            wake_after_stop_window(TICK_PERSIST_END_SECS_OF_DAY_IST - 1, true),
+            None
+        );
+        assert_eq!(wake_after_stop_window(16 * 3_600 + 17 * 60 - 1, true), None);
         assert_eq!(wake_after_stop_window(end, true), None);
         assert_eq!(wake_after_stop_window(end + 600, true), None);
         // The spawn loop wakes there and re-enters instead of sleeping to the
@@ -1894,32 +1905,43 @@ mod tests {
         assert!(copy_old.contains("OLD_DAY_COPIES_PER_PASS"));
     }
 
-    /// Review findings 6, 9, 12 (updated Quote 71): a leftover starts only
+    /// Review findings 6, 9, 12 (updated Quote 73): a leftover starts only
     /// when its whole bounded run stays outside 09:00–15:45 and clear of the
-    /// 00:30–00:50 IST stop window.
+    /// 16:25–16:45 IST stop window.
     #[test]
     fn test_leftovers_allowed_attempt_fits_outside_session_refuses_0856_session_and_0022() {
         let t = |h: u32, m: u32| h * 3_600 + m * 60;
         assert!(leftovers_allowed(t(0, 0)), "00:00 finishes by 00:07");
         assert!(
-            !leftovers_allowed(t(0, 22)),
-            "00:22 + 7m + 1m hits the 00:30 stop window"
+            leftovers_allowed(t(0, 22)),
+            "00:22 clear of Quote 73 16:25 stop window"
         );
         assert!(
-            !leftovers_allowed(t(0, 30)),
-            "inside the 00:30-00:50 stop window"
+            leftovers_allowed(t(0, 30)),
+            "00:30 clear of Quote 73 16:25 stop window"
         );
-        assert!(leftovers_allowed(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST));
         assert!(leftovers_allowed(t(8, 50)));
         assert!(!leftovers_allowed(t(8, 56)), "would run into 09:00");
         assert!(!leftovers_allowed(t(10, 0)), "in session");
         assert!(!leftovers_allowed(t(15, 39)), "in session");
         assert!(leftovers_allowed(t(15, 50)));
         assert!(leftovers_allowed(t(16, 10)));
-        assert!(leftovers_allowed(t(16, 22)), "regular MCX Choice B evening");
+        assert!(
+            !leftovers_allowed(t(16, 17)),
+            "16:17 + 7m + 1m hits the 16:25 stop window"
+        );
+        assert!(
+            !leftovers_allowed(t(16, 22)),
+            "16:22 + 7m + 1m runs into the 16:25-16:45 stop window"
+        );
+        assert!(
+            !leftovers_allowed(t(16, 30)),
+            "inside the 16:25-16:45 stop window"
+        );
+        assert!(leftovers_allowed(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST));
         assert!(
             leftovers_allowed(t(23, 55)),
-            "ends 00:02, before 00:30 stop"
+            "ends 00:02, before 24:30 session-extended stop"
         );
         for sod in (0..86_400).step_by(60) {
             if leftovers_allowed(sod) {

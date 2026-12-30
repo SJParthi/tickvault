@@ -217,14 +217,25 @@ fn test_boot_heartbeat_window_hands_over_to_market_hours_window() {
         "regression pin: the boot-heartbeat close must NOT regress to 09:10 \
          IST (cron(40 3)) — that re-opens the 09:10-09:20 IST blind hole."
     );
-    assert!(
-        boot_close.contains("state = \"ENABLED\""),
-        "the boot-heartbeat close rule must pin state = \"ENABLED\" — with the \
-         attribute absent the AWS provider stops MANAGING rule state (the #1404 \
-         lesson), and a once-disabled close rule leaves the breaching-on-missing \
-         alarm's actions armed past 09:20 → the intentional 16:30 IST stop \
-         false-pages nightly."
-    );
+    if !boot.contains("resource \"aws_cloudwatch_metric_alarm\" \"boot_heartbeat_missing\"") {
+        // Quote 73 (2026-12-30, 10-alarm Free Tier): boot_heartbeat_missing is
+        // retired and its open/close gate schedules are DISABLED so the Lambda
+        // is not invoked needlessly; market-hours liveness open stays 09:20 IST.
+        assert!(
+            boot_open.contains("state = \"DISABLED\"")
+                && boot_close.contains("state = \"DISABLED\""),
+            "with boot_heartbeat_missing retired under Quote 73, both boot gate rules must be DISABLED"
+        );
+    } else {
+        assert!(
+            boot_close.contains("state = \"ENABLED\""),
+            "the boot-heartbeat close rule must pin state = \"ENABLED\" — with the \
+             attribute absent the AWS provider stops MANAGING rule state (the #1404 \
+             lesson), and a once-disabled close rule leaves the breaching-on-missing \
+             alarm's actions armed past 09:20 → the intentional 16:30 IST stop \
+             false-pages nightly."
+        );
+    }
     assert!(
         market_open.contains("schedule_expression = \"cron(50 3 ? * MON-FRI *)\""),
         "market-hours liveness OPEN must stay 09:20 IST (schedule_expression = \
@@ -237,6 +248,13 @@ fn test_boot_heartbeat_window_hands_over_to_market_hours_window() {
 #[test]
 fn test_boot_heartbeat_alarm_contract_unchanged() {
     let tf = read("deploy/aws/terraform/boot-heartbeat-alarm.tf");
+    if !tf.contains("resource \"aws_cloudwatch_metric_alarm\" \"boot_heartbeat_missing\"") {
+        assert!(
+            tf.contains("Quote 73"),
+            "boot_heartbeat_missing is gone from boot-heartbeat-alarm.tf without a Quote 73 tombstone"
+        );
+        return;
+    }
     let block = tf_resource_block(&tf, "aws_cloudwatch_metric_alarm", "boot_heartbeat_missing");
 
     assert!(

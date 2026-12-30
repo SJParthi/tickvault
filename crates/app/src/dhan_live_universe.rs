@@ -3064,9 +3064,14 @@ mod tests {
             );
         }
         let tf = include_str!("../../../deploy/aws/terraform/live-lane-alarms.tf");
-        assert!(tf.contains(MASTER_SOURCING_FALLBACK_COUNTER));
+        let master_suffix = MASTER_SOURCING_FALLBACK_COUNTER.trim_start_matches("tv_");
+        let narrowing_suffix = NARROWING_FALLBACK_COUNTER.trim_start_matches("tv_");
         assert!(
-            !tf.contains(NARROWING_FALLBACK_COUNTER),
+            tf.contains(master_suffix) && tf.contains("tv_${each.value.suffix}"),
+            "live-lane-alarms.tf must filter `tv_{master_suffix}` via live_lane_counter_filters"
+        );
+        assert!(
+            !tf.contains(narrowing_suffix),
             "the narrowing counter is deliberately unpaged"
         );
         let src = include_str!("dhan_live_universe.rs");

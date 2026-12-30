@@ -232,9 +232,9 @@ fn questdb_memory_cap_matches_the_locked_host_size() {
     let downsize = read(".github/workflows/downsize-instance.yml");
 
     assert!(
-        compose.contains("QDB_MEM_LIMIT:-6g"),
-        "the compose default is no longer 6g — on the 16 GiB r8g.large (Quotes 32/33, \
-         2026-10-21) that is the \
+        compose.contains("QDB_MEM_LIMIT:-3g"),
+        "the compose default is no longer 3g — on the 8 GiB t4g.large (Quote 73 PR 2, \
+         2026-12-30) that is the \
          value a box with no .env override must land on"
     );
 
@@ -253,12 +253,12 @@ fn questdb_memory_cap_matches_the_locked_host_size() {
             }
             assert_eq!(
                 value,
-                "6g",
+                "3g",
                 "downsize-instance.yml:{} writes QDB_MEM_LIMIT={} to the on-box \
-                 .env, but the host is 16 GiB and compose defaults to 6g.\n\n\
+                 .env, but the host is 8 GiB and compose defaults to 3g.\n\n\
                  That override WINS over the compose default, so this one line \
-                 caps the database at a fraction of the machine — silently, \
-                 with no error anywhere. This workflow targets r8g.large; the \
+                 caps the database at the wrong fraction of the machine — silently, \
+                 with no error anywhere. This workflow targets t4g.large (Quote 73); the \
                  value must match the host it now flips to.",
                 idx + 1,
                 value

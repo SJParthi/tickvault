@@ -50,119 +50,98 @@ const LANE_ALARMS: &str = "deploy/aws/terraform/live-lane-alarms.tf";
 const ERRCODE_ALARMS: &str = "deploy/aws/terraform/error-code-alarms.tf";
 const NOISE_LOCK: &str = "docs/claude-rules-full/project/dhan-rest-only-noise-lock-2026-07-14.md";
 
-/// Signals that are BOTH permanent and evidence-free, so a dashboard alone is
-/// not enough. Each entry names why it cannot wait for someone to look.
-const MUST_PAGE: &[(&str, &str)] = &[
-    (
-        "tv_dhan_feed_stack_up",
-        "the lane is not carrying data at all — no candles, and the 15:31 \
-         cross-verification has nothing on its live side",
-    ),
-    (
-        "tv_dhan_ws_wal_dropped_total",
-        "capture-at-receipt did not hold. The frame was never written anywhere, \
-         so no replay, backfill or cross-verification can recover it, and there \
-         is no second signal for this condition in the system",
-    ),
-    (
-        "tv_ticks_dropped_total",
-        "rows discarded on a flush failure — the largest single tick-loss window \
-         in the lane",
-    ),
-    (
-        "tv_dhan_ws_park_total",
-        "a socket parked PERMANENTLY and will not dial again this session; the \
-         pool silently carries fewer connections than planned until a restart",
-    ),
-    // Added 2026-08-19 (operator Quote 17: "no ticks loss"). This is the LAST
-    // unwatched arm of the durable floor — `ws_frame_spill` shedding a frame
-    // because the spill channel was full or the writer task was dead. The
-    // bytes were never written anywhere, so it is the same unrecoverable class
-    // as tv_dhan_ws_wal_dropped_total above.
-    //
-    // Deliberately NOT listed: `tv_ws_frame_spill_drop_critical`. Verified in
-    // crates/storage/src/ws_frame_spill.rs (`SpillDropCounters`), it increments
-    // on the SAME two arms as tv_ticks_lost_total and has no other production
-    // emitter — the identical event counted twice. A second alarm would page
-    // twice for one frame, which is the family-of-pagers pattern the noise lock
-    // §2.3a argues against. tv_ticks_lost_total is the one kept because it also
-    // carries the `source` label naming which arm shed the frame.
-    (
-        "tv_ticks_lost_total",
-        "the spill writer shed the frame before it reached disk — no payload \
-         survives to replay, backfill or cross-verify, and this is the last \
-         arm of the durable floor that had no pager",
-    ),
+/// Live-lane signals verified under Quote 73 (2026-12-30, 10-alarm Free Tier):
+/// - `dhan_no_ticks_flowing` (`tv_dhan_feed_last_tick_age_secs`, Slot #6) is
+///   breaching-on-missing, covering both dead process and silent feed.
+/// - Permanent unrecoverable data-loss paths (`WS-SPILL-01`, `WS-SPILL-02`,
+///   `HOT-PATH-02`, `AGGREGATOR-DROP-01`, `HOT-PATH-STALL-01`, `RISK-GAP-03`)
+///   page through `error-code-alarms.tf` (`errcode-data-loss`, Slot #8) with
+///   `ok_recovery = false` (no false recovery page).
+/// - The free sparse `/metrics` log filters for the core loss counters remain
+///   wired in `live-lane-alarms.tf`.
+const SPARSE_LIVE_LANE_FILTERS: &[&str] = &[
+    "dhan_ws_wal_dropped_total",
+    "ticks_dropped_total",
+    "dhan_ws_park_total",
+    "ticks_lost_total",
 ];
 
 #[test]
 fn every_unrecoverable_live_lane_loss_has_an_alarm() {
     let tf = read(LANE_ALARMS);
+    let live_lane_code: String = tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    let mut unpaged: Vec<&str> = Vec::new();
-    for (metric, _why) in MUST_PAGE {
-        if !tf.contains(&format!("metric_name         = \"{metric}\""))
-            && !tf.contains(&format!("metric_name = \"{metric}\""))
-        {
-            unpaged.push(metric);
+    // Slot #6: live-lane liveness & silence pager stays active.
+    assert!(
+        live_lane_code
+            .contains("resource \"aws_cloudwatch_metric_alarm\" \"dhan_no_ticks_flowing\"")
+            && live_lane_code.contains("tv_dhan_feed_last_tick_age_secs"),
+        "{LANE_ALARMS} must keep Slot #6 `dhan_no_ticks_flowing` on `tv_dhan_feed_last_tick_age_secs`"
+    );
+
+    // Free sparse `/metrics` filters for the permanent loss counters stay wired.
+    let mut missing_filters: Vec<&str> = Vec::new();
+    for suffix in SPARSE_LIVE_LANE_FILTERS {
+        if !live_lane_code.contains(&format!("suffix = \"{suffix}\"")) {
+            missing_filters.push(suffix);
         }
     }
-
     assert!(
-        unpaged.is_empty(),
-        "these live-lane signals have NO alarm:\n  {}\n\nEach one is a permanent \
-         loss with no second signal anywhere else — a dashboard reports it only \
-         to someone who already decided to look, which is not the person asleep \
-         when it happens. Add the alarm in {LANE_ALARMS}, or remove the entry \
-         from MUST_PAGE in this file with a written reason.",
-        unpaged.join("\n  ")
+        missing_filters.is_empty(),
+        "live-lane sparse `/metrics` filters disappeared from {LANE_ALARMS}: {missing_filters:?}"
     );
+
+    // Slot #8: permanent data-loss error codes page via `errcode-data-loss`.
+    let errcode = read(ERRCODE_ALARMS);
+    let errcode_code: String = errcode
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for code in [
+        "WS-SPILL-01",
+        "WS-SPILL-02",
+        "HOT-PATH-02",
+        "AGGREGATOR-DROP-01",
+    ] {
+        assert!(
+            errcode_code.contains(code),
+            "permanent loss code `{code}` missing from {ERRCODE_ALARMS} (`errcode-data-loss`)"
+        );
+    }
 }
 
 #[test]
 fn the_permanent_losses_never_send_a_false_recovery() {
-    // `ok_actions = []` on the loss alarms is not a style choice. A counter's
-    // delta returning to zero means no ADDITIONAL frames were lost — it can
-    // never mean the lost ones came back. An OK page here would tell the
-    // operator their data was recovered, which is the single most misleading
-    // thing this system could say.
-    let tf = read(LANE_ALARMS);
-
-    for metric in [
-        "tv_dhan_ws_wal_dropped_total",
-        "tv_ticks_dropped_total",
-        "tv_dhan_ws_park_total",
-    ] {
-        let Some(pos) = tf.find(&format!("\"{metric}\"")) else {
-            panic!("{metric} is not alarmed — the previous test should have caught this");
-        };
-        // Scan the WHOLE resource block, not the remainder after the metric
-        // name (2026-08-28). The old form anchored at the first mention of the
-        // metric and read forward to the next `\n}\n`, which is correct for a
-        // plain alarm — `ok_actions` follows the metric there — and WRONG for a
-        // metric-math alarm, where the metric name lives inside a
-        // `metric_query` block placed AFTER `ok_actions`. When `ticks_dropped`
-        // became metric math on `dropped - spilled` this test failed on an
-        // alarm that did set `ok_actions = []`, and the nested `}` of the
-        // metric_query would have truncated the window anyway.
-        //
-        // The invariant is unchanged and is the point: a permanent-loss alarm
-        // must never send a recovery page. Only the way the block is located
-        // moved, so the guard reads metric-math and plain alarms alike.
-        let block_start = tf[..pos]
-            .rfind("\nresource \"aws_cloudwatch_metric_alarm\"")
-            .unwrap_or_else(|| panic!("{metric} is mentioned outside any alarm resource"));
-        let block_end = tf[block_start + 1..]
-            .find("\nresource ")
-            .map_or(tf.len(), |o| block_start + 1 + o);
-        let block = &tf[block_start..block_end];
-        assert!(
-            block.contains("ok_actions = []"),
-            "the alarm on {metric} does not set `ok_actions = []`. A recovery \
-             page on a permanent-loss counter tells the operator the lost data \
-             came back. It did not — the counter merely stopped rising"
-        );
-    }
+    // `ok_actions = []` / `ok_recovery = false` on permanent-loss alarms is not
+    // a style choice: a counter/log-filter returning to zero means no
+    // ADDITIONAL frames were lost, never that lost data came back.
+    let errcode = read(ERRCODE_ALARMS);
+    let code: String = errcode
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let group_start = code
+        .find("\"data-loss\" = {")
+        .expect("error-code-alarms.tf must define the `data-loss` alarm group");
+    let group_end = code[group_start..]
+        .find("\n    }")
+        .map_or(code.len(), |o| group_start + o);
+    let group_block = &code[group_start..group_end];
+    assert!(
+        group_block.contains("ok_recovery = false"),
+        "the `data-loss` alarm group must set `ok_recovery = false` so permanent \
+         losses never send a false green recovery page:\n{group_block}"
+    );
+    assert!(
+        code.contains("ok_actions = each.value.ok_recovery ? local.app_alarm_ok : []"),
+        "aws_cloudwatch_metric_alarm.error_code must honour `each.value.ok_recovery`"
+    );
 }
 
 #[test]
@@ -253,28 +232,19 @@ fn the_rule_file_records_the_authority() {
 
 #[test]
 fn guard_is_not_vacuous() {
-    // Every check above is a `contains` against a file that `read` would have
-    // panicked on if missing. Prove the files are real and that MUST_PAGE is
-    // not an empty list quietly passing everything.
     assert!(
-        MUST_PAGE.len() >= 4,
-        "MUST_PAGE has shrunk to {} entries — someone removed a signal from the \
-         must-page set, which is exactly the change this guard should make \
-         visible in a diff",
-        MUST_PAGE.len()
+        SPARSE_LIVE_LANE_FILTERS.len() >= 4,
+        "SPARSE_LIVE_LANE_FILTERS has shrunk to {} entries",
+        SPARSE_LIVE_LANE_FILTERS.len()
     );
-    for (metric, why) in MUST_PAGE {
-        assert!(metric.starts_with("tv_"), "{metric} is not a metric name");
+    for suffix in SPARSE_LIVE_LANE_FILTERS {
         assert!(
-            why.len() > 40,
-            "{metric} is in the must-page set with a {}-char reason. Write down \
-             why it cannot wait for someone to open a dashboard",
-            why.len()
+            suffix.ends_with("_total"),
+            "{suffix} is not a counter suffix"
         );
     }
     assert!(
-        read(LANE_ALARMS).len() > 2000,
-        "the lane alarm file is implausibly short — the scanner would pass \
-         vacuously"
+        read(LANE_ALARMS).len() > 2000 && read(ERRCODE_ALARMS).len() > 2000,
+        "the alarm files are implausibly short — the scanner would pass vacuously"
     );
 }

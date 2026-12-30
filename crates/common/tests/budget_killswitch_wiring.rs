@@ -193,20 +193,31 @@ fn test_budget_100pct_notification_wires_kill_topic() {
 
 #[test]
 fn test_killswitch_has_self_error_alarm() {
-    // L2 VERIFY of the L7 layer itself: if the kill-switch Lambda errors,
-    // the budget cap is offline. Operator MUST be paged through the
-    // regular tv_alerts pipe.
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): the standalone
+    // `budget_killswitch_errors` alarm was retired to fit the 10-alarm cap;
+    // budget-cap liveness stays covered by `tv_hard_stop_guard_not_invoked`
+    // (Slot #9 in budget-guards.tf), and the kill-switch Lambda itself keeps
+    // publishing Severity::Critical to `tv_alerts`.
     let tf = read("deploy/aws/terraform/budget-killswitch-lambda.tf");
+    let live: String = tf
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        tf.contains("budget_killswitch_errors"),
-        "Z+ L2 VERIFY ratchet: kill-switch Lambda missing self-error \
-         CloudWatch alarm. If the Lambda itself errors, the budget cap is \
-         silently offline."
+        !live.contains("resource \"aws_cloudwatch_metric_alarm\" \"budget_killswitch_errors\""),
+        "budget_killswitch_errors must stay retired under Quote 73 (10-alarm Free Tier)"
     );
     assert!(
-        tf.contains("aws_sns_topic.tv_alerts.arn"),
-        "Z+ L2 VERIFY ratchet: kill-switch self-error alarm must route \
-         alarm_actions back through tv_alerts so the operator's Telegram \
-         pipe (PR #781) fires."
+        live.contains("aws_sns_topic.tv_alerts.arn"),
+        "Z+ L2 VERIFY ratchet: kill-switch Lambda must still route its alerts \
+         through tv_alerts so the operator's Telegram pipe fires."
+    );
+    let guards = read("deploy/aws/terraform/budget-guards.tf");
+    assert!(
+        guards.contains(
+            "resource \"aws_cloudwatch_metric_alarm\" \"tv_hard_stop_guard_not_invoked\""
+        ),
+        "budget-guards.tf must keep Slot #9 `tv_hard_stop_guard_not_invoked` alive"
     );
 }

@@ -10,25 +10,26 @@
 //!   NSE-holiday intentional-stop marker (fail-open). The same rule fires
 //!   again every 5 minutes until 09:15 IST ([`is_start_retry`]): a box still
 //!   down is started again, without a second page.
-//! * mode="daily_stop"   @ 00:35 IST Tue-Sat (19:05 UTC Mon-Fri) — the
-//!   scheduled stop (operator Quote 31, 2026-10-21; moved 16:30 -> 00:35 IST
-//!   on 2026-12-27 per Quote 71, MCX Choice B): stop the box unless a fresh
-//!   drain hold says the day's data is still going into the database.
-//! * mode="stop_check"   @ 00:50 IST Tue-Sat (19:20 UTC Mon-Fri) — verify the
-//!   00:35 stop worked; self-stop a box left running since before 00:35; never
-//!   touch a manual post-stop session.
+//! * mode="daily_stop"   @ 16:30 IST Mon-Fri (11:00 UTC) — the scheduled stop
+//!   (operator Quote 31, 2026-10-21; moved to 00:35 IST under Quote 71,
+//!   restored to 16:30 IST on 2026-12-30 per Quote 73, NSE-only sub-₹2,500/mo):
+//!   stop the box unless a fresh drain hold says the day's data is still going
+//!   into the database.
+//! * mode="stop_check"   @ 16:45 IST Mon-Fri (11:15 UTC) — verify the 16:30
+//!   stop worked; self-stop a box left running since before 16:30; never touch
+//!   a manual evening session.
 //! * mode="curfew_check" hourly — stop a forgotten out-of-hours box unless
 //!   a keep-alive override / launch grace applies (operator directive
 //!   2026-07-03: "manual human error is not acceptable").
-//! * mode="address_check" every 5 minutes, weekdays 08:31–00:26 IST — the
-//!   kept fixed address goes back on the server when Dhan does not take the
-//!   random one (`address_check`, owner Quote 68 step 3). Handled in
-//!   [`handle`], outside [`run_watchdog`]; it also runs after `muhurat_check`.
+//! * mode="address_check" every 5 minutes (disabled under Quote 73 while
+//!   `enable_eip = false`) — the kept fixed address goes back on the server
+//!   when Dhan does not take the random one (`address_check`, owner Quote 68
+//!   step 3). Handled in [`handle`], outside [`run_watchdog`]; it also runs
+//!   after `muhurat_check`.
 //!
 //! The three stop modes read the drain hold (`drain_hold`): a fresh hold
 //! skips the stop silently, and a hold that ended tonight turns the stop
-//! into a silent one. The hold is never honoured from 07:30 IST to 00:30 IST
-//! the next morning (wrapping across midnight IST).
+//! into a silent one. The hold is never honoured from 07:30 IST to 16:25 IST.
 //!
 //! Parity is the contract: same mode dispatch, same SNS Subject/Message
 //! strings (byte-identical), same result-dict shapes, same IST math
@@ -52,16 +53,16 @@ use crate::waste_check::sdk_err;
 /// The daily_start EventBridge rule fires at 03:00 UTC (= 08:30 IST, Mon-Fri).
 pub const START_TRIGGER_UTC_HOUR: u32 = 3;
 pub const START_TRIGGER_UTC_MINUTE: u32 = 0;
-/// The daily_stop EventBridge rule fires at 19:05 UTC (= 00:35 IST Tue-Sat,
-/// Mon-Fri UTC trading days).
+/// The daily_stop EventBridge rule fires at 11:00 UTC (= 16:30 IST, Mon-Fri).
 /// 2026-08-08 (operator Quote 14): moved from 11:00 UTC / 16:30 IST with the
 /// 9-hour window. 2026-10-22 (operator Quote 37, plan item 64): moved back to
 /// 11:00 UTC / 16:30 IST. 2026-12-27 (operator Quote 71, MCX Choice B): moved
-/// to 19:05 UTC / 00:35 IST Tue-Sat. KEEP IN LOCKSTEP with main.tf `daily_stop`
-/// schedule_expression and the app's
+/// to 19:05 UTC / 00:35 IST Tue-Sat. 2026-12-30 (operator Quote 73, NSE-only
+/// sub-₹2,500/mo): restored to 11:00 UTC / 16:30 IST Mon-Fri. KEEP IN LOCKSTEP
+/// with main.tf `daily_stop` schedule_expression and the app's
 /// `shutdown_class::SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST`.
-pub const STOP_TRIGGER_UTC_HOUR: u32 = 19;
-pub const STOP_TRIGGER_UTC_MINUTE: u32 = 5;
+pub const STOP_TRIGGER_UTC_HOUR: u32 = 11;
+pub const STOP_TRIGGER_UTC_MINUTE: u32 = 0;
 /// EC2 start -> running takes <1 min; anything launched more than this many
 /// minutes after the trigger means the scheduled start did NOT do it.
 pub const LATE_START_GRACE_MINUTES: i64 = 5;
@@ -76,8 +77,8 @@ pub const START_RETRY_INTERVAL_MINUTES: u32 = 5;
 /// The last retry: 03:45 UTC (= 09:15 IST), the market open.
 pub const START_RETRY_LAST_UTC_MINUTE: u32 = 45;
 
-/// Operating hours: 08:00 IST to **00:35 D+1 IST** (02:30–19:05 UTC inclusive,
-/// Mon-Fri UTC trading days; curfew guard inactive inside).
+/// Operating hours: 08:00–**16:30** IST (02:30–11:00 UTC inclusive, Mon-Fri
+/// NSE trading days; curfew guard inactive inside).
 ///
 /// 2026-08-08 (operator Quote 14): close moved 17:00 -> 17:30. LOAD-BEARING:
 /// the curfew guard STOPS a box running outside these hours, so a 17:00 close
@@ -89,17 +90,16 @@ pub const START_RETRY_LAST_UTC_MINUTE: u32 = 45;
 /// 16:30 with the daily stop.
 ///
 /// 2026-12-27 (operator Quote 71, MCX Choice B): close moved 16:30 -> 00:35 D+1
-/// IST (`24 * 60 + 35 = 1_475` session minutes from trading-day 00:00 IST,
-/// `19:05 UTC` inclusive so hourly `curfew_check` at `cron(5 * * * ? *)` never
-/// races `daily_stop` + Quote 31 `drain_hold`). The drain hold still keeps a
-/// held box up past it.
+/// IST. 2026-12-30 (operator Quote 73, NSE-only sub-₹2,500/mo): restored to
+/// 16:30 IST (`16 * 60 + 30 = 990`, `11:00 UTC` inclusive). The drain hold
+/// still keeps a held box up past it.
 pub const OPERATING_OPEN_IST_MINUTES: u32 = 8 * 60;
-pub const OPERATING_CLOSE_IST_MINUTES: u32 = 24 * 60 + 35;
+pub const OPERATING_CLOSE_IST_MINUTES: u32 = 16 * 60 + 30;
 
-/// The daily stop as IST seconds of day (00:35 IST = 2,100), derived from
+/// The daily stop as IST seconds of day (16:30 IST = 59,400), derived from
 /// [`STOP_TRIGGER_UTC_HOUR`] / [`STOP_TRIGGER_UTC_MINUTE`] plus +05:30 modulo
 /// 86,400. The drain hold's ignored window ends [`DAILY_STOP_JITTER_LEAD_SECS`]
-/// before it (00:30 IST = 1,800).
+/// before it (16:25 IST = 59,100).
 pub const STOP_TRIGGER_IST_SECS_OF_DAY: i64 = ((STOP_TRIGGER_UTC_HOUR as i64) * 3600
     + (STOP_TRIGGER_UTC_MINUTE as i64) * 60
     + crate::time::IST_OFFSET_SECS as i64)
@@ -138,8 +138,8 @@ pub struct WatchdogEnv {
     /// no mode starts the box.
     pub owner_stop_param: String,
     /// The drain hold (`drain_hold`, operator Quote 31, 2026-10-21): while
-    /// the app reports the day's data is not yet in the database, the 00:35
-    /// daily stop, the 00:50 stop check and the hourly curfew leave the box
+    /// the app reports the day's data is not yet in the database, the 16:30
+    /// daily stop, the 16:45 stop check and the hourly curfew leave the box
     /// running.
     pub drain_hold_param: String,
     /// The rendered Muhurat sessions (`muhurat_window`, plan item J8): the
@@ -215,17 +215,16 @@ pub trait SnsApi {
     ) -> Result<(), String>;
 }
 
-/// Operating hours: 08:00 IST to 00:35 D+1 IST = 02:30–19:05 UTC (inclusive
-/// through 19:05 UTC, i.e., `< 19:06 UTC`) on NSE trading days (UTC date `D`).
+/// Operating hours: 08:00 IST to 16:30 IST = 02:30–11:00 UTC (inclusive
+/// through 11:00 UTC, i.e., `< 11:01 UTC`, Quote 73 NSE-only stop) on NSE
+/// trading days (UTC date `D`).
 ///
-/// Evaluated on the UTC trading day (`now_utc.date_naive()`) with zero midnight
-/// wrap:
-/// - `Sat 00:20 IST` = `Fri 18:50 UTC` -> Friday trading day, IN operating hours;
-/// - `Sat 00:35 IST` = `Fri 19:05 UTC` -> IN operating hours (inclusive, so
-///   hourly `curfew_check` at `cron(5 * * * ? *)` never races `daily_stop` +
-///   Quote 31 `drain_hold`);
-/// - `Sat 00:36 IST` = `Fri 19:06 UTC` -> OUT;
-/// - `Mon 00:20 IST` = `Sun 18:50 UTC` -> Sunday (non-trading), OUT.
+/// Evaluated on the UTC trading day (`now_utc.date_naive()`):
+/// - `Fri 16:15 IST` = `Fri 10:45 UTC` -> Friday trading day, IN operating hours;
+/// - `Fri 16:30 IST` = `Fri 11:00 UTC` -> IN operating hours (inclusive, so
+///   hourly `curfew_check` never races `daily_stop` + Quote 31 `drain_hold`);
+/// - `Fri 16:31 IST` = `Fri 11:01 UTC` -> OUT;
+/// - `Sun 12:00 IST` = `Sun 06:30 UTC` -> Sunday (non-trading), OUT.
 pub fn is_within_operating_hours(now_utc: DateTime<Utc>) -> bool {
     if !crate::nse_calendar::is_nse_trading_day(now_utc.date_naive()) {
         return false;
@@ -1054,11 +1053,11 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
     }
 
     if mode == "daily_stop" {
-        // @ 00:35 IST Tue-Sat (19:05 UTC Mon-Fri; operator Quote 71, 2026-12-27;
-        // moved from 16:30 IST): the scheduled stop (operator Quote 31, 2026-10-21).
+        // @ 16:30 IST Mon-Fri (11:00 UTC; Quote 73, 2026-12-30; restored from
+        // Quote 71's 00:35 IST): the scheduled stop (operator Quote 31, 2026-10-21).
         // A fresh drain hold keeps the box running until the app reports the
         // day's data is in the database; otherwise stop it, with no page (the
-        // old automation sent none). A failed stop is left to the 00:50
+        // old automation sent none). A failed stop is left to the 16:45
         // stop_check, which pages. An unknown state (describe failed) still
         // attempts the stop: a stop is idempotent, and the old SSM automation
         // retried the same way.
@@ -1103,17 +1102,17 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
         if !stopped {
             error!(
                 code = "LAMBDA-START-02",
-                "daily_stop — stop attempt FAILED; the 00:50 stop_check will retry and page"
+                "daily_stop — stop attempt FAILED; the 16:45 stop_check will retry and page"
             );
         }
         return Ok(json!({"mode": "daily_stop", "state": state, "stopped": stopped}));
     }
 
     if mode == "stop_check" {
-        // @ 00:50 IST Tue-Sat (19:20 UTC Mon-Fri): verify the 00:35 daily_stop
+        // @ 16:45 IST Mon-Fri (11:15 UTC): verify the 16:30 daily_stop
         // actually stopped the box. Self-heal rule: stop ONLY a box launched
-        // BEFORE today's 00:35 trigger (19:05 UTC); a box launched AFTER it is
-        // a deliberate manual post-stop session and is NEVER touched.
+        // BEFORE today's 16:30 trigger (11:00 UTC); a box launched AFTER it is
+        // a deliberate manual evening session and is NEVER touched.
         // 2026-10-26 (audit PR L4): inside a Muhurat window the box is up on
         // purpose (daily_stop skipped it); never stop or page.
         if crate::muhurat_window::in_muhurat_up_window_raw(now, &env.muhurat_sessions) {
@@ -1131,12 +1130,12 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
         {
             info!(
                 launch_time = %lt,
-                "stop_check — running but launched after 00:35 IST: manual post-stop session, leaving it alone"
+                "stop_check — running but launched after 16:30 IST: manual evening session, leaving it alone"
             );
             return Ok(json!({"mode": "stop_check", "state": state, "alerted": false}));
         }
         // Operator Quote 31 (2026-10-21): read the drain hold before any
-        // stop or page. A fresh hold means the 00:35 stop was deliberately
+        // stop or page. A fresh hold means the 16:30 stop was deliberately
         // skipped while the day's data drains — silent. Use the Muhurat-aware
         // earliest floor so a weekday Muhurat drain hold is honoured too.
         let earliest = crate::drain_hold::earliest_ist_secs_for(now, &env.muhurat_sessions);
@@ -1169,8 +1168,8 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
             publish(
                 sns,
                 env,
-                "00:35 auto-stop FAILED — box still running",
-                "🆘 The 12:35 AM IST auto-stop did NOT stop the box and I could \
+                "16:30 auto-stop FAILED — box still running",
+                "🆘 The 4:30 PM IST auto-stop did NOT stop the box and I could \
 not read its launch time, so I won't risk killing a manual \
 session. If you are NOT using it right now, press \
 'Stop instance' on the portal — it bills every hour it runs.",
@@ -1199,18 +1198,18 @@ session. If you are NOT using it right now, press \
             publish(
                 sns,
                 env,
-                "00:35 auto-stop FAILED — watchdog stopped the box itself",
+                "16:30 auto-stop FAILED — watchdog stopped the box itself",
                 // 2026-12-24: this said a box started after the stop is never
                 // auto-stopped; `curfew_check` below stops it after the grace.
                 &format!(
-                    "🆘 The 12:35 AM IST auto-stop did NOT stop the box (it had been \
-running since before 12:35 AM). I have sent the stop command \
-myself. If you WANTED it running overnight, press \
+                    "🆘 The 4:30 PM IST auto-stop did NOT stop the box (it had been \
+running since before 4:30 PM). I have sent the stop command \
+myself. If you WANTED it running this evening, press \
 'Start instance' on the portal — it is stopped again after about \
 {CURFEW_START_GRACE_MINUTES} minutes unless keep-alive is set. Also \
-investigate why the 12:35 AM stop failed: AWS console → CloudWatch → \
+investigate why the 4:30 PM stop failed: AWS console → CloudWatch → \
 Log groups → /aws/lambda/tv-prod-start-watchdog (the daily_stop run \
-at 12:35 AM)."
+at 4:30 PM)."
                 ),
             )
             .await?;
@@ -1218,9 +1217,9 @@ at 12:35 AM)."
             publish(
                 sns,
                 env,
-                "00:35 auto-stop FAILED — manual stop NEEDED",
+                "16:30 auto-stop FAILED — manual stop NEEDED",
                 &format!(
-                    "🆘 The 12:35 AM IST auto-stop did NOT stop the box — and the \
+                    "🆘 The 4:30 PM IST auto-stop did NOT stop the box — and the \
 watchdog's own stop attempt ALSO failed. Press 'Stop instance' \
 on the portal, or run \
 `aws ec2 stop-instances --instance-ids {} \
@@ -1240,8 +1239,8 @@ on the portal, or run \
     }
 
     if mode == "curfew_check" {
-        // Hourly, active OUTSIDE 08:00-00:35 IST (02:30-19:05 UTC inclusive,
-        // Mon-Fri UTC trading days; all weekend).
+        // Hourly, active OUTSIDE 08:00-16:30 IST (02:30-11:00 UTC inclusive,
+        // Mon-Fri NSE trading days; all weekend).
         // Plan item J8: a configured Muhurat session window counts as
         // operating hours, so the curfew never stops the box mid-session.
         if is_within_operating_hours(now)
@@ -2681,18 +2680,17 @@ mod tests {
         );
     }
 
-    // Stop-check window: 00:50 IST Tue-Sat = 19:20 UTC Mon-Fri; the stop
-    // trigger is 19:05 UTC (00:35 IST).
-    // 2026-12-27 (Quote 71, MCX Choice B): moved from 11:00/11:15 UTC
-    // (16:30/16:45 IST) to 19:05/19:20 UTC (00:35/00:50 IST Tue-Sat).
+    // Stop-check window: 16:45 IST = 11:15 UTC; the stop trigger is 11:00 UTC.
+    // 2026-12-30 (Quote 73, NSE-only sub-₹2,500/mo): restored from 19:05/19:20
+    // UTC (00:35/00:50 IST) back to 11:00/11:15 UTC (16:30/16:45 IST Mon-Fri).
     fn stop_check_now() -> DateTime<Utc> {
-        utc(2026, 6, 10, 19, 20) // Thu 00:50 IST — the Wed stop_check slot
+        utc(2026, 6, 10, 11, 15) // Wed 16:45 IST — the stop_check slot
     }
     fn morning_launch() -> DateTime<Utc> {
         utc(2026, 6, 10, 3, 13) // Wed 08:43 IST — since morning
     }
     fn evening_launch() -> DateTime<Utc> {
-        utc(2026, 6, 10, 19, 16) // manual Thu 00:46 IST — AFTER the 00:35 stop
+        utc(2026, 6, 10, 11, 11) // manual Wed 16:41 IST — AFTER the 16:30 stop
     }
 
     #[tokio::test]
@@ -3276,8 +3274,8 @@ mod tests {
 
     #[test]
     fn test_operating_hours_boundaries() {
-        // Pin the exact Quote 71 window: [08:00 IST, 00:35 D+1 IST] =
-        // [02:30 UTC, 19:05 UTC] inclusive on NSE trading days (UTC date D).
+        // Pin the exact Quote 73 window: [08:00 IST, 16:30 IST] =
+        // [02:30 UTC, 11:00 UTC] inclusive on NSE trading days.
         let ist_tz = FixedOffset::east_opt(crate::time::IST_OFFSET_SECS).expect("ist offset");
         let at = |y: i32, mo: u32, d: u32, h: u32, mi: u32| {
             ist_tz
@@ -3289,35 +3287,25 @@ mod tests {
         // Wed 2026-07-01 boundaries (trading day).
         assert!(!is_within_operating_hours(at(2026, 7, 1, 7, 59)));
         assert!(is_within_operating_hours(at(2026, 7, 1, 8, 0)));
+        assert!(is_within_operating_hours(at(2026, 7, 1, 16, 29)));
+        // 16:30 IST = 11:00 UTC is INCLUSIVE so curfew never races daily_stop.
         assert!(is_within_operating_hours(at(2026, 7, 1, 16, 30)));
-        assert!(is_within_operating_hours(at(2026, 7, 1, 23, 55)));
-        // Thu 2026-07-02 00:35 IST = Wed 2026-07-01 19:05 UTC (INCLUSIVE so
-        // hourly curfew_check at cron(5 * * * ? *) never races daily_stop!).
-        assert!(is_within_operating_hours(at(2026, 7, 2, 0, 35)));
-        assert!(!is_within_operating_hours(at(2026, 7, 2, 0, 36)));
-        assert!(!is_within_operating_hours(at(2026, 7, 2, 1, 30)));
-        // Midnight-IST weekday regression:
-        // Sat 2026-07-04 00:20 / 00:35 IST = Fri 2026-07-03 18:50 / 19:05 UTC -> IN!
-        assert!(is_within_operating_hours(at(2026, 7, 4, 0, 20)));
-        assert!(is_within_operating_hours(at(2026, 7, 4, 0, 35)));
-        assert!(!is_within_operating_hours(at(2026, 7, 4, 0, 36)));
-        // Mon 2026-07-06 00:20 / 00:35 IST = Sun 2026-07-05 18:50 / 19:05 UTC -> OUT!
-        assert!(!is_within_operating_hours(at(2026, 7, 6, 0, 20)));
-        assert!(!is_within_operating_hours(at(2026, 7, 6, 0, 35)));
-        // Sunday midday is never operating hours.
+        assert!(!is_within_operating_hours(at(2026, 7, 1, 16, 31)));
+        assert!(!is_within_operating_hours(at(2026, 7, 1, 17, 0)));
+        assert!(!is_within_operating_hours(at(2026, 7, 1, 23, 55)));
+        assert!(!is_within_operating_hours(at(2026, 7, 2, 0, 35)));
+        // Weekend & holiday boundaries are never operating hours.
+        assert!(!is_within_operating_hours(at(2026, 7, 4, 0, 20)));
         assert!(!is_within_operating_hours(at(2026, 7, 5, 12, 0)));
-        // Holiday boundary: Thu 2026-12-24 18:50 UTC (Fri Christmas 00:20 IST) is Thu's session -> IN;
-        // Fri 2026-12-25 18:50 UTC (Sat 00:20 IST) is Christmas (non-trading) -> OUT.
-        assert!(is_within_operating_hours(utc(2026, 12, 24, 18, 50)));
-        assert!(!is_within_operating_hours(utc(2026, 12, 25, 18, 50)));
+        // Christmas 2026-12-25 (weekday NSE holiday) is OUT; Thu 2026-12-24 16:30 IST is IN.
+        assert!(is_within_operating_hours(utc(2026, 12, 24, 11, 0)));
+        assert!(!is_within_operating_hours(utc(2026, 12, 25, 11, 0)));
     }
 
     #[tokio::test]
-    async fn test_curfew_at_1905_utc_skips_so_it_never_races_daily_stop() {
-        // Fri 2026-07-03 19:05 UTC = Sat 2026-07-04 00:35 IST: both daily_stop
-        // (cron(5 19 ? * MON-FRI *)) and hourly curfew_check (cron(5 * * * ? *))
-        // fire at 19:05 UTC. Curfew MUST skip as operating_hours so daily_stop
-        // owns the stop + Quote 31 drain_hold decision.
+    async fn test_curfew_at_1100_utc_skips_so_it_never_races_daily_stop() {
+        // Fri 2026-07-03 11:00 UTC = 16:30 IST: daily_stop
+        // (cron(0 11 ? * MON-FRI *)) owns the stop + Quote 31 drain_hold decision.
         let sns = FakeSns::default();
         let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 7, 3, 3, 0));
         let out = run(
@@ -3325,7 +3313,7 @@ mod tests {
             &ec2,
             &FakeSsm::empty(),
             &sns,
-            utc(2026, 7, 3, 19, 5),
+            utc(2026, 7, 3, 11, 0),
         )
         .await;
         assert_eq!(out["skipped"], json!("operating_hours"));
@@ -3335,8 +3323,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Drain hold (operator Quote 31, 2026-10-21): the 00:35 daily_stop, the
-    // 00:50 stop_check and the hourly curfew leave the box running while the
+    // Drain hold (operator Quote 31, 2026-10-21): the 16:30 daily_stop, the
+    // 16:45 stop_check and the hourly curfew leave the box running while the
     // app holds it, and stop it WITHOUT a page once a hold has ended.
     // -----------------------------------------------------------------------
 
@@ -3348,9 +3336,9 @@ mod tests {
         )
     }
 
-    // Wed 2026-06-10 19:05 UTC = Thu 2026-06-11 00:35 IST — the daily_stop slot.
+    // Wed 2026-06-10 11:00 UTC = 16:30 IST — the daily_stop slot (Quote 73).
     fn daily_stop_now() -> DateTime<Utc> {
-        utc(2026, 6, 10, 19, 5)
+        utc(2026, 6, 10, 11, 0)
     }
 
     #[tokio::test]
@@ -3709,15 +3697,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_stop_check_ended_hold_does_not_silence_a_later_session() {
-        // Launched 00:20 IST (18:50 UTC), after the 00:10 IST (18:40 UTC) hold
-        // write and before the 00:35 IST (19:05 UTC) stop: another session.
+        // Launched 16:28 IST (10:58 UTC), after the 16:26 IST (10:56 UTC) hold
+        // write (inside [16:25, 07:30 D+1)) and before the 16:30 IST (11:00 UTC)
+        // stop: another session, so it must still page.
         let now = stop_check_now();
         let sns = FakeSns::default();
-        let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 6, 10, 18, 50));
+        let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 6, 10, 10, 58));
         let ssm = FakeSsm::empty().drain_hold(&hold(
             "released",
-            utc(2026, 6, 10, 18, 40),
-            utc(2026, 6, 10, 18, 40),
+            utc(2026, 6, 10, 10, 56),
+            utc(2026, 6, 10, 10, 56),
         ));
         let out = run(json!({"mode": "stop_check"}), &ec2, &ssm, &sns, now).await;
         assert_eq!(out["alerted"], json!(true));
@@ -4055,21 +4044,21 @@ mod tests {
         assert!(sns.published.borrow().is_empty());
     }
 
-    /// Wave 47 RT4-#4: an early `18:30 IST` released hold on a regular weekday
-    /// NEVER silences a broken `00:35` `daily_stop` in `stop_check` at `00:50
-    /// IST`, even though `6h20m < RECENT_HOLD_WINDOW_SECS` (`8h`).
+    /// Wave 47 RT4-#4 + Quote 73: an early `14:00 IST` released hold on a
+    /// regular weekday NEVER silences a broken `16:30` `daily_stop` in
+    /// `stop_check` at `16:45 IST`, even though `2h45m < RECENT_HOLD_WINDOW_SECS` (`16h`).
     #[tokio::test]
-    async fn test_stop_check_early_1830_release_never_silences_broken_0035_daily_stop() {
-        let now = stop_check_now(); // Thu 2026-06-11 00:50 IST (Wed 2026-06-10 19:20 UTC)
-        let released_1830 = utc(2026, 6, 10, 13, 0); // Wed 18:30 IST
+    async fn test_stop_check_early_1400_release_never_silences_broken_1630_daily_stop() {
+        let now = stop_check_now(); // Wed 2026-06-10 16:45 IST (11:15 UTC)
+        let released_1400 = utc(2026, 6, 10, 8, 30); // Wed 14:00 IST
         let sns = FakeSns::default();
         let ec2 = FakeEc2::new(Some("running")).launch(morning_launch());
-        let ssm = FakeSsm::empty().drain_hold(&hold("released", released_1830, released_1830));
+        let ssm = FakeSsm::empty().drain_hold(&hold("released", released_1400, released_1400));
         let out = run(json!({"mode": "stop_check"}), &ec2, &ssm, &sns, now).await;
         assert_eq!(
             out["alerted"],
             json!(true),
-            "18:30 IST release must NEVER silence a broken 00:35 daily_stop"
+            "14:00 IST release must NEVER silence a broken 16:30 daily_stop"
         );
         assert_eq!(out["self_stopped"], json!(true));
         assert_eq!(*ec2.stop_calls.borrow(), vec!["i-0test".to_string()]);
@@ -4437,8 +4426,7 @@ mod tests {
     async fn test_wave48_weekday_muhurat_daily_stop_and_stop_check_honor_drain_hold() {
         // Wednesday 2026-10-21 has an evening Muhurat session 18:00-19:15 IST.
         // A drain hold written at 19:30 IST (14:00 UTC) and released at 19:30 IST
-        // falls inside [16:25, 07:30) IST for Muhurat and within the 8h recent window
-        // at 00:50 IST the next morning (19:20 UTC on 2026-10-21).
+        // falls inside [16:25, 07:30 D+1) IST and within the 16h recent window.
         let mut env = test_env();
         env.muhurat_sessions = "2026-10-21@18:00-19:15".to_string();
 
@@ -4455,7 +4443,7 @@ mod tests {
         .to_string();
         let ssm_active =
             FakeSsm::empty().set(crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM, &active_hold);
-        let ec2_daily = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 12, 0));
+        let ec2_daily = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 3, 1));
         let sns_daily = FakeSns::default();
         let out_daily = run_watchdog(
             &json!({"mode": "daily_stop"}),
@@ -4470,11 +4458,11 @@ mod tests {
         assert_eq!(out_daily["skipped"], json!("drain_hold"), "{out_daily}");
         assert!(ec2_daily.stop_calls.borrow().is_empty());
 
-        // 2. stop_check at 00:50 IST Thu (19:20 UTC Wed) after a weekday Muhurat
-        //    drain hold released at 19:30 IST (14:00 UTC): must recognize RecentlyHeld
-        //    via earliest_ist_secs_for and self-stop SILENTLY (zero false page!).
-        let now_check = utc(2026, 10, 21, 19, 20);
-        let released_at = utc(2026, 10, 21, 14, 0);
+        // 2. stop_check at 20:45 IST (15:15 UTC, after 20:15 box_stop) after a weekday
+        //    Muhurat drain hold released at 20:30 IST (15:00 UTC): must recognize
+        //    RecentlyHeld via earliest_ist_secs_for and self-stop SILENTLY (zero false page!).
+        let now_check = utc(2026, 10, 21, 15, 15);
+        let released_at = utc(2026, 10, 21, 15, 0);
         let released_hold = json!({
             "v": 1,
             "state": "released",
@@ -4485,7 +4473,7 @@ mod tests {
         .to_string();
         let ssm_released =
             FakeSsm::empty().set(crate::drain_hold::DEFAULT_DRAIN_HOLD_PARAM, &released_hold);
-        let ec2_check = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 12, 0));
+        let ec2_check = FakeEc2::new(Some("running")).launch(utc(2026, 10, 21, 3, 1));
         let sns_check = FakeSns::default();
         let out_check = run_watchdog(
             &json!({"mode": "stop_check"}),
@@ -4517,7 +4505,7 @@ mod tests {
 
         // daily_stop reads drain_hold + keep_alive; both hang forever on HangingSsm,
         // yet each must time out at AWS_OPTIONAL_SSM_TIMEOUT_SECS (5s) so EC2 stop runs.
-        let now = utc(2026, 6, 10, 19, 5); // 00:35 IST
+        let now = utc(2026, 6, 10, 11, 0); // 16:30 IST
         let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 6, 10, 3, 1));
         let sns = FakeSns::default();
         let started = tokio::time::Instant::now();

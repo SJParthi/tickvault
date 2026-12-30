@@ -67,12 +67,20 @@ fn alarm_block<'a>(src: &'a str, resource: &str) -> &'a str {
 
 #[test]
 fn the_lane_down_alarm_can_actually_see_a_dead_process() {
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `dhan_no_ticks_flowing`
+    // (Slot #6) is the sole kept breaching live-lane alarm and detects both a
+    // crashed process (missing datapoints) and a connected-but-silent feed.
     let code = code_only(LIVE_LANE);
-    let block = alarm_block(&code, "dhan_live_lane_down");
+    assert!(
+        !code.contains(r#"resource "aws_cloudwatch_metric_alarm" "dhan_live_lane_down""#),
+        "dhan_live_lane_down is retired under Quote 73 (10-alarm Free Tier); \
+         dhan_no_ticks_flowing covers dead process + silent feed"
+    );
+    let block = alarm_block(&code, "dhan_no_ticks_flowing");
     assert!(
         block.contains(r#"treat_missing_data = "breaching""#),
-        "tv-<env>-dhan-live-lane-down must treat missing data as BREACHING. A crashed app \
-         publishes no datapoint at all, so notBreaching makes the lane-down alarm blind to \
+        "tv-<env>-dhan-no-ticks-flowing must treat missing data as BREACHING. A crashed app \
+         publishes no datapoint at all, so notBreaching makes the alarm blind to \
          the total-failure case it exists for — it reads OK while the lane is gone."
     );
 }
@@ -82,12 +90,8 @@ fn a_breaching_alarm_is_disarmed_outside_the_trading_window() {
     let gate = code_only(GATE);
     let lane = code_only(LIVE_LANE);
 
-    // GENERALISED 2026-08-21. This used to name `dhan_live_lane_down` and only
-    // that alarm, so the second breaching alarm to arrive
-    // (`dhan_no_ticks_flowing`) would have been ungated and silently paged
-    // every evening — the guard would have passed while the thing it exists to
-    // prevent happened. It now DERIVES the set from the terraform, so it bites
-    // for every future breaching alarm without anyone remembering to add it.
+    // GENERALISED 2026-08-21. Derives the breaching set from terraform so
+    // every breaching live-lane alarm must be gated and shipped disarmed.
     let mut checked = 0usize;
     for block in lane
         .split("resource \"aws_cloudwatch_metric_alarm\" \"")
@@ -122,10 +126,9 @@ fn a_breaching_alarm_is_disarmed_outside_the_trading_window() {
     }
 
     assert!(
-        checked >= 2,
-        "expected at least two breaching live-lane alarms to check, found {checked}. \
-         Either the extraction broke or a breaching alarm was removed — both need a look, \
-         because a vacuous pass here is exactly the false-OK this guard exists to stop."
+        checked >= 1,
+        "expected at least one breaching live-lane alarm (dhan_no_ticks_flowing) to check, \
+         found {checked}. Either the extraction broke or dhan_no_ticks_flowing was removed."
     );
 }
 
@@ -139,8 +142,8 @@ fn the_gate_list_is_the_authoritative_arming_path() {
     let block_end = tail.find("])").expect("ALARM_NAMES must be a join() list");
     let list = &tail[..block_end];
     assert!(
-        list.contains("dhan_live_lane_down"),
-        "dhan_live_lane_down must appear INSIDE the ALARM_NAMES join() list, not merely \
+        list.contains("dhan_no_ticks_flowing"),
+        "dhan_no_ticks_flowing must appear INSIDE the ALARM_NAMES join() list, not merely \
          somewhere in the file. Found the reference outside the list:\n{list}"
     );
 }
@@ -337,12 +340,12 @@ fn all_terraform_sources() -> Vec<String> {
 #[test]
 fn every_gate_listed_alarm_ships_disarmed() {
     let members = gate_members(GATE);
-    // Floor 10 -> 5 on 2026-11-11: the operator Quote 53 alarm review left five
-    // members (liveness, app log shipping, lane down, no ticks, no sockets).
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `dhan_no_ticks_flowing` is
+    // the sole kept market-hours-gated alarm.
     assert!(
-        members.len() >= 5,
-        "expected at least five gate members, parsed {} ({members:?}). A broken parser \
-         reporting zero members would make this guard pass vacuously.",
+        !members.is_empty(),
+        "expected at least one gate member (dhan_no_ticks_flowing), parsed {} ({members:?}). \
+         A broken parser reporting zero members would make this guard pass vacuously.",
         members.len()
     );
     let offenders = members_not_shipped_disarmed(GATE, &all_terraform_sources());

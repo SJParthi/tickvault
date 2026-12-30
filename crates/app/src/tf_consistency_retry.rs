@@ -43,12 +43,12 @@ pub const TF_VERIFY_MAX_ATTEMPTS: u32 = 4;
 /// about four minutes.
 const MIN_READ_SECS: u32 = 240;
 
-/// An early-morning attempt ends by here (00:29 IST), a minute before the
-/// 00:30–00:50 IST scheduled stop window (Quote 71).
+/// An afternoon attempt ends by here (16:24 IST), a minute before the
+/// 16:25–16:45 IST scheduled stop window (Quote 73).
 const EARLY_STOP_END_BY_SECS_OF_DAY: u32 = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - 60;
 
 /// Session-extended stop cutoff (24:29 IST = 88,140 s), a minute before the
-/// next-morning 00:30 IST scheduled stop window (Quote 71).
+/// next-morning 00:30 IST Choice B stop window (Quote 71).
 const END_BY_SESSION_SECS: u32 =
     SCHEDULED_DAILY_STOP_SESSION_SECS_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS - 60;
 
@@ -124,8 +124,8 @@ const BUDGET_SAT_END_BY_SECS_OF_DAY: u32 = 16 * 3_600 + 44 * 60;
 /// Date- and calendar-aware version of [`other_day_fits`]: keeps another day's
 /// check clear of live sessions (including MCX Choice B evening weekdays until
 /// `23:34` summer / `23:59` winter, Budget Saturday `16:45` box stop, and
-/// Muhurat / custom `own_session` windows) and the overnight `00:30..00:50`
-/// stop window. Pure, O(1).
+/// Muhurat / custom `own_session` windows) and the `16:25..16:45` stop window
+/// (Quote 73). Pure, O(1).
 #[must_use]
 pub fn other_day_fits_on(
     calendar: &TradingCalendar,
@@ -303,8 +303,8 @@ mod tests {
         );
     }
 
-    /// Every attempt that is started ends before the stop window (00:30-00:50 IST
-    /// under Quote 71), and an evening start keeps its retries.
+    /// Every attempt that is started ends before the stop window (16:25-16:45 IST
+    /// under Quote 73), and a post-stop evening start keeps its retries.
     #[test]
     fn test_next_attempt_in_secs_never_runs_into_the_stop() {
         for now in 0..SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST {
@@ -318,9 +318,10 @@ mod tests {
                 );
             }
         }
-        assert_eq!(next_attempt_in_secs("blind", 1, hm(0, 20)), None);
-        assert_eq!(next_attempt_in_secs("blind", 1, hm(0, 35)), None);
-        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 11)), Some(300));
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 10)), Some(300));
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 11)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 30)), None);
+        assert_eq!(next_attempt_in_secs("blind", 1, hm(16, 45)), Some(300));
         assert_eq!(next_attempt_in_secs("blind", 1, hm(18, 0)), Some(300));
         assert_eq!(next_attempt_in_secs("blind", 1, hm(23, 58)), Some(300));
     }
@@ -328,23 +329,26 @@ mod tests {
     #[test]
     fn test_read_budget_secs_ends_before_the_stop() {
         assert_eq!(read_budget_secs(hm(15, 50)), TF_VERIFY_RUN_BUDGET_SECS);
-        assert_eq!(read_budget_secs(hm(0, 19)), 600);
-        assert_eq!(read_budget_secs(hm(0, 28)), TF_VERIFY_RUN_BUDGET_SECS);
+        assert_eq!(read_budget_secs(hm(16, 14)), 600);
+        assert_eq!(read_budget_secs(hm(16, 21)), TF_VERIFY_RUN_BUDGET_SECS);
         assert_eq!(read_budget_secs(hm(19, 0)), TF_VERIFY_RUN_BUDGET_SECS);
     }
 
     #[test]
     fn test_other_day_fits_keeps_out_of_the_session_and_the_stop() {
         for (at, fits) in [
-            (hm(0, 15), false),
-            (hm(0, 30), false),
+            (hm(0, 15), true),
+            (hm(0, 30), true),
             (hm(0, 50), true),
             (hm(8, 31), true),
             (hm(8, 45), false),
             (hm(11, 0), false),
             (hm(15, 44), false),
             (hm(15, 55), true),
-            (hm(16, 30), true),
+            (hm(16, 8), true),
+            (hm(16, 15), false),
+            (hm(16, 30), false),
+            (hm(16, 45), true),
             (hm(23, 55), true),
         ] {
             assert_eq!(other_day_fits(at), fits, "{at}");

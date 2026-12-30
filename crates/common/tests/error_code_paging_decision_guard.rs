@@ -174,18 +174,18 @@ enum Pages {
 const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     (
         "AGGREGATOR-SEAL-01",
-        Pages::Alarm("durability-sync-failing"),
-        "failed candle spill and dead-letter syncs are counted; a refused write is retried",
+        Pages::No,
+        "failed candle spill and dead-letter syncs are counted on local /metrics; durability-sync-failing alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "AUDIT-06",
-        Pages::Alarm("order-audit-chain-loss"),
-        "discarded and unwritten order audit rows are counted",
+        Pages::No,
+        "discarded and unwritten order audit rows are counted on local /metrics; order-audit-chain-loss alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "AUDIT-WS-01",
-        Pages::Alarm("audit-rows-lost"),
-        "failed socket and feed-gap audit writes are counted",
+        Pages::No,
+        "failed socket and feed-gap audit writes are counted on local /metrics; audit-rows-lost alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "AUTH-GAP-01",
@@ -194,13 +194,13 @@ const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     ),
     (
         "AUTH-GAP-03",
-        Pages::Alarm("token-remaining-low"),
-        "a renewal on wake is the fix; the alarm fires only if the token still runs down",
+        Pages::No,
+        "a renewal on wake is the fix; token-remaining-low alarm retired under Quote 73 (10-alarm Free Tier) while AUTH-GAP-05 stays paged via errcode-data-loss",
     ),
     (
         "BOOT-01",
         Pages::Alarm("questdb-disconnected"),
-        "a slow database start; the alarm fires if it stays unreachable",
+        "a slow database start; the kept Slot #4 alarm fires if it stays unreachable",
     ),
     (
         "BOUNDARY-01",
@@ -209,14 +209,13 @@ const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     ),
     (
         "DATA-805",
-        Pages::Alarm("order-path-dropped"),
-        "order side only: orders refused during the 805 pause are counted; a parked \
-         price socket pages as dhan-socket-parked",
+        Pages::No,
+        "order side only: orders refused during the 805 pause are counted on local /metrics; order-path-dropped alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "DH-904",
-        Pages::Alarm("order-path-dropped"),
-        "orders given up after the DH-904 retries are counted",
+        Pages::No,
+        "orders given up after the DH-904 retries are counted on local /metrics; order-path-dropped alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "DH-905",
@@ -235,8 +234,8 @@ const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     ),
     (
         "GAP-SEC-01",
-        Pages::Alarm("api-auth-failed"),
-        "refused logins are counted; 25 in 5 minutes page",
+        Pages::No,
+        "refused logins are counted on local /metrics; api-auth-failed alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "OMS-GAP-03",
@@ -245,13 +244,13 @@ const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     ),
     (
         "ORDER-EVT-02",
-        Pages::Alarm("order-path-dropped"),
-        "hollow order updates are counted",
+        Pages::No,
+        "hollow order updates are counted on local /metrics; order-path-dropped alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "ORDER-PNL-01",
-        Pages::Alarm("audit-rows-lost"),
-        "order-leg rows not written or dropped are counted",
+        Pages::No,
+        "order-leg rows not written or dropped are counted on local /metrics; audit-rows-lost alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "ORPHAN-POSITION-01",
@@ -282,48 +281,47 @@ const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
     (
         "SCOREBOARD-01",
         Pages::No,
-        "a summary table; its alarm left 2026-11-11 (operator Quote 53), and the \
-         rows it sums page as audit-rows-lost",
+        "a summary table; its alarm left 2026-11-11 (operator Quote 53), and rows are tracked on local /metrics under Quote 73",
     ),
     (
         "STORAGE-GAP-01",
-        Pages::Alarm("market-data-refused"),
-        "refused market-data rows are counted",
+        Pages::No,
+        "refused market-data rows are counted on local /metrics; market-data-refused alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "STORAGE-GAP-03",
-        Pages::Alarm("audit-rows-lost"),
-        "refused, quarantined and unreplayed audit rows are counted",
+        Pages::No,
+        "refused, quarantined and unreplayed audit rows are counted on local /metrics; audit-rows-lost alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "STORAGE-GAP-04",
-        Pages::Alarm("cold-backup-failing"),
-        "failed uploads are counted; a kept partition is log only",
+        Pages::No,
+        "failed uploads are counted on local /metrics; cold-backup-failing alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "TELEGRAM-01",
-        Pages::Alarm("telegram-drops"),
-        "dropped messages are counted, and the alarm does not use the app's own sender",
+        Pages::No,
+        "dropped Telegram messages are counted on local /metrics; telegram-drops alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "TICK-CONSERVE-01",
         Pages::No,
-        "the daily count check; the losses it can show page on their own counters",
+        "the daily count check; the losses it can show are counted on local /metrics",
     ),
     (
         "TICK-SPILL-01",
-        Pages::Alarm("tick-spill-quarantined"),
-        "each file set aside is counted",
+        Pages::No,
+        "each quarantined spill file is counted on local /metrics; tick-spill-quarantined alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
     (
         "WAL-SUSPEND-01",
         Pages::Alarm("questdb-wal-suspended"),
-        "the alarm reads the number of stuck tables",
+        "the kept Slot #5 alarm reads the number of stuck tables",
     ),
     (
         "WS-GAP-02",
-        Pages::Alarm("subscription-coverage-lost"),
-        "failed or short subscribes are counted; a healed one is log only",
+        Pages::No,
+        "failed or short subscribes are counted on local /metrics; subscription-coverage-lost alarm retired under Quote 73 (10-alarm Free Tier)",
     ),
 ];
 

@@ -415,20 +415,16 @@ fn a_failed_waste_check_is_never_retried() {
 
 #[test]
 fn the_waste_check_has_only_its_did_it_run_alarm() {
+    // Quote 73 (2026-12-30, 10-alarm CloudWatch Free Tier cap): the optional
+    // `aws_waste_check_not_invoked` alarm was removed while the daily
+    // waste-check Lambda, its 18:07 IST EventBridge rule, its read-only IAM
+    // contract, and `maximum_retry_attempts = 0` all remain intact.
     let src = code_only(&terraform("waste-check-lambda.tf"));
-    let not_invoked = block(
-        &src,
-        "aws_cloudwatch_metric_alarm",
-        "aws_waste_check_not_invoked",
-    );
-    assert!(not_invoked.contains("metric_name         = \"Invocations\""));
-    assert!(not_invoked.contains("treat_missing_data  = \"breaching\""));
-    assert!(not_invoked.contains("ok_actions    = []"));
     assert_eq!(
         src.matches("resource \"aws_cloudwatch_metric_alarm\"")
             .count(),
-        1,
-        "noise lock 2.18: no CloudWatch alarm beyond its own not-invoked check"
+        0,
+        "Quote 73 10-alarm free tier: waste-check-lambda.tf must declare 0 CloudWatch alarms"
     );
 }
 

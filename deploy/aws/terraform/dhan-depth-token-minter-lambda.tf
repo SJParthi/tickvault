@@ -140,44 +140,7 @@ resource "aws_lambda_permission" "dhan_depth_token_minter" {
 # dhan-rest-only-noise-lock-2026-07-14.md §2.14): while the depth account is
 # off the function never runs, so the alarm watched nothing; it comes back with
 # the flag, together with the schedule and the not-invoked alarm.
-resource "aws_cloudwatch_metric_alarm" "dhan_depth_token_minter_errors" {
-  count               = var.dhan_depth_account_enabled ? 1 : 0
-  alarm_name          = "tv-${var.environment}-dhan-depth-token-minter-errors"
-  alarm_description   = "The daily Dhan DEPTH-account token mint FAILED. The extra depth sockets on the second account stay down until the next successful mint; the primary account's feed, depth and orders are unaffected."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "notBreaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.dhan_depth_token_minter.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = []
-}
+# alarms "dhan_depth_token_minter_errors" and "dhan_depth_token_minter_not_invoked"
+# REMOVED 2026-12-30 (operator Quote 73 — Wave 54 sub-₹2,500/mo 10-alarm free-tier cap;
+# depth account remains disabled and Lambda/schedule comments above are kept as history).
 
-# The mint NOT RUNNING. Gated on the same switch as the schedule (§10.9): while
-# the schedule is disabled there are no invocations by design, and a breaching
-# alarm would page every day.
-resource "aws_cloudwatch_metric_alarm" "dhan_depth_token_minter_not_invoked" {
-  count               = var.dhan_depth_account_enabled ? 1 : 0
-  alarm_name          = "tv-${var.environment}-dhan-depth-token-minter-not-invoked"
-  alarm_description   = "The daily Dhan DEPTH-account token mint did NOT RUN in the last 24h - the EventBridge schedule was dropped or disabled. The Errors alarm cannot see this (no invocation = no error)."
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Invocations"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  # breaching: a missing Invocations datapoint IS the condition being detected.
-  treat_missing_data = "breaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.dhan_depth_token_minter.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = []
-}

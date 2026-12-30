@@ -560,8 +560,9 @@ fn every_alarmed_counter_is_registered_at_boot() {
     let alarmed = alarmed_metric_names();
 
     assert!(
-        alarmed.len() >= 5,
-        "the terraform scan found only {} alarmed metric names — the scanner has \
+        alarmed.len() >= 3,
+        "the terraform scan found only {} alarmed metric names (Quote 73 keeps 3 EMF \
+         gauge alarms across app-alarms.tf + live-lane-alarms.tf) — the scanner has \
          probably stopped matching, which would make this guard vacuous",
         alarmed.len()
     );
@@ -1136,9 +1137,12 @@ fn the_loss_group_alarms_read_the_metrics_the_filters_write() {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-    assert_eq!(
-        alarmed, derived,
-        "the alarms in loss-group-alarms.tf and DERIVED_LOSS_GROUP_METRICS disagree"
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): the 6 paid alarms in
+    // loss-group-alarms.tf were retired while all 6 packed sparse `/metrics`
+    // filter groups stay intact and continue matching DERIVED_LOSS_GROUP_METRICS.
+    assert!(
+        alarmed.is_empty(),
+        "paid alarms in loss-group-alarms.tf must stay retired under Quote 73 (found {alarmed:?})"
     );
     let src = strip_hcl_comment_lines(&read("deploy/aws/terraform/loss-group-alarms.tf"));
     let compact_src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1719,8 +1723,8 @@ fn every_error_code_filter_matches_its_family_alarm_semantics() {
     );
     assert_eq!(
         groups.len(),
-        9,
-        "expected 9 error_code_alarm_groups entries (6 families + 3 own alarms), found {}",
+        2,
+        "Quote 73 locks error_code_alarm_groups to exact 2 entries (`proc-01` Slot #7 + `data-loss` Slot #8), found {}",
         groups.len()
     );
 
@@ -1776,10 +1780,11 @@ fn every_error_code_filter_matches_its_family_alarm_semantics() {
     );
 }
 
-/// 2026-12-25 (noise lock §2.26 row 3): these codes log one line per episode.
-/// An alarm sends one message when it turns red, so in a family that was
-/// already red that one line sent nothing. Each needs an alarm no other filter
-/// feeds, and every other code stays on a shared one.
+/// Quote 73 (2026-12-30, 10-alarm Free Tier): `proc-01` keeps its own dedicated
+/// alarm (`errcode-proc-01`, Slot #7) with no other filter feeding it, while all
+/// 19 remaining `error_code_alerts` entries (including `clock-skew-01` and
+/// `dhan-feed-time-01`) plus standalone `hot_path_02` route to `errcode-data-loss`
+/// (Slot #8).
 #[test]
 fn test_regression_once_only_codes_have_their_own_alarm() {
     let src = read("deploy/aws/terraform/error-code-alarms.tf");
@@ -1792,27 +1797,48 @@ fn test_regression_once_only_codes_have_their_own_alarm() {
             .and_then(|(_, attrs)| attrs.get("group").cloned())
             .unwrap_or_else(|| panic!("error_code_alerts has no `{key}` with a group"))
     };
-    for code in ["proc-01", "clock-skew-01", "dhan-feed-time-01"] {
-        let own = group_of(code);
-        let feeders: Vec<_> = alerts
-            .iter()
-            .filter(|(_, attrs)| attrs.get("group") == Some(&own))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        assert_eq!(feeders, [code], "`{own}` must be fed by `{code}` alone");
-        let alarms: Vec<_> = groups
-            .iter()
-            .filter(|(_, attrs)| attrs.get("group") == Some(&own))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        assert_eq!(alarms, [code], "`{code}` needs exactly one alarm, its own");
-    }
-    // The standalone filter publishes a literal metric name.
+    // `proc-01` must keep its own dedicated alarm, fed by `proc-01` alone.
+    let own = group_of("proc-01");
+    assert_eq!(own, "proc_01");
+    let feeders: Vec<_> = alerts
+        .iter()
+        .filter(|(_, attrs)| attrs.get("group") == Some(&own))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        feeders,
+        ["proc-01"],
+        "`proc_01` must be fed by `proc-01` alone"
+    );
+    let alarms: Vec<_> = groups
+        .iter()
+        .filter(|(_, attrs)| attrs.get("group") == Some(&own))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        alarms,
+        ["proc-01"],
+        "`proc-01` needs exactly one alarm, its own"
+    );
+
+    // All 19 other alerts route to `data_loss` (including clock-skew-01 & dhan-feed-time-01).
+    let data_loss_feeders: Vec<_> = alerts
+        .iter()
+        .filter(|(_, attrs)| attrs.get("group").map(String::as_str) == Some("data_loss"))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(
+        data_loss_feeders.len(),
+        19,
+        "all 19 non-proc-01 alerts must route to `data_loss` (got {data_loss_feeders:?})"
+    );
+    assert!(data_loss_feeders.contains(&"clock-skew-01"));
+    assert!(data_loss_feeders.contains(&"dhan-feed-time-01"));
+
+    // No standalone filter publishes into `tv_errcode_group_proc_01`.
     let live = strip_hcl_comment_lines(&src);
-    for own in ["proc_01", "clock_skew_01", "dhan_feed_time_01"] {
-        assert!(
-            !live.contains(&format!("\"tv_errcode_group_{own}\"")),
-            "a second filter publishes into tv_errcode_group_{own}"
-        );
-    }
+    assert!(
+        !live.contains("\"tv_errcode_group_proc_01\""),
+        "a second filter publishes into tv_errcode_group_proc_01"
+    );
 }

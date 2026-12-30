@@ -42,9 +42,10 @@ fn shipped_cw_metrics(root: &Path) -> HashSet<String> {
             }
         }
     }
-    assert!(
-        metrics.len() >= 9,
-        "cloudwatch-agent.json must declare >= 9 shipped EMF gauges, found {}",
+    assert_eq!(
+        metrics.len(),
+        3,
+        "Quote 73 PR 2: cloudwatch-agent.json must declare exact 3 shipped EMF gauges, found {}",
         metrics.len()
     );
 

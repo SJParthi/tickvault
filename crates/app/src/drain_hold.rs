@@ -98,10 +98,11 @@ static HELD_TONIGHT: AtomicBool = AtomicBool::new(false);
 /// the 07:35 curfew check plus EC2's delivery of the shutdown (Assumed).
 const HELD_STOP_LAG_SECS: u64 = 600;
 
-/// 00:30 IST (1,800 s; was 16:25 IST until Quote 71): no scheduled stop exists
-/// before this (the 00:35 daily stop's jitter window opens here), so a stop
-/// between the first hold write and 00:30 is never the hold's stop and stays
-/// loud (hostile review, 2026-10-21). Derived from the one stop constant.
+/// 16:25 IST (59,100 s; restored 2026-12-30 per Quote 73 from 00:30 IST): no
+/// scheduled stop exists before this (the 16:30 daily stop's jitter window
+/// opens here), so a stop between the first hold write and 16:25 is never the
+/// hold's stop and stays loud (hostile review, 2026-10-21). Derived from the
+/// one stop constant.
 const HELD_STOP_EARLIEST_SECS_IST: u64 =
     crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64;
 
@@ -140,7 +141,8 @@ const _: () = assert!(DRAIN_HOLD_SSM_WRITE_LEAD_SECS < DRAIN_HOLD_TTL_SECS as u6
 /// Like [`stop_follows_tonights_hold`] with an explicit `is_muhurat_day` flag
 /// (Wave 47 RT4-#3): on Muhurat dates a held stop in `[16:25, 07:40)` IST
 /// (wrapping midnight) is classified quiet `ScheduledStop`; on regular
-/// weekdays the wrap-aware held-stop window stays `[00:30, 07:40)` IST. O(1).
+/// weekdays under Quote 73 the wrap-aware held-stop window is likewise
+/// `[16:25, 07:40)` IST (wrapping midnight). O(1).
 #[must_use]
 pub fn stop_follows_tonights_hold_with_muhurat(secs_ist: u32, is_muhurat_day: bool) -> bool {
     let secs = u64::from(secs_ist);
@@ -220,10 +222,10 @@ pub fn stop_follows_tonights_hold_at(date_ist: chrono::NaiveDate, secs_ist: u32)
 
 /// Whether a SIGTERM at `secs_ist` is the scheduled stop of a box this
 /// process held after the close (Quote 31): a hold was written tonight, and
-/// `secs_ist` lies inside the wrap-aware held-stop window (`[00:30, 07:40)`
-/// IST on regular weekdays under Quote 71, or `[16:25, 07:40)` IST on
-/// configured Muhurat dates). Captures `Utc::now()` once and reconciles any
-/// midnight rollover against `secs_ist` (Wave 49). O(1).
+/// `secs_ist` lies inside the wrap-aware held-stop window (`[16:25, 07:40)`
+/// IST on regular weekdays under Quote 73 and on configured Muhurat dates).
+/// Captures `Utc::now()` once and reconciles any midnight rollover against
+/// `secs_ist` (Wave 49). O(1).
 #[must_use]
 pub fn stop_follows_tonights_hold(secs_ist: u32) -> bool {
     use chrono::Timelike;
@@ -1737,26 +1739,38 @@ mod tests {
             "no hold tonight: stays loud"
         );
         HELD_TONIGHT.store(true, Ordering::Release);
-        // 2026-12-27 (Quote 71, MCX Choice B): held-stop window is [00:30, 07:40) IST.
+        // 2026-12-30 (Quote 73): held-stop window is [16:25, 07:40) IST wrapping midnight.
         assert!(
-            !stop_follows_tonights_hold(t(23, 55)),
-            "23:55 IST is still regular MCX runtime"
+            !stop_follows_tonights_hold(t(16, 25) - 1),
+            "16:24:59 IST stays loud"
         );
         assert!(
-            !stop_follows_tonights_hold(t(0, 5)),
-            "00:05 IST is before the 00:30 stop window"
+            stop_follows_tonights_hold(t(16, 25)),
+            "16:25 IST, the stop window opens"
         );
         assert!(
-            !stop_follows_tonights_hold(t(0, 30) - 1),
-            "00:29:59 IST stays loud"
+            stop_follows_tonights_hold(t(16, 30)),
+            "16:30 IST daily stop of a held box"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(23, 55)),
+            "23:55 IST held past close"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(23, 59)),
+            "23:59 IST before midnight wrap"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(0, 0)),
+            "00:00 IST midnight wrap"
+        );
+        assert!(
+            stop_follows_tonights_hold(t(0, 5)),
+            "00:05 IST post-midnight hold"
         );
         assert!(
             stop_follows_tonights_hold(t(0, 30)),
-            "00:30 IST, the stop window opens"
-        );
-        assert!(
-            stop_follows_tonights_hold(t(0, 35)),
-            "00:35 IST daily stop of a held box"
+            "00:30 IST post-midnight hold"
         );
         assert!(
             stop_follows_tonights_hold(t(1, 30)),
@@ -1785,10 +1799,6 @@ mod tests {
         assert!(
             !stop_follows_tonights_hold(t(11, 0)),
             "mid-session stays loud"
-        );
-        assert!(
-            !stop_follows_tonights_hold(t(16, 30)),
-            "16:30 IST is inside regular MCX Choice B runtime, stays loud"
         );
         HELD_TONIGHT.store(false, Ordering::Release);
     }
@@ -2451,9 +2461,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Wave 47 RT4-#3: on Muhurat dates a held stop in `[16:25, 07:40)` IST
-    /// (wrapping midnight) classifies quiet `ScheduledStop`; on regular
-    /// weekdays only `[00:30, 07:40)` IST does.
+    /// Wave 47 RT4-#3 (updated Quote 73): a held stop in `[16:25, 07:40)` IST
+    /// (wrapping midnight) classifies quiet `ScheduledStop` on both Muhurat
+    /// dates and regular weekdays.
     #[test]
     fn test_stop_follows_tonights_hold_with_muhurat_covers_muhurat_evening_and_regular_overnight() {
         let _guard = HELD_TONIGHT_TEST_LOCK.lock().expect("lock");
@@ -2479,13 +2489,16 @@ mod tests {
         assert!(stop_follows_tonights_hold_with_muhurat(t(7, 39), true));
         assert!(!stop_follows_tonights_hold_with_muhurat(t(7, 40), true));
 
-        // Regular weekday: 16:25..00:29 stays loud; [00:30, 07:40) is quiet.
-        assert!(!stop_follows_tonights_hold_with_muhurat(t(16, 25), false));
-        assert!(!stop_follows_tonights_hold_with_muhurat(t(16, 45), false));
+        // Regular weekday (Quote 73): [16:25, 07:40) IST wrapping midnight is quiet.
+        assert!(!stop_follows_tonights_hold_with_muhurat(t(14, 30), false));
         assert!(!stop_follows_tonights_hold_with_muhurat(
-            t(0, 30) - 1,
+            t(16, 25) - 1,
             false
         ));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(16, 25), false));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(16, 45), false));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(23, 59), false));
+        assert!(stop_follows_tonights_hold_with_muhurat(t(0, 0), false));
         assert!(stop_follows_tonights_hold_with_muhurat(t(0, 30), false));
         assert!(stop_follows_tonights_hold_with_muhurat(t(7, 39), false));
         assert!(!stop_follows_tonights_hold_with_muhurat(t(7, 40), false));

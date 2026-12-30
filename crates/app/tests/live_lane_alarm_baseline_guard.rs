@@ -280,12 +280,15 @@ fn the_two_alarms_watch_the_emf_metrics_directly_not_a_derived_copy() {
         .join("\n");
     let compacted = compact(&text);
 
-    for metric in ["tv_dhan_ws_park_total", "tv_ticks_dropped_total"] {
-        assert!(
-            compacted.contains(&format!("metric_name=\"{metric}\"")),
-            "the alarm on {metric} no longer watches {metric} directly"
-        );
-    }
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): paid counter alarms
+    // (`dhan_socket_parked`, `ticks_dropped`) were retired while the free
+    // single-writer sparse `> 0` `/metrics` log filters stay intact and
+    // Slot #6 (`dhan_no_ticks_flowing`) remains live.
+    assert!(
+        compacted.contains("resource\"aws_cloudwatch_metric_alarm\"\"dhan_no_ticks_flowing\"")
+            && compacted.contains("metric_name=\"tv_dhan_feed_last_tick_age_secs\""),
+        "Slot #6 dhan_no_ticks_flowing must stay live on tv_dhan_feed_last_tick_age_secs"
+    );
     assert!(
         !text.contains("_host_total"),
         "a derived `*_host_total` series is back in live-lane-alarms.tf.\n\
@@ -522,41 +525,42 @@ fn the_wal_dropped_alarm_names_both_outcomes_it_actually_covers() {
     let tf = fs::read_to_string(root.join("deploy/aws/terraform/live-lane-alarms.tf"))
         .expect("read live-lane-alarms.tf");
 
-    // Slice to THIS alarm. Without the slice the assertions below pass on any
-    // sibling alarm in the file that happens to carry the words — the vacuity
-    // this file's own header records learning the hard way.
-    let start = tf
-        .find("resource \"aws_cloudwatch_metric_alarm\" \"dhan_wal_dropped\"")
-        .expect("the dhan_wal_dropped alarm resource must exist");
-    let body = &tf[start..];
-    let end = body.find("\nresource ").map_or(body.len(), |offset| offset);
-    let alarm = &body[..end];
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `dhan_wal_dropped` alarm was
+    // retired while the free sparse `/metrics` filter and WS-SPILL-01/02
+    // `errcode-data-loss` coverage remain. If the alarm ever returns, enforce
+    // its two-outcome description checks unchanged; always verify the
+    // `pool_supervisor.rs` log fields below.
+    let live: String = tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(start) = live.find("resource \"aws_cloudwatch_metric_alarm\" \"dhan_wal_dropped\"")
+    {
+        let body = &live[start..];
+        let end = body.find("\nresource ").map_or(body.len(), |offset| offset);
+        let alarm = &body[..end];
 
-    assert!(
-        alarm.contains("tv_dhan_ws_wal_dropped_total"),
-        "the sliced alarm is not the one that watches the WAL-drop counter"
-    );
-
-    // The distinguishing FIELD NAMES are what an operator greps for, so they
-    // are what the alarm must name — not a paraphrase of the two outcomes.
-    for phrase in ["degraded_on_this_socket", "lost_on_this_socket"] {
         assert!(
-            alarm.contains(phrase),
-            "tv-<env>-dhan-wal-dropped's description does not name `{phrase}`.\n\
-             The counter covers a RECOVERABLE outcome and an UNRECOVERABLE one, \
-             and these two log fields are the only way to tell them apart. A \
-             description that names neither tells the operator data is gone \
-             when most of it reached the database."
+            alarm.contains("tv_dhan_ws_wal_dropped_total"),
+            "the sliced alarm is not the one that watches the WAL-drop counter"
+        );
+        for phrase in ["degraded_on_this_socket", "lost_on_this_socket"] {
+            assert!(
+                alarm.contains(phrase),
+                "tv-<env>-dhan-wal-dropped's description does not name `{phrase}`."
+            );
+        }
+        assert!(
+            !alarm.contains("There is no second signal for this condition"),
+            "the description still claims there is no second signal."
+        );
+    } else {
+        assert!(
+            live.contains("suffix = \"dhan_ws_wal_dropped_total\""),
+            "free sparse filter for tv_dhan_ws_wal_dropped_total disappeared from live-lane-alarms.tf"
         );
     }
-
-    assert!(
-        !alarm.contains("There is no second signal for this condition"),
-        "the description still claims there is no second signal.\n\
-         There is: the ring took the frame in the CapturedLiveOnly case and its \
-         ticks are folded and persisted. That sentence is what made the page \
-         over-state a degrade as total loss."
-    );
 
     // The phrases are only useful if the emitter really writes them. A
     // description pointing at a log line nobody logs is worse than no

@@ -9,13 +9,8 @@
 # preserved across the upgrade.
 #
 # This is READY-TO-FIRE TOOLING, not an actual upgrade. The instance-type
-# LOCK is r8g.large everywhere (Quotes 32/33, 2026-10-21; Terraform validation +
-# instance_type_lock_guard.rs) per operator Quote 13 (2026-08-08, the
-# 13-timeframe + current-day tick-retention sizing) and CONFIRMED FINAL by
-# Quote 15 (2026-08-12, "this is our finalsied instancue ... just sue this
-# evrywhere neitlrey"). This supersedes the Quote 8 t4g.medium lock the
-# paragraph here used to name, and the 2026-08-07 t4g.large attempt that AWS
-# refused with InsufficientInstanceCapacity and that was rolled back.
+# LOCK is t4g.large everywhere (Quote 73, 2026-12-30; Terraform validation +
+# instance_type_lock_guard.rs) superseding r8g.large (Quotes 32/33) and Quote 13/15.
 # Flipping the lock to a different type requires a dated operator quote + the
 # 4-file lock update FIRST (see daily-universe-scope-expansion-2026-05-27.md
 # §7 Mechanical Rule 1). This script is the MANUAL fallback for the
@@ -53,18 +48,18 @@
 #
 # Usage:
 #   ./scripts/aws-upgrade-instance.sh                       # type flip only, guarded
-#                                                           # (t4g.medium target auto-sets QDB_MEM_LIMIT=1g)
+#                                                           # (t4g.large target auto-sets QDB_MEM_LIMIT=3g)
 #   ./scripts/aws-upgrade-instance.sh --dry-run             # print actions, change nothing
 #   ./scripts/aws-upgrade-instance.sh --force               # bypass market-hours guard
-#   ./scripts/aws-upgrade-instance.sh --from r8g.large --to t4g.medium \
-#        --qdb-mem 1g
-#   ./scripts/aws-upgrade-instance.sh --ebs-size 60         # ONLY grow the disk (no type change)
-#   ./scripts/aws-upgrade-instance.sh --qdb-mem 1g --apply-ssm  # retune QuestDB, send via SSM
-#   ./scripts/aws-upgrade-instance.sh --from t4g.medium --to r8g.large \
-#        --qdb-mem 4g                                       # emergency roll-UP direction
+#   ./scripts/aws-upgrade-instance.sh --from r8g.large --to t4g.large \
+#        --qdb-mem 3g
+#   ./scripts/aws-upgrade-instance.sh --ebs-size 40         # ONLY grow the disk (no type change)
+#   ./scripts/aws-upgrade-instance.sh --qdb-mem 3g --apply-ssm  # retune QuestDB, send via SSM
+#   ./scripts/aws-upgrade-instance.sh --from t4g.large --to r8g.large \
+#        --qdb-mem 6g                                       # emergency roll-UP direction
 #
-# NOTE: a t4g.medium target auto-defaults QDB_MEM_LIMIT=1g and an r8g.large
-#   target auto-defaults QDB_MEM_LIMIT=4g (persisted in repo/deploy/docker/.env)
+# NOTE: a t4g.medium target auto-defaults QDB_MEM_LIMIT=1g, t4g.large → 3g,
+#   and r8g.large → 6g (persisted in repo/deploy/docker/.env)
 #   so the QuestDB ceiling always lands COUPLED to the host RAM change.
 #   Pass an explicit --qdb-mem to override.
 #
@@ -82,8 +77,8 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 ENV="${TV_ENV:-prod}"
 REGION="${AWS_REGION:-ap-south-1}"          # ap-south-1 Mumbai per aws-budget.md
-FROM_TYPE="${FROM_TYPE:-r8g.xlarge}"        # the prior locked type to flip FROM (overridable)
-TO_TYPE="${TO_TYPE:-r8g.large}"             # operator lock 2026-10-21 §7 Quotes 32/33 (was r8g.xlarge, Quote 13)
+FROM_TYPE="${FROM_TYPE:-r8g.large}"         # the prior locked type to flip FROM (overridable)
+TO_TYPE="${TO_TYPE:-t4g.large}"             # operator lock 2026-12-30 Quote 73 (was r8g.large, Quotes 32/33)
 # NOTE (2026-08-08): this script does an IN-PLACE stop/modify/start, which can
 # only ever land in the instance's EXISTING availability zone. It therefore
 # CANNOT deliver the multi-AZ escape that Quote 13 also authorizes — if the
@@ -179,7 +174,7 @@ is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
 if [ -n "$EBS_SIZE" ]; then
   is_uint "$EBS_SIZE" || die "--ebs-size must be a positive integer (GB)."
-  { [ "$EBS_SIZE" -ge 10 ] && [ "$EBS_SIZE" -le 150 ]; } || die "--ebs-size must be 10–150 GB (Quote 51: no bigger disk than the 150 GB root)."
+  { [ "$EBS_SIZE" -ge 10 ] && [ "$EBS_SIZE" -le 40 ]; } || die "--ebs-size must be 10–40 GB (Quote 73: no bigger disk than the 40 GB root)."
 fi
 if [ -n "$EBS_IOPS" ]; then
   is_uint "$EBS_IOPS" || die "--ebs-iops must be a positive integer."
@@ -202,10 +197,9 @@ if [ -n "$QDB_MEM" ]; then
 fi
 # --apply-ssm needs something to send. Allow it without an explicit --qdb-mem
 # ONLY when the target has an auto-defaulted QDB_MEM below (t4g.medium → 1g,
-# r8g.large → 4g, coupled after instance discovery) — so there WILL be a value
-# to send. For any other target, --apply-ssm with no --qdb-mem sends nothing.
+# t4g.large → 3g, r8g.large → 6g, coupled after instance discovery).
 [ "$APPLY_SSM" -eq 1 ] && [ -z "$QDB_MEM" ] \
-  && [ "$TO_TYPE" != "r8g.large" ] && [ "$TO_TYPE" != "t4g.medium" ] \
+  && [ "$TO_TYPE" != "t4g.large" ] && [ "$TO_TYPE" != "r8g.large" ] && [ "$TO_TYPE" != "t4g.medium" ] \
   && die "--apply-ssm requires --qdb-mem (nothing to send otherwise)."
 
 WANT_EBS=0
@@ -269,15 +263,10 @@ fi
 # the operator passed wins (already validated above).
 if [ -z "$QDB_MEM" ]; then
   case "$TO_TYPE" in
-    t4g.medium)
-      QDB_MEM="1g"
-      ok "Target t4g.medium (4 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (set in repo/deploy/docker/.env at Step 8, coupled to the downsize)." ;;
-    r8g.large)
-      QDB_MEM="6g"
-      ok "Target r8g.large (16 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (4/10 of the host, the deploy formula; Quotes 32/33; set in repo/deploy/docker/.env at Step 8, coupled to the resize)." ;;
-    r8g.xlarge)
-      QDB_MEM="12g"
-      ok "Target r8g.xlarge (32 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (operator Quote 13, 2026-08-08 — §7 Rule 2 sizes QuestDB at 8-16 GB of the 32 GiB budget; set in repo/deploy/docker/.env at Step 8, coupled to the resize)." ;;
+    t4g.medium) QDB_MEM="1g"; ok "Target t4g.medium (4 GiB): defaulting QuestDB mem_limit to ${QDB_MEM}." ;;
+    t4g.large) QDB_MEM="3g"; ok "Target t4g.large (8 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (Quote 73)." ;;
+    r8g.large) QDB_MEM="6g"; ok "Target r8g.large (16 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (Quotes 32/33)." ;;
+    r8g.xlarge) QDB_MEM="12g"; ok "Target r8g.xlarge (32 GiB): defaulting QuestDB mem_limit to ${QDB_MEM} (Quote 13)." ;;
     *) : ;; # no auto-default for other targets — --qdb-mem is explicit-only
   esac
 fi
@@ -534,9 +523,9 @@ fi
 
 log "Done."
 if [ "$DO_TYPE_FLIP" -eq 1 ]; then
-  printf '  Upgrade complete: %s → %s, EIP preserved.\n' "$FROM_TYPE" "$TO_TYPE"
+  printf '  Upgrade complete: %s → %s (EIP: %s).\n' "$FROM_TYPE" "$TO_TYPE" "${EIP_BEFORE:-None}"
 fi
-printf '  Next: confirm the app booted (make doctor / CloudWatch tv_boot_completed) and ticks are flowing.\n'
+printf '  Next: confirm the app booted (make doctor / journalctl -u tickvault) and ticks are flowing.\n'
 printf '  Lock note: a NEW production instance-type lock (e.g. r8g.large) requires a dated\n'
 printf '  operator quote + the 4-file update (daily-universe-scope-expansion-2026-05-27.md §7\n'
 printf '  Mechanical Rule 1) + the instance_type_lock_guard.rs ratchet BEFORE the flip is permanent.\n'

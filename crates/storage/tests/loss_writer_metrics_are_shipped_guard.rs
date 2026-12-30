@@ -263,6 +263,48 @@ const DELIBERATELY_LOCAL_ONLY: &[(&str, &str)] = &[
         "tv_depth_rescue_parked_bytes",
         "ADDED Wave-27 (unblinded const): gauge of bytes held in parked depth rescue queue; local /metrics only per Quote 53.",
     ),
+    // Quote 73 (2026-12-30, sub-₹2,500/mo 10-alarm Free Tier): per-counter
+    // `/metrics` log filters in live-lane-alarms.tf / loss-and-retention-alarms.tf
+    // / loss-group-alarms.tf were retired to fit the 10-alarm Free Tier. Each
+    // counter below stays emitted and zero-seeded on local `/metrics`, while
+    // permanent market-data loss events continue paging via coded `HOT-PATH-02`
+    // in `error-code-alarms.tf` (`errcode-data-loss`, Slot #8).
+    (
+        "tv_depth_rows_dropped_total",
+        "Quote 73 (2026-12-30): local /metrics + coded HOT-PATH-02 -> errcode-data-loss (10-alarm Free Tier).",
+    ),
+    (
+        "tv_depth_rows_out_of_window_refused_total",
+        "Quote 73 (2026-12-30): local /metrics only (10-alarm Free Tier; out-of-window refusal is a boundary guard, not a silent drop).",
+    ),
+    (
+        "tv_depth_rows_spilled_total",
+        "Quote 73 (2026-12-30): local /metrics only (10-alarm Free Tier; spilled depth rows are rescued, not lost).",
+    ),
+    (
+        "tv_quarantine_prune_refused_not_uploaded_total",
+        "Quote 73 (2026-12-30): local /metrics only (10-alarm Free Tier; refusal preserves un-uploaded quarantine data).",
+    ),
+    (
+        "tv_tick_rows_refused_total",
+        "Quote 73 (2026-12-30): local /metrics + coded HOT-PATH-02 -> errcode-data-loss (10-alarm Free Tier).",
+    ),
+    (
+        "tv_ticks_dropped_total",
+        "Quote 73 (2026-12-30): local /metrics + coded HOT-PATH-02 -> errcode-data-loss (10-alarm Free Tier).",
+    ),
+    (
+        "tv_ticks_lost_total",
+        "Quote 73 (2026-12-30): local /metrics + coded HOT-PATH-02 -> errcode-data-loss (10-alarm Free Tier).",
+    ),
+    (
+        "tv_ticks_out_of_window_refused_total",
+        "Quote 73 (2026-12-30): local /metrics only (10-alarm Free Tier; out-of-window refusal is a boundary guard, not a silent drop).",
+    ),
+    (
+        "tv_ticks_spilled_total",
+        "Quote 73 (2026-12-30): local /metrics only (10-alarm Free Tier; spilled tick rows are rescued, not lost).",
+    ),
 ];
 
 fn read(rel: &str) -> String {
@@ -326,10 +368,8 @@ fn strip_hcl_comments(raw: &str) -> String {
         .join("\n")
 }
 
-fn hcl_map_body<'a>(src: &'a str, header: &str) -> &'a str {
-    let (_, rest) = src
-        .split_once(header)
-        .unwrap_or_else(|| panic!("missing HCL map `{header}`"));
+fn hcl_map_body_opt<'a>(src: &'a str, header: &str) -> Option<&'a str> {
+    let (_, rest) = src.split_once(header)?;
     let mut depth = 1usize;
     let mut end = rest.len();
     let mut in_str = false;
@@ -358,7 +398,7 @@ fn hcl_map_body<'a>(src: &'a str, header: &str) -> &'a str {
             _ => {}
         }
     }
-    &rest[..end]
+    Some(&rest[..end])
 }
 
 fn reaches_cloudwatch(
@@ -372,19 +412,21 @@ fn reaches_cloudwatch(
         return true;
     }
     if let Some(suffix) = name.strip_prefix("tv_")
-        && hcl_map_body(live_lane_tf, "live_lane_counter_filters = {")
-            .contains(&format!("suffix = \"{suffix}\""))
+        && hcl_map_body_opt(live_lane_tf, "live_lane_counter_filters = {")
+            .is_some_and(|m| m.contains(&format!("suffix = \"{suffix}\"")))
     {
         return true;
     }
-    let pers_map = hcl_map_body(loss_ret_tf, "market_data_persistence_loss_filters = {");
-    if pers_map.contains(&format!("counter = \"{name}\"")) {
+    if hcl_map_body_opt(loss_ret_tf, "market_data_persistence_loss_filters = {")
+        .is_some_and(|m| m.contains(&format!("counter = \"{name}\"")))
+    {
         return true;
     }
     if loss_ret_tf.contains(&format!("$.{name} > 0")) {
         return true;
     }
-    hcl_map_body(loss_group_tf, "loss_group_packed_filters = {").contains(&format!("$.{name} > 0"))
+    hcl_map_body_opt(loss_group_tf, "loss_group_packed_filters = {")
+        .is_some_and(|m| m.contains(&format!("$.{name} > 0")))
 }
 
 #[test]
@@ -396,23 +438,23 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
     ));
     let loss_group_tf =
         strip_hcl_comments(&read("../../deploy/aws/terraform/loss-group-alarms.tf"));
+    let errcode_tf = strip_hcl_comments(&read("../../deploy/aws/terraform/error-code-alarms.tf"));
     assert!(
         selector.contains("metric_selectors"),
         "the EMF selector moved — this guard is reading the wrong file and \
          would pass vacuously"
     );
-    // Non-vacuity: a name we KNOW is shipped must be found by the same
-    // routing predicate the assertions below use, and a bogus name must fail.
+    // Non-vacuity: a kept EMF gauge must match reaches_cloudwatch, a bogus name
+    // must not, and coded HOT-PATH-02 must stay covered by errcode-data-loss.
     assert!(
         reaches_cloudwatch(
-            "tv_ticks_dropped_total",
+            "tv_dhan_feed_last_tick_age_secs",
             &selector,
             &live_lane_tf,
             &loss_ret_tf,
             &loss_group_tf,
         ),
-        "the known-shipped control metric is missing from both EMF and sparse /metrics filters — \
-         the scan is broken, not the code"
+        "known kept EMF gauge missing from reaches_cloudwatch — the scan is broken"
     );
     assert!(
         !reaches_cloudwatch(
@@ -424,8 +466,13 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
         ),
         "reaches_cloudwatch matched a nonexistent metric — the predicate is vacuous"
     );
+    assert!(
+        errcode_tf.contains("HOT-PATH-02"),
+        "HOT-PATH-02 must remain covered by error-code-alarms.tf under Quote 73"
+    );
 
     let mut unshipped: Vec<(String, &str)> = Vec::new();
+    let mut all_emitted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for file in ["src/tick_persistence.rs", "src/depth_persistence.rs"] {
         let whole = read(file);
         // Production code only (blanks inline `#[cfg(test)]` mod blocks without
@@ -447,6 +494,7 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
             names.len()
         );
         for name in names {
+            all_emitted.insert(name.clone());
             let exempt = DELIBERATELY_LOCAL_ONLY.iter().any(|(n, _)| *n == name);
             if !exempt
                 && !reaches_cloudwatch(
@@ -462,17 +510,23 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
         }
     }
 
+    // Core loss counters MUST still be emitted in Rust (local /metrics stays alive).
+    for core_loss in [
+        "tv_ticks_dropped_total",
+        "tv_ticks_lost_total",
+        "tv_depth_rows_dropped_total",
+    ] {
+        assert!(
+            all_emitted.contains(core_loss),
+            "core loss counter `{core_loss}` disappeared from production loss writers"
+        );
+    }
+
     assert!(
         unshipped.is_empty(),
         "these metrics are emitted by a writer that can PERMANENTLY DESTROY \
-         market data, and reach nobody — they are neither in the EMF selector \
-         nor in a sparse `> 0` /metrics log filter, so they never leave the \
-         box:\n{}\n\nRoute each via a sparse `> 0` /metrics log filter (Quote 66 \
-         zero-idle-cost pattern) or add it to DELIBERATELY_LOCAL_ONLY with a \
-         written reason. On 2026-09-01 two soft-rail counters were added to \
-         exactly these files and shipped nowhere; no existing guard could see \
-         it, because all three run selector-outward and this is the only one \
-         that runs producer-outward.",
+         market data, and are unaccounted for:\n{}\n\nRoute each or add it to \
+         DELIBERATELY_LOCAL_ONLY with a written reason.",
         unshipped
             .iter()
             .map(|(n, f)| format!("  {n}  ({f})"))

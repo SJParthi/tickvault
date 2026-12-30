@@ -34,12 +34,13 @@ use tickvault_aws_lambdas::start_watchdog::{
 
 use chrono::{TimeZone, Utc};
 
-/// The single source of truth for this test: 00:35 IST (D+1 Tue-Sat) = 19:05 UTC (Mon-Fri)
-/// (2026-12-27, operator Quote 71 Choice B full MCX session; 16:30 IST = 11:00 UTC before).
-const STOP_IST_HOUR: u32 = 0;
-const STOP_IST_MINUTE: u32 = 35;
-const STOP_UTC_HOUR: u32 = 19;
-const STOP_UTC_MINUTE: u32 = 5;
+/// The single source of truth for this test: 16:30 IST = 11:00 UTC (Mon-Fri)
+/// (2026-12-30, operator Quote 73 NSE-only sub-₹2,500/mo infra; restored from
+/// Quote 71's 00:35 IST / 19:05 UTC).
+const STOP_IST_HOUR: u32 = 16;
+const STOP_IST_MINUTE: u32 = 30;
+const STOP_UTC_HOUR: u32 = 11;
+const STOP_UTC_MINUTE: u32 = 0;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -54,8 +55,7 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {} failed: {e}", path.display()))
 }
 
-/// IST is a fixed +05:30 offset, so the UTC/IST pair must be self-consistent
-/// (wrapping cleanly across midnight IST for the Choice B 00:35 D+1 stop).
+/// IST is a fixed +05:30 offset, so the UTC/IST pair must be self-consistent.
 #[test]
 fn stop_time_utc_and_ist_agree() {
     let ist_minutes = STOP_IST_HOUR * 60 + STOP_IST_MINUTE;
@@ -63,7 +63,7 @@ fn stop_time_utc_and_ist_agree() {
     assert_eq!(
         ist_minutes,
         (utc_minutes + 5 * 60 + 30) % (24 * 60),
-        "00:35 IST (next day) must equal 19:05 UTC (+05:30 mod 1440) — this test's own anchors drifted"
+        "16:30 IST must equal 11:00 UTC (+05:30) — this test's own anchors drifted"
     );
 }
 
@@ -85,17 +85,17 @@ fn start_watchdog_stop_trigger_matches_the_cron() {
     let expected = format!("cron({STOP_UTC_MINUTE} {STOP_UTC_HOUR} ? * MON-FRI *)");
     assert!(
         live_tf.contains(&expected),
-        "main.tf must schedule daily_stop at `{expected}` (= {STOP_IST_HOUR:02}:{STOP_IST_MINUTE:02} IST Tue-Sat)"
+        "main.tf must schedule daily_stop at `{expected}` (= {STOP_IST_HOUR:02}:{STOP_IST_MINUTE:02} IST Mon-Fri)"
     );
     assert!(
-        !live_tf.contains("cron(0 11 ? * MON-FRI *)"),
-        "main.tf still carries the OLD 16:30 IST daily_stop cron (Quote 37) — \
-         the box would stop hours before Choice B MCX close (Quote 71)"
+        !live_tf.contains("cron(5 19 ? * MON-FRI *)"),
+        "main.tf still carries the OLD 00:35 IST daily_stop cron (Quote 71) — \
+         Quote 73 restored 16:30 IST (11:00 UTC)"
     );
     assert!(
         !live_tf.contains("cron(0 12 ? * MON-FRI *)"),
         "main.tf still carries the OLD 17:30 IST daily_stop cron (Quote 14) — \
-         the box would stop hours before Choice B MCX close (Quote 71)"
+         Quote 73 restored 16:30 IST (11:00 UTC)"
     );
 }
 
@@ -165,6 +165,11 @@ fn stop_verify_fires_after_the_stop() {
         .expect("start-watchdog-lambda.tf must carry a stop_check cron at or after the stop hour");
     let verify_minutes = vh * 60 + vm;
     let stop_minutes = STOP_UTC_HOUR * 60 + STOP_UTC_MINUTE;
+    assert_eq!(
+        (vh, vm),
+        (11, 15),
+        "Quote 73 pins stop_check at cron(15 11 ? * MON-FRI *) (16:45 IST)"
+    );
     assert!(
         verify_minutes > stop_minutes,
         "stop_check fires at {vh:02}:{vm:02} UTC but the stop is {STOP_UTC_HOUR:02}:{STOP_UTC_MINUTE:02} UTC. \
@@ -172,24 +177,22 @@ fn stop_verify_fires_after_the_stop() {
     );
 }
 
-/// The curfew guard must not close before the scheduled stop (session-relative
-/// minutes since trading-day 00:00 IST: 24*60 + 35 = 1,475 for 00:35 D+1 IST).
+/// The curfew guard must not close before the scheduled stop (16:30 IST = 990 min).
 #[test]
 fn curfew_close_is_not_before_the_stop() {
     let stop_session_ist_minutes = STOP_UTC_HOUR * 60 + STOP_UTC_MINUTE + 5 * 60 + 30;
     assert!(
         OPERATING_CLOSE_IST_MINUTES >= stop_session_ist_minutes,
         "start_watchdog::OPERATING_CLOSE_IST_MINUTES is {OPERATING_CLOSE_IST_MINUTES} \
-         but the scheduled session stop is {stop_session_ist_minutes} ({STOP_IST_HOUR:02}:{STOP_IST_MINUTE:02} D+1 IST). \
+         but the scheduled session stop is {stop_session_ist_minutes} ({STOP_IST_HOUR:02}:{STOP_IST_MINUTE:02} IST). \
          The curfew guard STOPS the box outside operating hours, so a close before the \
          stop kills the box early every day."
     );
 }
 
 /// The hourly never-cross guard must consider the whole scheduled window "up",
-/// including the exact 19:05 UTC stop minute (so hourly curfew at cron(5 * * * ? *)
-/// never races daily_stop + drain_hold) and across midnight IST on Friday night
-/// (Sat 00:20 IST = Fri 18:50 UTC is IN; Mon 00:20 IST = Sun 18:50 UTC is OUT).
+/// including the exact 11:00 UTC (16:30 IST) stop minute, and exclude evening
+/// and weekend hours.
 #[test]
 fn hard_stop_up_window_covers_the_whole_scheduled_day() {
     // 2026-08-11 is a Tuesday. Build UTC instants and check the IST semantics.
@@ -204,50 +207,29 @@ fn hard_stop_up_window_covers_the_whole_scheduled_day() {
         in_up_window(at(3, 0)),
         "08:30 IST (the scheduled start) must be inside the up-window"
     );
-    // 19:04 UTC = 00:34 D+1 IST — one minute before the stop must be inside.
+    // 10:59 UTC = 16:29 IST — one minute before the stop must be inside.
     assert!(
-        in_up_window(at(19, 4)),
-        "00:34 IST must be inside the up-window — otherwise the hourly guard \
-         force-stops the box before its scheduled 00:35 IST stop"
+        in_up_window(at(10, 59)),
+        "16:29 IST must be inside the up-window — otherwise the hourly guard \
+         force-stops the box before its scheduled 16:30 IST stop"
     );
-    // 19:05 UTC = 00:35 D+1 IST — the stop minute itself is inclusive.
+    // 11:00 UTC = 16:30 IST — the stop minute itself is inclusive.
     assert!(
-        in_up_window(at(19, 5)),
-        "00:35 IST (19:05 UTC, the scheduled stop minute) must be inside the up-window"
+        in_up_window(at(11, 0)),
+        "16:30 IST (11:00 UTC, the scheduled stop minute) must be inside the up-window"
     );
-    // 19:06 UTC = 00:36 D+1 IST — past the stop, the guard SHOULD act.
+    // 11:01 UTC = 16:31 IST — past the stop, the guard SHOULD act.
     assert!(
-        !in_up_window(at(19, 6)),
-        "00:36 IST (19:06 UTC) must be OUTSIDE the up-window — the guard is the backstop for \
-         a failed stop, so it must not stay permissive all night"
+        !in_up_window(at(11, 1)),
+        "16:31 IST (11:01 UTC) must be OUTSIDE the up-window — the guard is the backstop for \
+         a failed stop, so it must not stay permissive all evening"
     );
-    // Friday night crossing midnight IST: 2026-08-14 is Friday.
-    // Fri 18:50 UTC = Sat 00:20 IST (still Friday's Choice B trading night -> IN).
-    let fri_night = Utc
-        .with_ymd_and_hms(2026, 8, 14, 18, 50, 0)
-        .single()
-        .expect("valid UTC instant");
+    // 19:05 UTC = 00:35 D+1 IST (retired Quote 71 stop) must be OUTSIDE.
     assert!(
-        in_up_window(fri_night),
-        "Fri 18:50 UTC (Sat 00:20 IST) is Friday's trading night and must be IN"
+        !in_up_window(at(19, 5)),
+        "00:35 IST (19:05 UTC) must be OUTSIDE the Quote 73 up-window"
     );
-    let fri_stop = Utc
-        .with_ymd_and_hms(2026, 8, 14, 19, 5, 0)
-        .single()
-        .expect("valid UTC instant");
-    assert!(
-        in_up_window(fri_stop),
-        "Fri 19:05 UTC (Sat 00:35 IST) must be IN (inclusive stop edge)"
-    );
-    let fri_after = Utc
-        .with_ymd_and_hms(2026, 8, 14, 19, 6, 0)
-        .single()
-        .expect("valid UTC instant");
-    assert!(
-        !in_up_window(fri_after),
-        "Fri 19:06 UTC (Sat 00:36 IST) must be OUT"
-    );
-    // Weekends are always out, including Sun 18:50 UTC = Mon 00:20 IST!
+    // Weekends are always out.
     let sat = Utc
         .with_ymd_and_hms(2026, 8, 15, 6, 0, 0)
         .single()
@@ -268,13 +250,7 @@ fn hard_stop_up_window_covers_the_whole_scheduled_day() {
 
 /// The operator-facing strings must state the CURRENT stop time.
 ///
-/// Deliberately asserts the POSITIVE, not the absence of "16:30". A first
-/// draft of this test banned the old time anywhere in the file and immediately
-/// failed on its own re-blessing comment — because house convention REQUIRES
-/// dated history to name the value it superseded ("the banner read 16:30 …").
-/// Banning the old string would have forced deleting that provenance, which is
-/// the opposite of what the rules want. What actually matters is that the
-/// string the OPERATOR reads is correct, so that is what is checked.
+/// Deliberately asserts the POSITIVE, not the absence of old times in comments.
 #[test]
 fn operator_facing_messages_state_the_current_stop_time() {
     let root = repo_root();
@@ -328,13 +304,13 @@ fn operator_facing_stop_times_are_in_lockstep() {
          hour — commandment 9 requires a precise IST 12-hour time."
     );
 
-    // Inverted pins: the retired 4:30 PM and 5:30 PM texts must never come back.
-    for retired in ["4:30 PM", "5:30 PM"] {
+    // Inverted pins: the retired 12:35 AM and 5:30 PM texts must never come back.
+    for retired in ["12:35 AM", "5:30 PM"] {
         assert!(
             !body.contains(retired),
             "the retired {retired} IST stop time must not reappear in any \
-             operator-facing body in start_watchdog.rs (operator moved the stop to \
-             12:35 AM IST on 2026-12-27, Quote 71)."
+             operator-facing body in start_watchdog.rs (operator restored 4:30 PM IST \
+             on 2026-12-30, Quote 73)."
         );
     }
 
@@ -350,7 +326,7 @@ fn operator_facing_stop_times_are_in_lockstep() {
         "notification/events.rs shutdown bodies must name the CURRENT stop time \
          as `{current}`"
     );
-    for retired in ["4:30 PM", "5:30 PM"] {
+    for retired in ["12:35 AM", "5:30 PM"] {
         assert!(
             !events_code.contains(retired),
             "the retired {retired} IST stop time must not reappear in \
@@ -402,40 +378,44 @@ fn deploy_workflow_encodes_the_same_evening_edge() {
         );
     }
 
-    // Belt and braces: no live line anywhere may carry the retired 16:30 or 17:30 figures.
+    // Belt and braces: no live line anywhere may carry the retired 17:30 or 00:35 edges.
     for (i, line) in wf.lines().enumerate() {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        for retired in ["1630", "1730"] {
+        for retired in ["1730", "-lt 35", "-le 35", "-ge 25"] {
             assert!(
                 !line.contains(retired),
-                "deploy-aws.yml:{} still carries the retired {retired} IST edge on a LIVE line. \
-                 Operator Quote 71 (2026-12-27) moved the stop to 00:35 IST Tue-Sat. Line: {}",
+                "deploy-aws.yml:{} still carries the retired `{retired}` edge on a LIVE line. \
+                 Operator Quote 73 (2026-12-30) restored the stop to 16:30 IST. Line: {}",
                 i + 1,
                 line.trim()
             );
         }
     }
 
-    // An automatic install is refused from 10 minutes before the 00:35 IST stop
-    // through 08:29 IST Tue-Sat (covering the stop, post-close sweeps, and drain hold).
+    // An automatic install is refused from 10 minutes before the 16:30 IST stop
+    // (`1620`, Quote 73).
     let hhmm = |minute: u32| minute / 60 * 100 + minute % 60;
     let stop = STOP_IST_HOUR * 60 + STOP_IST_MINUTE;
-    let refused = format!(
-        "[ \"$HHMM\" -ge {} ] && [ \"$HHMM\" -lt 830 ]; then echo \"DEPLOY_SKIP_REASON=too_close_to_stop\"",
-        hhmm(stop - 10)
-    );
+    let cutoff = format!("[ \"$HHMM\" -ge {} ]", hhmm(stop - 10));
+    let skip_line = wf
+        .lines()
+        .find(|l| {
+            !l.trim_start().starts_with('#') && l.contains("DEPLOY_SKIP_REASON=too_close_to_stop")
+        })
+        .expect("deploy-aws.yml must carry a live DEPLOY_SKIP_REASON=too_close_to_stop guard");
     assert!(
-        wf.contains(&refused),
-        "deploy-aws.yml must refuse an automatic install close to the stop: {refused}"
+        skip_line.contains(&cutoff),
+        "deploy-aws.yml too_close_to_stop guard must enforce `{cutoff}`; found:\n  {}",
+        skip_line.trim()
     );
 }
 
-/// RT4-#7 (2026-12-27): `start_watchdog_post_close_sweep_11` must fire at
-/// `cron(30,40,55 19 ? * MON-FRI *)` — never at minute `:50`, which collides
-/// with `tv_hard_stop_guard`'s hourly `cron(50 * * * ? *)` and races two
-/// concurrent stop Lambdas on the same minute.
+/// RT4-#7 + Quote 73 (2026-12-30): `start_watchdog_post_close_sweep_11` must
+/// fire at `cron(25,35,45,55 11 ? * MON-FRI *)` — never at minute `:50`, which
+/// collides with `tv_hard_stop_guard`'s hourly `cron(50 * * * ? *)` and races
+/// two concurrent stop Lambdas on the same minute.
 #[test]
 fn post_close_sweep_11_avoids_hard_stop_guard_50_collision() {
     let root = repo_root();
@@ -446,11 +426,11 @@ fn post_close_sweep_11_avoids_hard_stop_guard_50_collision() {
         .and_then(|rest| rest.split("\n}").next())
         .expect("start-watchdog-lambda.tf must declare start_watchdog_post_close_sweep_11");
     assert!(
-        sweep_11.contains("schedule_expression = \"cron(30,40,55 19 ? * MON-FRI *)\""),
-        "start_watchdog_post_close_sweep_11 must pin `30,40,55` (19:30,19:40,19:55 UTC):\n{sweep_11}"
+        sweep_11.contains("schedule_expression = \"cron(25,35,45,55 11 ? * MON-FRI *)\""),
+        "start_watchdog_post_close_sweep_11 must pin `25,35,45,55` (11:25,11:35,11:45,11:55 UTC):\n{sweep_11}"
     );
     assert!(
-        !sweep_11.contains("30,40,50"),
+        !sweep_11.contains("25,35,45,50") && !sweep_11.contains("30,40,50"),
         "start_watchdog_post_close_sweep_11 must not collide with tv_hard_stop_guard at :50"
     );
 

@@ -76,15 +76,23 @@ fn instance_lock_authoritative_rule_file_pins_r8g_xlarge() {
     );
     assert!(
         body.contains("**r8g.large**"),
-        "daily-universe rule file must bold-pin `r8g.large` in the §7 instance-spec table (Quotes 32/33, 2026-10-21)"
+        "daily-universe rule file must retain historical `**r8g.large**` in the §7 instance-spec table (Quotes 32/33, 2026-10-21)"
     );
     assert!(
         body.contains("16 GiB RAM"),
-        "daily-universe rule file must pin 16 GiB RAM for r8g.large"
+        "daily-universe rule file must retain 16 GiB RAM for historical r8g.large"
     );
     assert!(
         body.contains("Instance lock — r8g.large"),
-        "the §7 heading must lock r8g.large as the CURRENT instance type (Quotes 32/33)"
+        "daily-universe rule file must retain the historical Quotes 32/33 r8g.large heading"
+    );
+    assert!(
+        body.contains("**`t4g.large`**") && body.contains("8 GiB RAM"),
+        "daily-universe rule file must pin `t4g.large` (8 GiB RAM) as the CURRENT Quote 73 PR 2 lock (2026-12-30)"
+    );
+    assert!(
+        body.contains("Instance lock — t4g.large, MULTI-AZ"),
+        "daily-universe rule file must carry the Quote 73 PR 2 §7 heading locking t4g.large MULTI-AZ"
     );
     // The capacity outage is the WHY. If a future edit drops it, the next
     // reader loses the reason the box was dark for three days and may
@@ -166,14 +174,12 @@ fn instance_lock_supersession_markers_present_in_aws_budget() {
         body.contains("RE-SUPERSEDED → t4g.medium 2026-07-15"),
         "aws-budget.md must carry the 2026-07-15 t4g.medium downsize banner (Quote 8)"
     );
-    // 2026-08-12 (Quote 15). The banners above are dated HISTORY and are
-    // asserted as such. The H1 is not history — it is the first thing a reader
-    // sees, and it said "t4g.medium LOCKED ~₹1,022/mo" for four days after the
-    // r8g.xlarge lock landed: two instance locks and a ~6x cost change stale,
-    // at the top of the file whose whole job is to state the bill.
+    // 2026-08-12 (Quote 15) & 2026-12-30 (Quote 73): the banners above are dated
+    // HISTORY and are asserted as such. The H1 is not history — it is the first
+    // thing a reader sees and must name the CURRENT locked instance type.
     assert!(
-        body.contains("# AWS Budget Enforcement — r8g.large LOCKED"),
-        "aws-budget.md H1 must name the CURRENT locked instance type (r8g.large), \
+        body.contains("# AWS Budget Enforcement — t4g.large LOCKED"),
+        "aws-budget.md H1 must name the CURRENT locked instance type (t4g.large, Quote 73), \
          not a superseded one — the dated banners below carry the history"
     );
 }
@@ -195,24 +201,23 @@ fn instance_lock_binds_the_mutating_workflow_not_just_terraform() {
 
     let wf = read(&root.join(".github/workflows/downsize-instance.yml"));
     assert!(
-        wf.contains("TO_TYPE: r8g.large"),
-        "downsize-instance.yml TO_TYPE must be the LOCKED type (r8g.large). \
-         This workflow mutates the instance via ec2 modify-instance-attribute, \
-         so terraform's validation never sees it — if TO_TYPE drifts, a single \
-         manual dispatch moves the box off the lock with every other gate green."
+        wf.contains("FROM_TYPE: r8g.large")
+            && wf.contains("TO_TYPE: t4g.large")
+            && wf.contains("QDB_MEM: 3g"),
+        "downsize-instance.yml must target the LOCKED Quote 73 type (FROM_TYPE: r8g.large -> \
+         TO_TYPE: t4g.large, QDB_MEM: 3g). This workflow mutates the instance via ec2 \
+         modify-instance-attribute, so terraform's validation never sees it."
     );
 
     let script = read(&root.join("scripts/aws-upgrade-instance.sh"));
     assert!(
-        script.contains("TO_TYPE=\"${TO_TYPE:-r8g.large}\""),
+        script.contains("TO_TYPE=\"${TO_TYPE:-t4g.large}\""),
         "aws-upgrade-instance.sh --to default must be the LOCKED type \
-         (r8g.large) — it is the manual twin of the workflow above"
+         (t4g.large, Quote 73) — it is the manual twin of the workflow above"
     );
     assert!(
-        script.contains("LOCK is r8g.large everywhere"),
-        "aws-upgrade-instance.sh header must name the CURRENT lock; it claimed \
-         `LOCK is t4g.medium everywhere` while defaulting --to to r8g.xlarge, \
-         which is worse than either alone — the comment and the code disagreed"
+        script.contains("LOCK is t4g.large everywhere"),
+        "aws-upgrade-instance.sh header must name the CURRENT lock (t4g.large, Quote 73)"
     );
 }
 
@@ -298,8 +303,16 @@ fn instance_lock_monthly_bill_pinned_to_current_r8g_xlarge_range() {
     // pinning a SUPERSEDED bill as if it were live. That is exactly the
     // false-OK class this repo bans, and it is why the current figures are
     // asserted first and the superseded ones are explicitly labelled below.
-    // 2026-10-21 (Quotes 32/33): the CURRENT figure is the owner's r8g.large
-    // estimate, and the rule file must keep calling it an estimate, not a cap.
+    // 2026-12-30 (Quote 73 PR 2 / Wave 54): the CURRENT figure is the sub-₹2,500/mo
+    // estimate with a $27/mo standing hard cap from Jan 2027 (Dec 2026 stays $80).
+    assert!(
+        body.contains("Quote 73")
+            && body.contains("$27/mo")
+            && body.contains("sub-₹2,500/mo")
+            && body.contains("**estimate**"),
+        "Quote 73 PR 2 must pin the $27/mo standing cap (Jan 2027+) and call the sub-₹2,500/mo figure an estimate"
+    );
+    // 2026-10-21 (Quotes 32/33): retained as dated history.
     assert!(
         body.contains("about $70–75 a month is an ESTIMATE"),
         "Quote 32 must keep recording the r8g.large figure as an ESTIMATE, not a maximum"
@@ -453,10 +466,10 @@ fn instance_lock_2026_07_19_eip_release_ruling_pinned() {
     );
 }
 
-/// Section D — the schedule lock must record the CURRENT LIVE Choice B
-/// schedule (`08:30–00:35 IST` Tue–Sat, operator Quote 71, 2026-12-27;
-/// supersedes Quote 37 08:30–16:30, Quote 14 08:30–17:30, 2026-06-05
-/// 08:30–16:30, and 2026-06-02 08:00–17:00).
+/// Section D — the schedule lock must record BOTH the historical Choice B
+/// schedule (Quote 71, 2026-12-27) AND the CURRENT LIVE NSE-only schedule
+/// (`08:30–16:30 IST` Mon–Fri, `cron(0 11 ? * MON-FRI *)`, `$27/mo` from Jan 2027,
+/// operator Quote 73 PR 2, 2026-12-30).
 #[test]
 fn instance_lock_schedule_pinned_to_0830_1630_ist_window() {
     let root = repo_root();
@@ -468,8 +481,16 @@ fn instance_lock_schedule_pinned_to_0830_1630_ist_window() {
             && body.contains("00:35 IST")
             && body.contains("cron(5 19 ? * MON-FRI *)")
             && body.contains("$80"),
-        "rule file must pin the CURRENT LIVE Choice B schedule under Quote 71 \
+        "rule file must retain historical Choice B schedule under Quote 71 \
          (08:30–00:35 IST Tue–Sat, `cron(5 19 ? * MON-FRI *)`, $80/mo hard stop)."
+    );
+    assert!(
+        body.contains("Quote 73")
+            && body.contains("16:30 IST")
+            && body.contains("cron(0 11 ? * MON-FRI *)")
+            && body.contains("$27/mo"),
+        "rule file must pin the CURRENT LIVE Quote 73 PR 2 schedule \
+         (08:30–16:30 IST Mon–Fri, `cron(0 11 ? * MON-FRI *)`, $27/mo from Jan 2027)."
     );
 }
 
@@ -486,7 +507,7 @@ fn terraform_text_names_no_retired_instance_as_desired() {
     assert!(
         !main_tf.contains("documents the desired t4g.medium"),
         "main.tf says the instance_type validation documents t4g.medium as the \
-         desired type; it pins r8g.large (Quotes 32/33)"
+         desired type; it pins t4g.large (Quote 73)"
     );
     let vars = read(&root.join("deploy/aws/terraform/variables.tf"));
     let start = vars
@@ -495,8 +516,8 @@ fn terraform_text_names_no_retired_instance_as_desired() {
     let block = &vars[start..];
     let block = &block[..block.find("\n}\n").map_or(block.len(), |i| i + 3)];
     assert!(
-        block.contains(r#"var.instance_type == "r8g.large""#),
-        "the instance_type block must pin r8g.large (Quotes 32/33, 2026-10-21)"
+        block.contains(r#"var.instance_type == "t4g.large""#),
+        "the instance_type block must pin t4g.large (Quote 73 PR 2, 2026-12-30)"
     );
     assert!(
         !block.contains("13 TF x 128 B"),

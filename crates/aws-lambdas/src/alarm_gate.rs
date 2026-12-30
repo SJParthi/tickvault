@@ -85,6 +85,10 @@ pub fn apply_budget_stop_latch(mode: GateMode, budget_latched: bool) -> GateMode
 pub async fn handle(event: Value) -> Result<Value, Error> {
     let alarm_name =
         std::env::var("ALARM_NAME").map_err(|_| Error::from("ALARM_NAME env var is missing"))?;
+    if alarm_name.trim().is_empty() {
+        info!("boot-heartbeat gate skipped: ALARM_NAME is empty (Quote 73 retired alarm)");
+        return Ok(serde_json::json!({ "skipped": "empty_alarm_name" }));
+    }
     let requested = GateMode::from_event(&event);
     let mode = effective_mode(requested, chrono::Utc::now());
     if mode != requested {

@@ -566,42 +566,20 @@ resource "aws_eip" "tv_app" {
   tags = {
     Name = "tv-${var.environment}-eip"
   }
-
-  lifecycle {
-    prevent_destroy = true
-  }
 }
 
-# The attachment. On a morning when Dhan refuses the random address the
-# start-watchdog Lambda (mode address_check) attaches the kept one by itself;
-# with attach_eip = false terraform does not know about that attachment and
-# leaves it alone.
+# The attachment. Quote 73 (2026-12-30): enable_eip=false & attach_eip=false
+# release the fixed EIP (-$3.60/mo); prevent_destroy and the old import block
+# are removed so Terraform cleanly detaches and releases the address.
 resource "aws_eip_association" "tv_app" {
   count               = var.enable_eip && var.attach_eip ? 1 : 0
   allocation_id       = aws_eip.tv_app[0].id
   instance_id         = aws_instance.tv_app.id
   allow_reassociation = true
 
-  # AWS never reports allow_reassociation back, so an imported association
-  # reads as changed and would be REPLACED (detached and attached again) on
-  # the running server. prevent_destroy makes any other forced replace fail
-  # the plan instead. REMOVE prevent_destroy in the change that sets
-  # attach_eip = false, or that plan fails too. It does not stop a plain
-  # revert: deleting this block deletes the guard with it (use the `removed`
-  # block of docs/runbooks/eip-release.md §2).
   lifecycle {
-    ignore_changes  = [allow_reassociation]
-    prevent_destroy = true
+    ignore_changes = [allow_reassociation]
   }
-}
-
-# Takes over the attachment AWS already has, without touching it. Read the id
-# live just before the merge (aws ec2 describe-addresses, AssociationId): a
-# stale id makes every plan fail. DELETE this block in the change that sets
-# attach_eip = false: with the association gone, every later plan would fail.
-import {
-  to = aws_eip_association.tv_app[0]
-  id = "eipassoc-018c7b6e85a05be27"
 }
 
 # ---------------------------------------------------------------------------
@@ -633,8 +611,9 @@ resource "aws_cloudwatch_log_group" "tv_app" {
 #
 # IST offset is UTC+5:30, so:
 #   Weekday start 08:30 IST = 03:00 UTC (Mon-Fri)
-#   Weekday stop  16:30 IST = 11:00 UTC (Mon-Fri)  [2026-10-22 Quote 37; was
-#                 17:30 IST = 12:00 UTC from 2026-08-08, Quote 14]
+#   Weekday stop  16:30 IST = 11:00 UTC (Mon-Fri)  [2026-12-30 Quote 73; was
+#                 00:35 IST Tue-Sat = 19:05 UTC Mon-Fri under Quote 71 MCX,
+#                 and 16:30 IST under Quote 37 / 17:30 IST under Quote 14]
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_event_rule" "daily_start" {
@@ -664,27 +643,28 @@ resource "aws_cloudwatch_event_rule" "daily_start" {
 # IST (11:00 UTC). Start stays 08:30.
 #
 # 2026-12-27 (operator Quote 71, MCX Choice B): stop moved 16:30 -> 00:35 IST
-# Tue-Sat (19:05 UTC Mon-Fri) so MCX evening sessions through 23:55 IST plus
-# post-close drains finish before shutdown. Start stays 08:30 IST (03:00 UTC).
+# Tue-Sat (19:05 UTC Mon-Fri) for MCX evening sessions.
+#
+# 2026-12-30 (operator Quote 73, sub-₹2,500/mo stack): MCX evening retired;
+# stop restored to 16:30 IST (11:00 UTC Mon-Fri). Start stays 08:30 IST (03:00 UTC).
 #
 # KEEP IN LOCKSTEP (each force-stops or false-alarms if it disagrees):
-#   - start-watchdog-lambda.tf stop_check cron -> 00:50 IST, cron(20 19 ? * MON-FRI *)
-#   - start_watchdog.rs STOP_TRIGGER_UTC_HOUR = 19, STOP_TRIGGER_UTC_MINUTE = 5
-#   - start_watchdog.rs OPERATING_CLOSE_IST_MINUTES = 24*60+35 (curfew; inclusive through 19:05 UTC)
-#   - hard_stop_guard.rs in_up_window upper bound = 19:05 UTC (00:35 IST, inclusive)
-#   - shutdown_class.rs SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST = 2,100 (00:35 IST)
-#     and tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST = 88,500
+#   - start-watchdog-lambda.tf stop_check cron -> 16:45 IST, cron(15 11 ? * MON-FRI *)
+#   - start_watchdog.rs STOP_TRIGGER_UTC_HOUR = 11, STOP_TRIGGER_UTC_MINUTE = 0
+#   - start_watchdog.rs OPERATING_CLOSE_IST_MINUTES = 16*60+30 (curfew; inclusive through 11:00 UTC)
+#   - hard_stop_guard.rs in_up_window upper bound = 11:00 UTC (16:30 IST, inclusive)
+#   - shutdown_class.rs SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST = 59,400 (16:30 IST)
 # Pinned by crates/aws-lambdas/tests/stop_window_lockstep_guard.rs and
 # shutdown_class::test_scheduled_daily_stop_matches_the_main_tf_daily_stop_cron.
 #
 # Operator Quote 31 (2026-10-21): this rule now fires the start-watchdog
 # Lambda (mode "daily_stop", target in start-watchdog-lambda.tf), which skips
 # the stop while the app's drain hold says the day's data is still going into
-# the database. The hold can never keep the box past 07:30 IST.
+# the database.
 resource "aws_cloudwatch_event_rule" "daily_stop" {
   name                = "tv-${var.environment}-daily-stop"
-  description         = "Stop tickvault instance at 00:35 IST Tue-Sat (19:05 UTC Mon-Fri) after trading weekdays"
-  schedule_expression = "cron(5 19 ? * MON-FRI *)"
+  description         = "Stop tickvault instance at 16:30 IST (11:00 UTC Mon-Fri) after trading weekdays"
+  schedule_expression = "cron(0 11 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -889,12 +869,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "tv_cold" {
   }
 
   # Raw capture-at-receipt WAL segments (ITEM 45e uploads them here). They are
-  # read back only to rebuild a day. Operator Quote 53 (2026-11-11) + 2026-12-02
-  # sub-₹5,000 cost-cut mandate: move raw-frames/ to Glacier Instant Retrieval
-  # after 1 day (current and noncurrent alike; ~80% cheaper than Standard,
-  # readable at once, nothing deleted or expired).
+  # read back only to rebuild a day. Operator Quote 73 (2026-12-30, sub-₹2,500/mo
+  # stack): remove Day-1 GLACIER_IR (AWS rejects < 90d Glacier IR -> Deep Archive)
+  # and transition Standard -> DEEP_ARCHIVE directly at 30 days (current and
+  # noncurrent alike; nothing deleted, kept forever).
   rule {
-    id     = "raw-frames-glacier-ir"
+    id     = "raw-frames-deep-archive"
     status = "Enabled"
 
     filter {
@@ -902,25 +882,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "tv_cold" {
     }
 
     transition {
-      days          = 1
-      storage_class = "GLACIER_IR"
-    }
-
-    # Operator Quote 68 (2026-12-24): older than 120 days, on to Deep Archive.
-    # 120 keeps the 90-day Glacier Instant minimum. Kept forever; reading one
-    # back needs a restore first (about 12 hours).
-    transition {
-      days          = 120
+      days          = 30
       storage_class = "DEEP_ARCHIVE"
     }
 
     noncurrent_version_transition {
-      noncurrent_days = 1
-      storage_class   = "GLACIER_IR"
-    }
-
-    noncurrent_version_transition {
-      noncurrent_days = 120
+      noncurrent_days = 30
       storage_class   = "DEEP_ARCHIVE"
     }
   }

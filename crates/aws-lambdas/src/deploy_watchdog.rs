@@ -1418,24 +1418,32 @@ mod tests {
         assert!(non_trading_day_skip("instance-start", monday).is_none());
     }
 
-    /// Regression (2026-11-07): with no samples on non-trading days, a
-    /// `notBreaching` binary-sha-stale alarm sent a false "recovered" every
-    /// Saturday after a Friday ALARM. Missing data must keep the state.
+    /// Regression (2026-11-07) + Quote 73 (2026-12-30): `binary_sha_stale` was
+    /// removed under the 10-alarm CloudWatch free-tier cap (the deploy-watchdog
+    /// Lambda + SNS stale-dispatch alert remain intact). If the alarm is ever
+    /// restored, missing data must keep state (`ignore`, never `notBreaching`)
+    /// so non-trading days never emit a false "recovered".
     #[test]
     fn binary_sha_stale_alarm_ignores_missing_data() {
         let tf = include_str!("../../../deploy/aws/terraform/deploy-watchdog-lambda.tf");
-        let start = tf
-            .find("resource \"aws_cloudwatch_metric_alarm\" \"binary_sha_stale\"")
-            .expect("binary_sha_stale alarm");
-        let block = &tf[start..];
-        let block = &block[..block.find("\n\u{7d}\n").unwrap()];
-        let code: String = block
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(code.contains("treat_missing_data = \"ignore\""));
-        assert!(!code.contains("notBreaching"));
+        if let Some(start) =
+            tf.find("resource \"aws_cloudwatch_metric_alarm\" \"binary_sha_stale\"")
+        {
+            let block = &tf[start..];
+            let block = &block[..block.find("\n\u{7d}\n").unwrap()];
+            let code: String = block
+                .lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(code.contains("treat_missing_data = \"ignore\""));
+            assert!(!code.contains("notBreaching"));
+        } else {
+            assert!(
+                !tf.contains("resource \"aws_cloudwatch_metric_alarm\""),
+                "Quote 73 removed all standalone deploy-watchdog CloudWatch alarms"
+            );
+        }
     }
 
     /// The skip runs FIRST in `handle`: before any SSM, GitHub, metric,

@@ -166,47 +166,21 @@ pub const GENERIC_SAFE_LINE: &str = "🔔 Alert received — details are in the 
 ///
 /// O(n) scan per lookup — cold path (a handful of alarm renders per SNS
 /// batch), deliberately not a hash map so the table stays a reviewable literal.
-pub const ALARM_PHRASES: [(&str, &str); 65] = [
-    // ---- capacity + candle building ----
+/// Quote 73 (2026-12-30, sub-₹2,500/mo): CloudWatch Free Tier allows 10
+/// standard alarms at $0/mo; every kept alarm is pinned here and in
+/// `crates/aws-lambdas/tests/alarm_phrase_coverage_guard.rs`.
+pub const ALARM_PHRASES: [(&str, &str); 10] = [
+    // ---- host + hardware health ----
     (
-        "seal-writer-dropped",
-        "Finished candles were thrown away instead of being saved",
-    ),
-    // ---- app + host health ----
-    (
-        "app-log-ingestion-silent",
-        "🖥️ HOST: the app has stopped writing any log lines",
-    ),
-    (
-        "errcode-stream-silent",
-        "The error feed the alarms read has stopped arriving — the app is still reporting errors, so the other alarms are now blind until this is fixed",
-    ),
-    (
-        "binary-sha-stale",
-        "The running app is more than a day behind the latest approved code",
-    ),
-    (
-        "deploy-provenance-blind",
-        "the check that tells you the box is running the latest code cannot run — it is not saying the code is fine, it is saying it does not know",
-    ),
-    (
-        "boot-heartbeat-missing",
-        "The app did not start on time this morning",
+        "instance-status-failed",
+        "The cloud server is failing its health checks",
     ),
     (
         "system-status-failed",
         "The cloud hardware is failing its health checks",
     ),
-    (
-        "market-hours-liveness-missing",
-        "🖥️ HOST: the app has gone silent during market hours",
-    ),
     // ---- disk ----
     ("disk-used-high", "Server disk is almost full"),
-    (
-        "spill-dir-free-low",
-        "Disk space is nearly gone — rescued prices will stop fitting soon",
-    ),
     // ---- database ----
     (
         "questdb-disconnected",
@@ -216,156 +190,19 @@ pub const ALARM_PHRASES: [(&str, &str); 65] = [
         "questdb-wal-suspended",
         "A database table has stopped storing rows while still accepting them — the app retries it by itself once the disk has room; the server log line names the table",
     ),
-    (
-        "wal-suspension-probe-blind",
-        "The check that watches for stuck database tables cannot see anything — a stuck table would not page right now",
-    ),
-    // ---- market data capture + loss ----
-    (
-        "market-data-persistence-loss",
-        "Market prices were LOST — dropped without being rescued to disk",
-    ),
-    (
-        "durable-floor-breach",
-        "The backup copy of incoming prices could not be saved or read back — the prices usually still reach the database; check the free disk space on the server now",
-    ),
-    (
-        "ticks-dropped",
-        "Live prices were dropped before they could be saved",
-    ),
-    ("ticks-lost-spill", "Rescued prices were lost for good"),
-    (
-        "tick-spill-quarantined",
-        "A rescue file of prices was set aside because the database refused it — those prices are not in the database until someone re-sends them",
-    ),
-    (
-        "cold-backup-failing",
-        "Copies of captured market data are not reaching cloud storage — the files are kept on the server, but the disk will fill",
-    ),
-    (
-        "log-lines-dropped",
-        "Log lines were dropped because the log writer fell behind — part of the record is missing",
-    ),
-    // ---- loss groups (noise lock §2.10, 2026-10-05; +10 folded Tier-2 2026-12-03) ----
-    (
-        "market-data-refused",
-        "🔷 DHAN: some received market data could not be saved and was set aside or refused — part of the record is missing",
-    ),
-    (
-        "subscription-coverage-lost",
-        "🔷 DHAN: some planned price or depth connections did not start or did not take their contracts — those contracts are getting no data",
-    ),
-    (
-        "audit-rows-lost",
-        "Some audit history rows could not be saved, or have waited on the server's disk for over 30 minutes — check the database; if rows were lost there is a gap in the record",
-    ),
-    (
-        "durability-sync-failing",
-        "The server could not confirm saved data to disk — a power cut now could lose the newest data",
-    ),
-    (
-        "order-path-dropped",
-        "🔷 DHAN: an order update, fill or price meant for the order system was dropped or refused — check the order book",
-    ),
-    (
-        "safety-bound-or-monitor-blind",
-        "A size limit was reached or a health check could not read the server — something may be going unwatched",
-    ),
     // ---- Dhan live feed ----
-    (
-        "dhan-live-lane-down",
-        "🔷 DHAN: the live market data feed is not running",
-    ),
     (
         "dhan-no-ticks-flowing",
         "🔷 DHAN: connected, but no live prices are arriving",
     ),
+    // ---- coded error alarms ----
     (
-        "dhan-socket-parked",
-        "🔷 DHAN: a market data connection has stopped. The app may be testing it again by itself, so check the log before restarting",
+        "errcode-proc-01",
+        "🖥️ HOST: the server ran out of memory and a program was stopped — check that the trading app is running and what used the memory",
     ),
     (
-        "dhan-wal-dropped",
-        "🔷 DHAN: the backup copy of some live prices could not be saved — the prices usually still reach the database; check the free disk space on the server now",
-    ),
-    (
-        "ws-no-alive-connections",
-        "🔷 DHAN: no live market data connections are up",
-    ),
-    (
-        "live-universe-fallback",
-        "🔷 DHAN: the live feed is not using today's full instrument list — some instruments are not being watched",
-    ),
-    (
-        "token-remaining-low",
-        "🔷 DHAN: access token expires soon — the live price feed stops if it is not renewed",
-    ),
-    // ---- orders + risk ----
-    ("order-audit-chain-loss", "Order history rows were lost"),
-    // ---- helper Lambdas: is it erroring? ----
-    (
-        "budget-killswitch-errors",
-        "The cost kill-switch helper is failing",
-    ),
-    (
-        "hard-stop-guard-errors",
-        "The cost stop-switch helper is failing",
-    ),
-    (
-        "daily-budget-digest-errors",
-        "The daily cost summary helper is failing",
-    ),
-    (
-        "market-hours-gate-errors",
-        "The market-hours alarm switch is failing",
-    ),
-    (
-        "market-hours-gate-not-invoked",
-        "The market-hours alarm switch did not run — its schedule was dropped",
-    ),
-    (
-        "start-watchdog-errors",
-        "The morning start helper is failing",
-    ),
-    (
-        "start-watchdog-not-invoked",
-        "The morning start helper did not run — its schedule was dropped",
-    ),
-    (
-        "instance-status-failed",
-        "The cloud server is failing its health checks",
-    ),
-    (
-        "api-auth-failed",
-        "Someone is repeatedly failing the password check on the operator web pages",
-    ),
-    (
-        "orders-placed-storm",
-        "Far more orders are being placed than expected",
-    ),
-    (
-        "daily-loss-breach",
-        "Today's trading loss has crossed the limit you set",
-    ),
-    (
-        "boot-heartbeat-gate-errors",
-        "The morning start-up alarm switch is failing",
-    ),
-    (
-        "dhan-token-minter-errors",
-        "🔷 DHAN: the daily access-key helper is failing",
-    ),
-    (
-        "dhan-depth-token-minter-errors",
-        "🔷 DHAN: the second (depth-only) account's daily access-key helper is failing — only its extra depth sockets are affected",
-    ),
-    (
-        "telegram-webhook-errors",
-        "The Telegram alert relay itself is failing",
-    ),
-    (
-        "telegram-drops",
-        "Some alerts could not be delivered to this chat",
+        "errcode-data-loss",
+        "A coded server error fired (database write, live feed, disk backup, auth, clock, or cross-check) — check the server log line before assuming data loss",
     ),
     // ---- helper Lambdas: did it run at all? ----
     (
@@ -373,61 +210,8 @@ pub const ALARM_PHRASES: [(&str, &str); 65] = [
         "The cost stop-switch did not run — its schedule was dropped",
     ),
     (
-        "daily-budget-digest-not-invoked",
-        "The daily cost summary did not run — its schedule was dropped",
-    ),
-    (
-        "boot-heartbeat-gate-not-invoked",
-        "The morning start-up alarm switch did not run — its schedule was dropped",
-    ),
-    (
-        "aws-waste-check-not-invoked",
-        "The daily AWS waste check did not run — its schedule was dropped",
-    ),
-    (
-        "dhan-token-minter-not-invoked",
-        "🔷 DHAN: the daily access-key helper did not run — its schedule was dropped",
-    ),
-    (
-        "dhan-depth-token-minter-not-invoked",
-        "🔷 DHAN: the second (depth-only) account's daily access-key helper did not run — its schedule was dropped",
-    ),
-    // ---- coded error families (Quote 66, 2026-12-14: all 21 filters kept, grouped into 6 operator-triage alarms; since 2026-12-25, noise lock §2.26 row 3, three once-only codes have their own again) ----
-    (
-        "errcode-recoverable",
-        "🔷 DHAN / HOST: a recoverable error fired (broker sign-in check, rotated login code, or disk high-water mark) — check the server log line to see which; on a broker 5xx error do not replace the key, and if the login code rotated verify the app is running before trusting a recovery",
-    ),
-    (
-        "errcode-data-loss",
-        "A permanent data-loss error fired (a dropped candle or a failed write to the database) — check the server log line right away",
-    ),
-    (
-        "errcode-proc-01",
-        "🖥️ HOST: the server ran out of memory and a program was stopped — check that the trading app is running and what used the memory",
-    ),
-    (
-        "errcode-spill-deferral",
-        "A disk-backup or replay-deferral alert fired (a writer restarted, memory stand-down ran, replay was deferred to disk, or a frame could not be saved). The server log line names which — EITHER real loss or a safe deferral that loses nothing occurred; on its own this does NOT mean anything was lost, check the log before assuming loss",
-    ),
-    (
-        "errcode-live-feed",
-        "🔷 DHAN / HOST: a live market data stall, a silent price connection, or silent instruments — check the server log line for which one",
-    ),
-    (
-        "errcode-clock-skew-01",
-        "🖥️ HOST: the server clock has been more than 1 millisecond off for 5 minutes — signal and order times may be slightly wrong; check the clock service",
-    ),
-    (
-        "errcode-dhan-feed-time-01",
-        "🔷 DHAN: live trade times look wrong, or prices arrive and no candles are being made — today may be held for repair while the raw data is kept; check the server log line for which one",
-    ),
-    (
-        "errcode-boot-auth-oms",
-        "🔷 DHAN / HOST: start-up blocked (database unreachable or clock drift), forced access-key renewal failed, or the paper order runtime restarted — check the server log line to see which",
-    ),
-    (
-        "errcode-universe-xverify",
-        "🔷 DHAN: the live feed fell back to four indices, or the end-of-day price cross-check failed, compared nothing, or disagreed badly with the broker's record (today's backup to S3 may be on hold) — check the server log line",
+        "start-watchdog-not-invoked",
+        "The morning start helper did not run — its schedule was dropped",
     ),
 ];
 
@@ -955,23 +739,8 @@ pub fn alarm_repeat_streak(name: &str, now_epoch: f64, cache: &AlertCache) -> u3
 /// recovery message, so a feed error at 10:08 arrived as the silent-stock
 /// error of 10:00 "still down". A new family belongs in this list, and so does
 /// a coded error with its own alarm: it logs once, so a second page is new.
-const MANY_CAUSE_ALARMS: [&str; 15] = [
-    "errcode-recoverable",
-    "errcode-data-loss",
-    "errcode-proc-01",
-    "errcode-spill-deferral",
-    "errcode-live-feed",
-    "errcode-clock-skew-01",
-    "errcode-dhan-feed-time-01",
-    "errcode-boot-auth-oms",
-    "errcode-universe-xverify",
-    "market-data-refused",
-    "subscription-coverage-lost",
-    "audit-rows-lost",
-    "durability-sync-failing",
-    "order-path-dropped",
-    "safety-bound-or-monitor-blind",
-];
+/// Quote 73 (2026-12-30, 10-alarm Free Tier): the two kept coded-error alarms.
+const MANY_CAUSE_ALARMS: [&str; 2] = ["errcode-data-loss", "errcode-proc-01"];
 
 /// True when `alarm_name` covers several different errors.
 fn covers_many_causes(alarm_name: &str) -> bool {
@@ -2309,13 +2078,10 @@ mod tests {
 
     #[test]
     fn rearmed_alarm_pages_are_each_delivered_without_an_ok_between() {
-        // The seven observed 2026-11-02 OK->ALARM transitions (they were on
-        // the feed-delay alarm, removed 2026-11-11 by operator Quote 53; the
-        // socket-parked page has OK actions disabled the same way). The Lambda
-        // sees no intervening OK, and every re-armed incident must still reach
-        // the rendered output.
+        // Every OK->ALARM transition must still reach the rendered output even
+        // when the Lambda sees no intervening OK.
         let mut cache = AlertCache::new();
-        let name = "tv-prod-dhan-socket-parked";
+        let name = "tv-prod-dhan-no-ticks-flowing";
         for (now, when) in [
             (0.0, "2026-11-02T03:57:15.297+0000"),
             (6_060.0, "2026-11-02T05:38:15.297+0000"),
@@ -2332,7 +2098,7 @@ mod tests {
             assert_eq!(texts.len(), 1, "an ALARM must still be delivered at {when}");
             let text = &texts[0];
             assert!(
-                text.contains("DHAN") && text.contains("connection has stopped"),
+                text.contains("DHAN") && text.contains("no live prices are arriving"),
                 "the kept phrase must reach every re-armed page: {text}"
             );
         }
@@ -2406,7 +2172,7 @@ mod tests {
         let texts = fold_records(
             &[
                 alarm("tv-prod-disk-used-high", "OK"),
-                alarm("tv-prod-spill-dir-free-low", "OK"),
+                alarm("tv-prod-questdb-disconnected", "OK"),
             ],
             1_000_000.0,
             &mut cache,
@@ -2414,7 +2180,7 @@ mod tests {
         assert_eq!(texts.len(), 1);
         assert!(texts[0].starts_with("✅ Recovered: "));
         assert!(texts[0].contains("Server disk is almost full"));
-        assert!(texts[0].contains("Disk space is nearly gone"));
+        assert!(texts[0].contains("The database has been unreachable for too long"));
     }
 
     #[test]
@@ -2729,13 +2495,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_alarm_record_reaches_telegram_post_through_lambda_handler() {
-        let (result, posted) =
-            invoke(vec![alarm("tv-prod-ws-no-alive-connections", "ALARM")]).await;
+        let (result, posted) = invoke(vec![alarm("tv-prod-dhan-no-ticks-flowing", "ALARM")]).await;
         assert_eq!(result["sent"], json!(1));
         assert_eq!(result["failures"], json!([]));
         assert_eq!(posted.len(), 1);
         assert!(posted[0].starts_with("🆘"));
-        assert!(posted[0].contains("no live market data connections are up"));
+        assert!(posted[0].contains("no live prices are arriving"));
     }
 
     #[tokio::test]
@@ -2744,7 +2509,7 @@ mod tests {
         // one edge-dated StateChangeTime crashed the ENTIRE invocation
         // before any send — the genuine 🆘 in the same batch was dropped.
         let (result, posted) = invoke(vec![
-            alarm("tv-prod-ws-no-alive-connections", "ALARM"),
+            alarm("tv-prod-dhan-no-ticks-flowing", "ALARM"),
             alarm_record(
                 "tv-prod-disk-used-high",
                 "ALARM",
@@ -2756,7 +2521,7 @@ mod tests {
         assert_eq!(result["sent"], json!(2));
         let genuine: Vec<&String> = posted
             .iter()
-            .filter(|t| t.contains("no live market data connections are up"))
+            .filter(|t| t.contains("no live prices are arriving"))
             .collect();
         assert_eq!(genuine.len(), 1);
         assert!(genuine[0].starts_with("🆘"));
@@ -2944,45 +2709,24 @@ mod tests {
     }
 
     #[test]
-    fn the_spill_phrases_never_assert_a_drop_they_cannot_know_happened() {
-        // MEASURED 2026-09-03, 08:32 IST: the operator was paged
-        // "An incoming market data frame was dropped before it could be safely
-        // stored" and "The safety file for incoming market data could not be
-        // written". Neither had happened. The real events were a replay
-        // DEFERRAL (deferred_segments 91, consumed_segments 5, on the byte
-        // budget) and the catch-up drain standing DOWN for memory at 9.1 GB
-        // against a 15 GiB ceiling -- both safety mechanisms working. Every
-        // row was accounted for: dropped == spilled exactly, 405,422 ticks
-        // and 22,538,490 depth rows.
-        //
-        // These two codes are emitted by MANY sites with different meanings --
-        // a genuinely dropped frame (channel full / writer dead), a writer
-        // respawn, a replay deferral, a memory stand-down. The phrase is keyed
-        // on the ALARM name, so it cannot see which one fired. It must
-        // therefore state what is true of ALL of them and never assert loss.
-        //
-        // Alarming in the wrong direction is not the safe direction: an
-        // operator taught that "dropped" sometimes means "deferred" stops
-        // believing the word on the day it is real.
-        // Quote 66 (2026-12-14): WS-SPILL-01 and WS-SPILL-02 route to dedicated
-        // `errcode-spill-deferral` (isolated from `errcode-data-loss` so benign
-        // deferrals never mask OOM/candle-drop alarms), preserving both honesty
-        // guarantees and never asserting an unconditional drop.
-        let phrase = alarm_phrase("errcode-spill-deferral");
+    fn the_data_loss_and_proc_phrases_point_at_the_server_log_and_keep_honest_wording() {
+        // Quote 73 (2026-12-30, 10-alarm Free Tier): `errcode-data-loss` and
+        // `errcode-proc-01` are the two kept coded-error alarms. Each must
+        // explain the event plainly without leaking internal code names.
+        let data_loss = alarm_phrase("errcode-data-loss");
         assert!(
-            phrase.contains("log line names which"),
-            "errcode-spill-deferral: the phrase must point at the payload that says which \
-             emitter fired, since the alarm name alone cannot -- got {phrase:?}"
+            data_loss.contains("server log line"),
+            "errcode-data-loss must point to the server log line: {data_loss:?}"
         );
+        let proc01 = alarm_phrase("errcode-proc-01");
         assert!(
-            phrase.contains("does NOT mean anything was lost"),
-            "errcode-spill-deferral covers WS-SPILL-01 writer restart and memory stand-down \
-             as well as loss; it must not read as an unconditional loss report"
+            proc01.starts_with("🖥️ HOST: ") && proc01.contains("out of memory"),
+            "errcode-proc-01 must lead with HOST tag and explain OOM: {proc01:?}"
         );
-        assert!(
-            phrase.contains("EITHER") && phrase.contains("loses nothing"),
-            "errcode-spill-deferral covers WS-SPILL-02 and must name BOTH outcomes -- a real \
-             drop and a deferral -- so it cannot collapse back into an unconditional drop claim"
+        // Removed alarm slugs cleanly fall back to humanized text rather than panicking.
+        assert_eq!(
+            alarm_phrase("errcode-spill-deferral"),
+            "Errcode spill deferral"
         );
     }
 
@@ -2991,36 +2735,18 @@ mod tests {
         // Operator directive 2026-07-14: broker-specific alarm phrases lead
         // with the broker tag; the OK flip reuses the phrase so recoveries
         // inherit the tag automatically. Ratchet — removing a tag fails here.
-        // token-remaining-low wording is coordinator-ruled EXACT (2026-07-14).
-        assert_eq!(
-            alarm_phrase("token-remaining-low"),
-            "🔷 DHAN: access token expires soon — the live price feed stops if it is not renewed"
-        );
-        // Live Dhan-scoped alarms (Quote 66 consolidated errcode-risk-gap-03
-        // into errcode-live-feed and xverify/collapse into errcode-universe-xverify).
-        for key in [
-            "ws-no-alive-connections",
-            "dhan-live-lane-down",
-            "dhan-no-ticks-flowing",
-            "errcode-universe-xverify",
-        ] {
-            let phrase = alarm_phrase(key);
-            assert!(
-                phrase.starts_with("🔷 DHAN: "),
-                "{key} must lead with the DHAN tag: {phrase:?}"
-            );
-        }
+        let phrase = alarm_phrase("dhan-no-ticks-flowing");
         assert!(
-            alarm_phrase("errcode-live-feed").starts_with("🔷 DHAN / HOST: "),
-            "errcode-live-feed covers both Dhan feed silence and host disk/runtime stalls and must lead with DHAN / HOST"
+            phrase.starts_with("🔷 DHAN: "),
+            "dhan-no-ticks-flowing must lead with the DHAN tag: {phrase:?}"
         );
     }
 
     #[test]
     fn test_host_scoped_liveness_phrase_carries_host_tag() {
-        // The app-silent alarm is the whole PROCESS (not one broker feed) —
-        // it must read as host/system-level, never broker-ambiguous.
-        let phrase = alarm_phrase("market-hours-liveness-missing");
+        // Host-level alarms (e.g. OOM-kill `errcode-proc-01`) must read as
+        // host/system-level, never broker-ambiguous.
+        let phrase = alarm_phrase("errcode-proc-01");
         assert!(phrase.starts_with("🖥️ HOST: "), "got: {phrase:?}");
     }
 
@@ -3029,7 +2755,7 @@ mod tests {
         // OK flip renders "✅ Recovered: {phrase} — {IST} IST" — the tag
         // rides inside the phrase, so the recovery names the same broker.
         let out = house_line(&json!({
-            "AlarmName": "tv-prod-token-remaining-low",
+            "AlarmName": "tv-prod-dhan-no-ticks-flowing",
             "NewStateValue": "OK",
             "StateChangeTime": "2026-07-14T04:31:12.345+0000",
         }));
@@ -3085,12 +2811,10 @@ mod tests {
 
     #[test]
     fn alarm_coalescing_is_never_widened_across_different_alarms() {
-        // THE safety property. Several alarms in this account are the ONLY
-        // signal their condition will ever produce — wal-frames-not-recovered
-        // says so in its own description — so a second, DIFFERENT alarm firing
-        // while a noisy first one is active must arrive as its own FULL page.
-        // If the coalescing key is ever widened past (alarm name, state), this
-        // test is what fails.
+        // THE safety property: a second, DIFFERENT alarm firing while a noisy
+        // first one is active must arrive as its own FULL page. If the
+        // coalescing key is ever widened past (alarm name, state), this test
+        // is what fails.
         let mut cache = HashMap::new();
         for tick in 0..4 {
             let out = fold_records(
@@ -3103,7 +2827,7 @@ mod tests {
 
         // A different alarm, deep inside the first one's active streak.
         let other = fold_records(
-            &[alarm("tv-prod-market-data-refused", "ALARM")],
+            &[alarm("tv-prod-errcode-data-loss", "ALARM")],
             1_000_000.0 + 121.0,
             &mut cache,
         );
@@ -3115,7 +2839,7 @@ mod tests {
             other[0]
         );
         assert!(
-            other[0].contains("some received market data could not be saved"),
+            other[0].contains("coded server error fired"),
             "the second alarm must carry its OWN phrase: {:?}",
             other[0]
         );
@@ -3148,14 +2872,12 @@ mod tests {
                 second[0]
             );
         }
-        // Every coded-error family is listed; the silent-stream alarm has one
-        // cause and keeps the short repeat.
+        // Every kept coded-error alarm is listed; single-cause alarms keep the short repeat.
         for (key, _) in ALARM_PHRASES {
-            if key.starts_with("errcode-") && key != "errcode-stream-silent" {
+            if key.starts_with("errcode-") {
                 assert!(covers_many_causes(key), "{key}");
             }
         }
-        assert!(!covers_many_causes("tv-prod-errcode-stream-silent"));
         assert!(!covers_many_causes("tv-prod-disk-used-high"));
     }
 

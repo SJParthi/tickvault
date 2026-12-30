@@ -333,9 +333,10 @@ fn config_muhurat_blocks_put_the_date_first() {
 
 /// The dated liveness arming: one open (session start + 20 min) and one close
 /// (session end) per date, on the SAME gate Lambda, leaving every weekday-only
-/// did-it-run alarm in the gate's list disarmed. Since 2026-11-11 (Quote 53
-/// alarm review) that is only `boot_heartbeat_gate_not_invoked`; the
-/// deploy-watchdog and market-open-readiness ones were removed.
+/// did-it-run alarm in the gate's list disarmed. Under Quote 73 (2026-12-30,
+/// 10-alarm Free Tier cap), `boot_heartbeat_gate_not_invoked` was removed and
+/// `dhan_no_ticks_flowing` is the sole gated alarm; the skip-list invariant
+/// still holds for any future `_not_invoked` alarm added to `ALARM_NAMES`.
 #[test]
 fn each_muhurat_date_arms_and_disarms_the_liveness_gate() {
     let tf = code_only(&read("deploy/aws/terraform/market-hours-liveness-alarm.tf"));
@@ -349,7 +350,6 @@ fn each_muhurat_date_arms_and_disarms_the_liveness_gate() {
         "arn = aws_lambda_function.tv_market_hours_liveness_gate.arn",
         "input = jsonencode({ mode = \"close\" })",
         "skip_alarms = [",
-        "aws_cloudwatch_metric_alarm.boot_heartbeat_gate_not_invoked.alarm_name,",
         "resource \"aws_lambda_permission\" \"tv_market_hours_liveness_muhurat_open\" {",
         "resource \"aws_lambda_permission\" \"tv_market_hours_liveness_muhurat_close\" {",
     ] {
@@ -364,18 +364,19 @@ fn each_muhurat_date_arms_and_disarms_the_liveness_gate() {
         .find("ALARM_NAMES = join(")
         .expect("the gate's ALARM_NAMES list");
     let names_end = names_start + tf[names_start..].find("])").expect("ALARM_NAMES list end");
+    let alarm_names_block = &tf[names_start..names_end];
+    assert!(
+        alarm_names_block.contains("aws_cloudwatch_metric_alarm.dhan_no_ticks_flowing.alarm_name"),
+        "dhan_no_ticks_flowing must stay in ALARM_NAMES under Quote 73"
+    );
     let skip_start = tf.find("skip_alarms = [").expect("the Muhurat skip list");
     let skip_end = skip_start + tf[skip_start..].find(']').expect("skip list end");
     let skip = &tf[skip_start..skip_end];
-    let armed_did_it_run: Vec<&str> = tf[names_start..names_end]
+    let armed_did_it_run: Vec<&str> = alarm_names_block
         .lines()
         .map(str::trim)
         .filter(|l| l.contains("_not_invoked.alarm_name"))
         .collect();
-    assert!(
-        !armed_did_it_run.is_empty(),
-        "boot_heartbeat_gate_not_invoked must stay in ALARM_NAMES (Quote 53 review KEPT it)"
-    );
     for entry in armed_did_it_run {
         assert!(
             skip.contains(entry),

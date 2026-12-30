@@ -1174,10 +1174,15 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
     // `loss-and-retention-alarms.tf`, 7 in `live-lane-alarms.tf`, 1 in
     // `seal-drop-alarm.tf`). Only the 9 live gauges remain in EMF. Zero paging
     // coverage lost; local /metrics keeps 100%.
+    // 2026-12-30: 9 -> 3, a REMOVAL (operator Quote 73, sub-₹2,500/mo 10-alarm
+    // Free-Tier stack): only the 3 gauges read by the 10 kept alarms remain in
+    // CloudWatch Agent EMF (`tv_questdb_disconnected_seconds`,
+    // `tv_questdb_wal_suspended_tables`, `tv_dhan_feed_last_tick_age_secs`).
     assert_eq!(
         names.len(),
-        9,
-        "Z+ L2 VERIFY ratchet: expected exactly 9 names in the MAIN EMF \
+        3,
+        "Z+ L2 VERIFY ratchet: expected exactly 3 names in the MAIN EMF (Quote 73 \
+         2026-12-30: 9 -> 3 Free-Tier stack; history below): \
          (2026-12-14: 23 -> 9, Quote 66 sparse > 0 /metrics filter consolidation.) \
          (2026-12-03: 46 -> 23, Quote-53 Tier-1+2 /metrics log-filter consolidation.) \
          (2026-11-11: 109 -> 46, the names no kept alarm reads after the Quote 53 \
@@ -1406,102 +1411,15 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
         // onto live-lane-alarms.tf's sparse `> 0` /metrics log filter (checked
         // below) so quiet sessions incur $0 custom-metric spend. The anchors
         // below are the kept live EMF gauges.
-        "tv_dhan_feed_stack_up",
-        // tv_subsystem_memory_estimated_bytes REMOVED from this required list
-        // 2026-08-29. It was required here since the 2K-universe memory
-        // measurement, and a live `cloudwatch list-metrics` returns [] for it:
-        // the series has never existed. Every component gauge is f64::NAN
-        // until SubsystemMemorySampler::register_source is called, and nothing
-        // in production calls it — so the name was billed and charted while
-        // being structurally incapable of publishing. This entry is the reason
-        // it survived the sweeps: the ratchet REQUIRED the name, which reads
-        // as proof the metric matters. Process memory is unaffected and still
-        // required above (tv_process_rss_bytes), live and charted.
-        // Re-add here only alongside a real register_source call site —
-        // crates/app/tests/subsystem_memory_emf_guard.rs pins that pairing.
-        // tv_dhan_exchange_lag_p99_seconds + tv_dhan_lag_samples_excluded_total
-        // retired 2026-07-17 (dashboard tidy — dead Dhan-lag chain deleted).
-        // tv_rest_1m_fire_heartbeat REMOVED from this required list 2026-09-16.
-        //
-        // It was required here since 2026-07-15, when it replaced the dead
-        // Groww lag gauge 1:1 under tv-<env>-market-hours-liveness-missing.
-        // Its three producers (spot_1m_rest_boot.rs x2, dhan_cadence_executor.rs)
-        // were deleted under the operator's sockets-only directive -- "Bro just
-        // remove per minute price falls and 3.41 pm accuracy check alone dude
-        // okay" (`no-rest-except-live-feed-2026-06-27.md` §12.10).
-        //
-        // ⚠ This entry is exactly the shape the tv_subsystem_memory_estimated_bytes
-        // note above warns about: a ratchet REQUIRING a name reads as proof the
-        // metric matters, and would have kept a producer-less name in the
-        // selector indefinitely. The difference here is that the liveness alarm
-        // reading it is treat_missing_data = breaching, so a producer-less name
-        // is not merely billed-and-silent -- it PAGES, every gated market window,
-        // forever. The alarm is RE-POINTED at tv_dhan_feed_last_tick_age_secs
-        // (required immediately below, so the re-point cannot silently rot) with
-        // its period and evaluation_periods unchanged, because at 60s x 5 it is
-        // the only ~5-minute detector in the gated set and retiring it would have
-        // doubled that latency.
+        // 2026-12-30 (Quote 73, 10-alarm Free Tier): exact 3 live EMF gauges.
+        "tv_questdb_disconnected_seconds",
         "tv_dhan_feed_last_tick_age_secs",
-        // 2026-07-14 cluster-C order-side (dormant until cluster A / Phase-1):
-        "tv_daily_pnl",
-        // tv_order_fill_lag_seconds REMOVED from this required list 2026-08-21,
-        // deliberately and not to make an unrelated change fit.
-        //
-        // It was the ONLY entry in the whole selector with zero emit sites in
-        // crates/*/src — `grep -rl tv_order_fill_lag_seconds crates/*/src`
-        // returns nothing — so shipping it published nothing at all. Its own
-        // alarm is `actions_enabled = false` and its description says so.
-        //
-        // The user-data byte budget is a hard 16,384-byte AWS limit that
-        // terraform refuses a PLAN above, and on 2026-08-21 three genuinely
-        // BLIND live counters (depth row drops, depth persist errors, the ILP
-        // overflow bound) could not fit beside it. Between a name nothing can
-        // publish and three that report real data loss, the three won.
-        //
-        // This is NOT the silent shrinkage this list exists to catch. That
-        // failure is a live family quietly losing a member; this is a staging
-        // placeholder for work Phase-1 owns, and the staging contract survived
-        // the removal rather than being dropped with it:
-        // order-side-alarms.tf now records that the Phase-1 arming PR must
-        // restore this name to BOTH selector copies in the same change as the
-        // emit site, and re-check the byte budget, or it arms a
-        // permanently-INSUFFICIENT_DATA pager.
-        //
-        // Re-adding it here is correct AT THAT POINT and wrong before it.
-        // 2026-08-09 metric-blindness fix — one representative per family, so
-        // a partial revert of the widening fails loudly instead of silently
-        // shrinking the operator's only metric sink:
-        // ⚠ THREE REPRESENTATIVES REMOVED 2026-09-16, and NOT replaced.
-        //
-        // `tv_spot1m_persist_errors_total` (Dhan REST leg persist failure),
-        // `tv_chain1m_persist_errors_total` (chain leg persist failure) and
-        // `tv_cadence_ladder_exhausted_total` (retry ladder gave up = minute
-        // lost) stood here as one-per-family anchors. All three families were
-        // REMOVED under the operator's sockets-only directive -- "Bro just
-        // remove per minute price falls and 3.41 pm accuracy check alone dude
-        // okay" (`no-rest-except-live-feed-2026-06-27.md` §12.10) -- so there
-        // is no surviving sibling to promote in their place, and inventing a
-        // substitute from an unrelated family would pad the list while
-        // weakening exactly the property it exists for.
-        //
-        // The four below are the live anchors and they still span four
-        // distinct failure families: the database silently refusing writes,
-        // SEBI audit-row loss, host memory saturation, and the RAM decision
-        // surface dropping rows. A partial revert of the 2026-08-09 widening
-        // still fails loudly on any of them.
-        "tv_questdb_wal_suspended_tables", // QuestDB silently stops accepting writes
-                                           // tv_order_audit_rows_discarded_total moved 2026-12-03 (Quote-53
-                                           // Tier-1 consolidation) onto the free /metrics log filter feeding
-                                           // tv_order_audit_chain_loss_total in order-side-alarms.tf; checked below.
-                                           // tv_oom_kills_total and tv_ram_store_dropped_total left 2026-11-11
-                                           // (Quote 53, no kept alarm reads them; the OOM kill still pages through
-                                           // the PROC-01 log filter).
+        "tv_questdb_wal_suspended_tables",
     ] {
         assert!(
             names.iter().any(|n| n == required),
             "Z+ L2 VERIFY ratchet: {required} must be in the MAIN EMF metric_selectors \
-             list (2K-universe memory measurement + 2026-07-06 silent-feed lag signals \
-             read them as real CloudWatch metrics)."
+             list (Quote 73 locked 3-gauge Free-Tier EMF set)."
         );
     }
     let live_lane_tf = read("deploy/aws/terraform/live-lane-alarms.tf");
@@ -1542,24 +1460,28 @@ fn test_boundary_catchup_emf_declaration_stays_retired() {
 
 #[test]
 fn test_log_metric_filter_fallback_covers_both_liveness_alarm_metrics() {
-    // Wave-26: `tv_boot_completed` is shipped natively via CloudWatch Agent EMF
-    // (`deploy/aws/cloudwatch-agent.json`), and `tv_realtime_guarantee_score`
-    // was retired in PR-C2 (2026-07-13). Pin that EMF ships `tv_boot_completed`
-    // AND that the duplicate `tv_boot_completed_fallback` log metric filter
-    // stays retired (saving a CloudWatch filter slot under the 100/log-group ceiling).
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `tv_boot_completed_fallback`
+    // stays retired, `tv_boot_completed` left EMF with `boot_heartbeat_missing`,
+    // and the kept live liveness gauge `tv_dhan_feed_last_tick_age_secs` stays
+    // declared in CloudWatch Agent EMF.
     let tf = read("deploy/aws/terraform/metrics-log-metric-filters.tf");
     assert!(
         !tf.contains(
             "resource \"aws_cloudwatch_log_metric_filter\" \"tv_boot_completed_fallback\""
         ),
-        "duplicate tv_boot_completed_fallback filter was retired in Wave-26 — \
-         tv_boot_completed is already shipped via CloudWatch Agent EMF"
+        "duplicate tv_boot_completed_fallback filter must stay retired"
     );
     let cw = read(DEPLOYED_CW_AGENT_CONFIG);
     let declared = emf_all_declared_names(&cw);
     assert!(
-        declared.iter().any(|s| s == "tv_boot_completed"),
-        "tv_boot_completed MUST remain declared in CloudWatch Agent EMF config"
+        !declared.iter().any(|s| s == "tv_boot_completed"),
+        "tv_boot_completed must stay off CloudWatch Agent EMF under Quote 73 (3-gauge cap)"
+    );
+    assert!(
+        declared
+            .iter()
+            .any(|s| s == "tv_dhan_feed_last_tick_age_secs"),
+        "tv_dhan_feed_last_tick_age_secs MUST remain declared in CloudWatch Agent EMF config"
     );
 }
 
@@ -2064,14 +1986,16 @@ fn test_app_alarms_count_is_seven() {
     // left app-alarms.tf (mem_used_high and disk_fill_rate_high also left; they
     // read host metrics, not a metric_name). Kept: questdb_disconnected,
     // token_remaining_low, spill_dir_free_low, questdb_wal_suspended.
+    // 2026-12-30: 4 -> 2, a REMOVAL (operator Quote 73, 10-alarm Free Tier):
+    // token_remaining_low and spill_dir_free_low left app-alarms.tf. Kept:
+    // questdb_disconnected (Slot #4), questdb_wal_suspended (Slot #5), plus
+    // host-metric disk_used_high (Slot #3).
     let count = alarm_metric_names().len();
     assert_eq!(
-        count, 4,
-        "Z+ L2 VERIFY ratchet: expected exactly 4 app-level CloudWatch alarm \
+        count, 2,
+        "Z+ L2 VERIFY ratchet: expected exactly 2 app-level CloudWatch alarm \
          metric_name entries across app-alarms.tf + silent-feed-alarms.tf \
-         (one per critical app signal). Found {count}. If you intentionally \
-         added or removed one, update aws-budget.md custom-metric cost line \
-         AND this guard."
+         (Quote 73: questdb_disconnected & questdb_wal_suspended). Found {count}."
     );
 }
 
@@ -2344,10 +2268,10 @@ fn every_alarm_metric_reaches_an_emit_or_a_declared_route() {
 
     let names = every_tf_metric_name();
     assert!(
-        names.len() >= 30,
+        names.len() >= 3,
         "ratchet self-check: only {} tv_* metric names found across the \
-         terraform tree — the previous measurement was ~45, so the parser or \
-         the directory walk has regressed",
+         terraform tree (Quote 73 keeps 3 EMF gauge alarms + interpolated error_code) \
+         — the parser or directory walk has regressed",
         names.len()
     );
 
@@ -2570,6 +2494,55 @@ const LAMBDA_ERRORS_ALARM_EXEMPT: &[(&str, &str)] = &[
         "no Errors alarm by owner decision (noise lock §2.18, 2026-11-11): its \
          only alarm is the not-invoked check; a failed run shows in its log group \
          and as a missing cost-audit file.",
+    ),
+    // 2026-12-30 (operator Quote 73, sub-₹2,500/mo 10-alarm Free-Tier stack):
+    // paid Lambda Errors alarms retired to stay within the 10-alarm cap.
+    // Scheduler liveness for the two load-bearing switches (`tv_hard_stop_guard`,
+    // `start_watchdog`) stays covered by Slots #9 and #10 (`Invocations`).
+    (
+        "budget_killswitch",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         budget enforcement stays covered by tv_hard_stop_guard_not_invoked (Slot #9).",
+    ),
+    (
+        "dhan_depth_token_minter",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         depth sockets are OFF under Quote 32/33/73).",
+    ),
+    (
+        "dhan_token_minter",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         AUTH-GAP-05 remint failures still page via errcode-data-loss (Slot #8).",
+    ),
+    (
+        "start_watchdog",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         scheduler liveness stays covered by start_watchdog_not_invoked (Slot #10).",
+    ),
+    (
+        "telegram_webhook",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         if Telegram webhook fails, an SNS alarm targeting Telegram cannot self-deliver.",
+    ),
+    (
+        "tv_boot_heartbeat_gate",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         boot_heartbeat_missing retired and gate schedules DISABLED).",
+    ),
+    (
+        "tv_daily_budget_digest",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         a missing daily digest is self-evident in Telegram and tv_hard_stop_guard enforces the cap.",
+    ),
+    (
+        "tv_hard_stop_guard",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         scheduler liveness stays covered by tv_hard_stop_guard_not_invoked (Slot #9).",
+    ),
+    (
+        "tv_market_hours_liveness_gate",
+        "Errors alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier); \
+         the gate arms/disarms Slot #6 (dhan_no_ticks_flowing).",
     ),
 ];
 
@@ -2902,8 +2875,39 @@ const LAMBDA_INVOCATIONS_ALARM_EXEMPT: &[(&str, &str)] = &[
     (
         "market_open_readiness",
         "did-it-run alarm removed 2026-11-11 under operator Quote 53: the 08:45 \
-         readiness check is an early warning; tv-<env>-boot-heartbeat-missing and \
-         tv-<env>-market-hours-liveness-missing still page an app that is not up.",
+         readiness check is an early warning; tv-<env>-dhan-no-ticks-flowing \
+         still pages an app that is not producing ticks.",
+    ),
+    // 2026-12-30 (operator Quote 73, sub-₹2,500/mo 10-alarm Free-Tier stack):
+    // only the two load-bearing switches (`tv_hard_stop_guard` Slot #9 and
+    // `start_watchdog` Slot #10) keep paid Invocations alarms.
+    (
+        "aws_waste_check",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier).",
+    ),
+    (
+        "dhan_depth_token_minter",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         depth sockets are OFF under Quote 32/33/73).",
+    ),
+    (
+        "dhan_token_minter",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         AUTH-GAP-05 remint failures still page via errcode-data-loss Slot #8).",
+    ),
+    (
+        "tv_boot_heartbeat_gate",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         boot_heartbeat_missing retired and boot gate EventBridge schedules DISABLED).",
+    ),
+    (
+        "tv_daily_budget_digest",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier; \
+         tv_hard_stop_guard enforces the standing $27/mo cap and keeps Slot #9).",
+    ),
+    (
+        "tv_market_hours_liveness_gate",
+        "did-it-run alarm removed 2026-12-30 under operator Quote 73 (10-alarm Free Tier).",
     ),
 ];
 
@@ -3521,10 +3525,11 @@ fn the_app_alarms_output_names_every_alarm_in_the_file() {
             declared.push(name.to_owned());
         }
     }
-    // Floor 10 -> 5 on 2026-11-11: the operator Quote 53 alarm review left
-    // five alarm resources in app-alarms.tf (measured).
+    // Floor 5 -> 3 on 2026-12-30: operator Quote 73 (10-alarm Free Tier) leaves
+    // three alarm resources in app-alarms.tf (questdb_disconnected,
+    // disk_used_high, questdb_wal_suspended).
     assert!(
-        declared.len() >= 5,
+        declared.len() >= 3,
         "ratchet self-check: parsed {} alarm resources from app-alarms.tf — \
          the resource-header parser is broken, not the file",
         declared.len()

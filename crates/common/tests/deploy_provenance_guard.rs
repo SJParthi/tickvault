@@ -179,18 +179,24 @@ fn watchdog_publishes_binary_mismatch_metric() {
         "deploy-watchdog must keep the pure binary_mismatch_value decision fn"
     );
 
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): the standalone
+    // `binary_sha_stale` alarm was retired to fit the 10-alarm cap; the
+    // deploy-watchdog Lambda, schedules, and SNS stale-dispatch alert stay
+    // intact while `deploy_watchdog.rs` still computes & publishes the metric.
     let tf = read(&root.join("deploy/aws/terraform/deploy-watchdog-lambda.tf"));
+    let live: String = tf
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        tf.contains("tv_binary_main_sha_mismatch"),
-        "deploy-watchdog terraform must alarm on tv_binary_main_sha_mismatch"
+        !live.contains("resource \"aws_cloudwatch_metric_alarm\" \"binary_sha_stale\""),
+        "binary_sha_stale alarm must stay retired under Quote 73 (10-alarm Free Tier)"
     );
     assert!(
-        tf.contains("binary-sha-stale"),
-        "the tv-<env>-binary-sha-stale alarm must exist"
-    );
-    assert!(
-        tf.contains("notBreaching"),
-        "the staleness alarm must treat missing data as notBreaching (box off / weekends never page)"
+        live.contains("aws_lambda_function\" \"deploy_watchdog\"")
+            && live.contains("aws_sns_topic.tv_alerts.arn"),
+        "deploy-watchdog Lambda and SNS alert path must remain wired"
     );
 }
 

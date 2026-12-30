@@ -244,9 +244,9 @@ const CPUS: ComposeValue = ComposeValue::Interpolated {
 };
 const MEM_LIMIT: ComposeValue = ComposeValue::Interpolated {
     var: "QDB_MEM_LIMIT",
-    default: "6g",
+    default: "3g",
 };
-const MEM_RESERVATION: &str = "2g";
+const MEM_RESERVATION: &str = "1g";
 const OOM_SCORE_ADJ: &str = "-500";
 const SHM_SIZE: &str = "512m";
 
@@ -934,7 +934,7 @@ mod tests {
         ));
         assert!(joined.contains(
             "-v tv-questdb-data:/var/lib/questdb --shm-size 512m --cpus=2.0 \
-             --memory=6g --memory-reservation=2g --oom-score-adj=-500"
+             --memory=3g --memory-reservation=1g --oom-score-adj=-500"
         ));
         assert!(joined.contains("-e QDB_PG_USER -e QDB_PG_PASSWORD"));
         assert!(

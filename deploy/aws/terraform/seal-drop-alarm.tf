@@ -112,26 +112,7 @@ resource "aws_cloudwatch_log_metric_filter" "seal_writer_dropped_sparse" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "seal_writer_dropped" {
-  alarm_name          = "tv-${var.environment}-seal-writer-dropped"
-  alarm_description   = "AGGREGATOR-DROP-01 counter pager: one or more SEALED CANDLES were TRULY DROPPED (ring + spill + DLQ all failed - the only silent-data-loss path for sealed candles, Severity Critical; by definition the host is out of memory AND out of disk AND data/dlq/ is unwritable). Sum of the agent's per-scrape deltas of tv_seal_writer_drain_total kind=dropped, pre-registered at 0 at boot right after the metrics recorder installs so the dropped first delta sample is the 0 baseline, not drop #1 - this pager sees the session's FIRST drop. NO recovered/OK page: the loss is permanent. Redundant with the errcode-data-loss log-filter alarm (error-code-alarms.tf) so a drop pages even if one shipping leg is degraded. Triage: docker/host state, df -h /data, ls -la data/spill/ data/dlq/. Runbook: .claude/rules/project/wave-6-error-codes.md"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_seal_writer_drain_dropped_total"
-  namespace           = local.app_namespace
-  # 300s aligned window: Sum of per-scrape deltas = seals dropped in the
-  # window; a single drop is Critical-class, so threshold 1 / eval 1.
-  period             = 300
-  statistic          = "Sum"
-  dimensions         = local.app_dimensions # { host = "tickvault-prod" }
-  treat_missing_data = "notBreaching"
-  # Always-armed (no market-hours gate): a sealed-candle drop is permanent
-  # data loss at any hour, incl. the IST-midnight force-seal burst — see
-  # ALWAYS-ARMED header block.
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions: the loss is permanent — deltas returning to 0 can never
-  # mean the dropped candles came back (Rule-11 false-recovery; matches the
-  # errcode entry's ok_recovery = false).
-  ok_actions = []
-}
+# alarm "seal_writer_dropped" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap). Sealed-candle drops continue paging via
+# AGGREGATOR-DROP-01 routed through errcode-data-loss; sparse log filter above stays intact.
+

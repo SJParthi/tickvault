@@ -262,43 +262,25 @@ fn test_auth_failed_alarm_filter_matches_emitted_series_shape() {
         "the metric transformation must extract the per-scrape delta value from \
          the real counter field $.{AUTH_FAILED_COUNTER}"
     );
-    // Full extraction: the transformation and the alarm both use the raw
-    // counter identity (the feed-stall precedent — no label slice here).
+    // Free sparse filter stays wired with the exact raw counter identity;
+    // Quote 73 (2026-12-30, 10-alarm Free Tier) retired the paid
+    // `api_auth_failed` alarm while keeping local `/metrics` + sparse filter.
     assert!(
-        compact_tf.contains(&format!("name=\"{AUTH_FAILED_COUNTER}\""))
-            && compact_tf.contains(&format!("metric_name=\"{AUTH_FAILED_COUNTER}\"")),
-        "both the metric_transformation name and the alarm metric_name must use \
-         the {AUTH_FAILED_COUNTER} identity"
+        compact_tf.contains(&format!("name=\"{AUTH_FAILED_COUNTER}\"")),
+        "the metric_transformation name must use the {AUTH_FAILED_COUNTER} identity"
+    );
+    assert!(
+        !compact_tf.contains("resource\"aws_cloudwatch_metric_alarm\"\"api_auth_failed\""),
+        "api_auth_failed alarm must stay retired under Quote 73 (10-alarm Free Tier)"
     );
     for needle in [
-        // Filter side (2026-07-10 hostile-review LOW fixes: pin the log
-        // group, the host dimension extraction, and the hardcoded filter
-        // namespace so a drift can never leave the alarm permanently
-        // missing-data -> notBreaching with this ratchet still green).
         "log_group_name=\"/tickvault/${var.environment}/metrics\"",
         "host=\"$.host\"",
         "namespace=\"Tickvault/Prod\"",
-        // Alarm side. namespace/dimensions use the shared locals — the
-        // locals resolve to "Tickvault/Prod" / { host = "tickvault-prod" }
-        // (app-alarms.tf), pairing with the filter's hardcoded namespace +
-        // $.host dimension above; both sides pinned so they cannot split.
-        "statistic=\"Sum\"",
-        "period=300",
-        "threshold=25",
-        "evaluation_periods=1",
-        "treat_missing_data=\"notBreaching\"",
-        "namespace=local.app_namespace",
-        "dimensions=local.app_dimensions",
-        "alarm_actions=local.app_alarm_actions",
-        "ok_actions=local.app_alarm_ok",
     ] {
         assert!(
             compact_tf.contains(needle),
-            "auth-failed-alarm.tf filter/alarm shape drifted — missing `{needle}` \
-             (Sum of per-scrape deltas, aligned 300s window, 25 rejections page, \
-             filter and alarm bound to the same namespace + host dimension, \
-             box-off missing data never breaches, SNS routing via the shared \
-             app alarm actions)"
+            "auth-failed-alarm.tf sparse filter shape drifted — missing `{needle}`"
         );
     }
 }

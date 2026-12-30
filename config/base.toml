@@ -590,8 +590,8 @@ pressure_projected_fill_enabled = true
 pressure_projected_min_used_pct = 50
 daily_free_target_pct = 30
 daily_free_target_session_multiplier_pct = 150
-# 40 GiB, used until five sessions have been measured.
-daily_free_target_fallback_session_bytes = 42949672960
+# 10 GiB (Quote 73: scaled for 40 GB gp3 root), used until five sessions have been measured.
+daily_free_target_fallback_session_bytes = 10737418240
 drain_hold_counts_archive = true
 # Owner Quote 60 (2026-11-14): the daily Brutex export. After 15:45 IST each
 # trading day the tick, quote, aux, depth and candle partitions of the day go

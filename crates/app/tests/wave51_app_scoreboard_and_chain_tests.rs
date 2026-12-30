@@ -629,13 +629,14 @@ fn test_other_day_fits_on_mcx_weekdays_budget_saturday_muhurat_and_holidays() {
     let muhurat_sun = d(2026, 11, 8);
     let holiday_fri = d(2026, 12, 25);
 
-    // Winter weekday (MCX live until 23:59): 16:05 & 23:30 blocked; 00:05 D+1 & 08:00 & 23:59 allowed.
+    // Winter weekday (MCX live until 23:59): 16:05 & 23:30 blocked; 00:05/00:15 D+1 (outside
+    // Quote 73 16:25..16:45 stop window), 08:00 & 23:59 allowed.
     assert!(!other_day_fits_on(&cal, winter_tue, hms(16, 5, 0)));
     assert!(!other_day_fits_on(&cal, winter_tue, hms(23, 30, 0)));
     assert!(!other_day_fits_on(&cal, winter_tue, hms(23, 58, 0)));
     assert!(other_day_fits_on(&cal, winter_tue, hms(23, 59, 0)));
     assert!(other_day_fits_on(&cal, winter_tue, hms(0, 5, 0)));
-    assert!(!other_day_fits_on(&cal, winter_tue, hms(0, 15, 0)));
+    assert!(other_day_fits_on(&cal, winter_tue, hms(0, 15, 0)));
     assert!(other_day_fits_on(&cal, winter_tue, hms(8, 0, 0)));
     assert!(!other_day_fits_on(&cal, winter_tue, hms(8, 45, 0)));
 
@@ -673,9 +674,12 @@ fn test_other_day_fits_on_mcx_weekdays_budget_saturday_muhurat_and_holidays() {
     assert!(!other_day_fits_on(&cal, shortened_thu, hms(11, 0, 0)));
     assert!(other_day_fits_on(&cal, shortened_thu, hms(13, 0, 0)));
 
-    // Holiday: clear outside overnight stop window.
+    // Holiday: clear outside Quote 73 16:25..16:45 stop window (16:09..16:45 blocked).
     assert!(other_day_fits_on(&cal, holiday_fri, hms(12, 0, 0)));
-    assert!(!other_day_fits_on(&cal, holiday_fri, hms(0, 35, 0)));
+    assert!(other_day_fits_on(&cal, holiday_fri, hms(0, 35, 0)));
+    assert!(!other_day_fits_on(&cal, holiday_fri, hms(16, 15, 0)));
+    assert!(!other_day_fits_on(&cal, holiday_fri, hms(16, 35, 0)));
+    assert!(other_day_fits_on(&cal, holiday_fri, hms(16, 45, 0)));
 }
 
 #[test]

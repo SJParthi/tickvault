@@ -302,23 +302,19 @@ resource "aws_lambda_permission" "start_watchdog_daily_stop" {
   source_arn    = aws_cloudwatch_event_rule.daily_stop.arn
 }
 
-# 00:50 IST Tue-Sat stop-check (19:20 UTC Mon-Fri) — added 2026-06-10 after
-# BOTH schedule directions failed silently the same day. Verifies the 00:35
-# daily_stop actually stopped the box; self-heals (stop) ONLY when the box has
-# been running since before 00:35 — a manual post-stop start (launch after
-# 00:35) is the operator's deliberate session and is never touched.
+# 16:45 IST stop-check (11:15 UTC Mon-Fri) — restored 2026-12-30 per operator
+# Quote 73 (was 00:50 IST under Quote 71 MCX). Verifies the 16:30 daily_stop
+# actually stopped the box; self-heals (stop) ONLY when the box has been running
+# since before 16:30 — a manual post-stop start is never touched.
 resource "aws_cloudwatch_event_rule" "start_watchdog_stop_check" {
   name        = "tv-${var.environment}-start-watchdog-stop-check"
-  description = "00:50 IST Tue-Sat (19:20 UTC Mon-Fri) verify the box actually stopped; self-heal + page if not"
-  # 2026-08-08 (operator Quote 14): 16:45 -> 17:45 IST, tracking the daily_stop
-  # move to 17:30. If this had stayed at 16:45 it would fire 45 min BEFORE the
-  # stop and report a false "auto-stop FAILED" every single trading day.
-  # 2026-10-22 (operator Quote 37, plan item 64): back to 16:45 IST with the
-  # daily_stop's move to 16:30.
-  # 2026-12-27 (operator Quote 71, MCX Choice B): 16:45 -> 00:50 IST Tue-Sat
-  # (19:20 UTC Mon-Fri), pinned to shutdown_class.rs
-  # SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST (stop + 900 s).
-  schedule_expression = "cron(20 19 ? * MON-FRI *)"
+  description = "16:45 IST (11:15 UTC Mon-Fri) verify the box actually stopped; self-heal + page if not"
+  # 2026-08-08 (operator Quote 14): 16:45 -> 17:45 IST.
+  # 2026-10-22 (operator Quote 37, plan item 64): back to 16:45 IST.
+  # 2026-12-27 (operator Quote 71, MCX Choice B): 16:45 -> 00:50 IST Tue-Sat.
+  # 2026-12-30 (operator Quote 73, sub-₹2,500/mo stack): back to 16:45 IST
+  # (11:15 UTC Mon-Fri), pinned to shutdown_class.rs stop + 900 s.
+  schedule_expression = "cron(15 11 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -337,16 +333,11 @@ resource "aws_lambda_permission" "start_watchdog_stop_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_stop_check.arn
 }
 
-# Hourly out-of-hours CURFEW guard — operator directive 2026-07-03 ("manually
-# I started this instance right out of the expected market hours … by mistake
-# if I don't stop manually means it should be auto triggered … manual human
-# error is not acceptable"). Fires every hour; the HANDLER gates itself so it
-# NEVER acts inside 08:00-00:35 IST (02:30-19:05 UTC inclusive, trading weekdays
-# Mon-Fri UTC — inclusive at 19:05 UTC so this hourly cron(5 * * * ? *) never
-# races the 19:05 UTC daily_stop + Quote 31 drain_hold; moved from 16:30 IST
-# on 2026-12-27 per Quote 71). Outside it a running box with no keep-alive
-# override (SSM /tickvault/<env>/keep-alive-until) and past the 45-min launch
-# grace is stopped + Telegram-paged. Cost: 24 invokes/day — free tier.
+# Hourly out-of-hours CURFEW guard — operator directive 2026-07-03. Fires every
+# hour; the HANDLER gates itself so it NEVER acts inside 08:00-16:30 IST
+# (02:30-11:00 UTC inclusive, trading weekdays Mon-Fri UTC — restored from
+# 00:35 IST on 2026-12-30 per Quote 73). Outside it a running box with no
+# keep-alive override and past the 45-min launch grace is stopped + paged.
 resource "aws_cloudwatch_event_rule" "start_watchdog_curfew_check" {
   name                = "tv-${var.environment}-start-watchdog-curfew-check"
   description         = "Hourly out-of-hours curfew: stop a forgotten manually-started box (keep-alive override honored)"
@@ -369,20 +360,14 @@ resource "aws_lambda_permission" "start_watchdog_curfew_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_curfew_check.arn
 }
 
-# Post-close 10-minute drain-hold sweep (01:00-01:55 IST Tue-Sat = 19:30-20:25
-# UTC Mon-Fri; shifted from 16:55-17:55 IST on 2026-12-27 per Quote 71).
-# When post-MCX drain holds the box past 00:50 stop_check and releases at e.g.
-# 00:55, the hourly cron(5 * * * ? *) rule previously left r8g.large idle
-# until 01:35 IST. Invoking the existing `curfew_check` mode every ~10 minutes
-# stops the box within <=10 min of drain-hold release (silently, via
-# `drain_hold.silences_stop_of`), while still honoring keep-alive, Muhurat
-# sessions, and the 45-min manual launch grace. 20:05 UTC (01:35 IST) is
-# omitted so it never overlaps the hourly curfew rule. Cost: ~132 invokes/mo
-# (free tier, ₹0).
+# Post-close 10-minute drain-hold sweep (16:55-17:55 IST = 11:25-12:25 UTC
+# Mon-Fri; restored from 01:00-01:55 IST on 2026-12-30 per Quote 73).
+# :50 UTC is omitted to avoid exact collision with tv_hard_stop_guard; 12:05 UTC
+# is omitted so it never overlaps the hourly cron(5 * * * ? *) curfew rule.
 resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_11" {
   name                = "tv-${var.environment}-start-watchdog-post-close-sweep-11"
-  description         = "01:00-01:25 IST Tue-Sat (19:30,19:40,19:55 UTC Mon-Fri; :55 avoids exact :50 collision with tv_hard_stop_guard) stop box promptly once drain-hold ends"
-  schedule_expression = "cron(30,40,55 19 ? * MON-FRI *)"
+  description         = "16:55-17:25 IST (11:25,11:35,11:45,11:55 UTC Mon-Fri; avoids :50 collision with tv_hard_stop_guard) stop box promptly once drain-hold ends"
+  schedule_expression = "cron(25,35,45,55 11 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -403,8 +388,8 @@ resource "aws_lambda_permission" "start_watchdog_post_close_sweep_11" {
 
 resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_12" {
   name                = "tv-${var.environment}-start-watchdog-post-close-sweep-12"
-  description         = "01:30-01:55 IST Tue-Sat (20:00,20:15,20:25 UTC Mon-Fri) stop box promptly once late drain-hold ends"
-  schedule_expression = "cron(0,15,25 20 ? * MON-FRI *)"
+  description         = "17:45-17:55 IST (12:15,12:25 UTC Mon-Fri; avoids 12:05 hourly curfew overlap) stop box promptly once late drain-hold ends"
+  schedule_expression = "cron(15,25 12 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -469,21 +454,14 @@ resource "aws_lambda_permission" "start_watchdog_muhurat_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_muhurat_check[each.key].arn
 }
 
-# Public address check — owner Quote 68 step 3 (2026-12-24), widened in Wave 48
-# for Choice B MCX evening coverage. Every 5 minutes from 08:31 to 00:26 IST on
-# weekdays (03:01 to 18:56 UTC), so the runs that can still help before the
-# open fall at 08:46, 08:51 and 08:56, and MCX evening hours through 23:55 IST
-# closeout stay covered. The handler decides
-# (crates/aws-lambdas/src/address_check.rs): it attaches the kept fixed address
-# when Dhan refuses the server's random one, and does nothing while the address
-# is attached or none is kept. A weekend Muhurat date is covered by
-# muhurat_check, which runs the same check. Cost: about 4,200 short invokes a
-# month, expected inside the free tier.
+# Public address check — owner Quote 68 step 3 (2026-12-24). DISABLED on
+# 2026-12-30 under Quote 73 because the fixed Elastic IP is released
+# (enable_eip=false, attach_eip=false) so there is no kept EIP to attach.
 resource "aws_cloudwatch_event_rule" "start_watchdog_address_check" {
   name                = "tv-${var.environment}-start-watchdog-address-check"
-  description         = "08:31-00:26 IST (Mon-Fri, every 5 min) attach the kept fixed address if Dhan refuses the random one"
+  description         = "DISABLED (Quote 73, 2026-12-30: fixed EIP released) — attach the kept fixed address if Dhan refuses the random one"
   schedule_expression = "cron(1/5 3-18 ? * MON-FRI *)"
-  state               = "ENABLED"
+  state               = "DISABLED"
 }
 
 resource "aws_cloudwatch_event_target" "start_watchdog_address_check" {
@@ -506,71 +484,17 @@ output "start_watchdog_function_name" {
   value       = aws_lambda_function.start_watchdog.function_name
 }
 
-# ---------------------------------------------------------------------------
-# Watch the watchman (2026-08-25, operator "Fix wbrytjonf dude oaku" — the
-# §2.3f dated authorization in dhan-rest-only-noise-lock-2026-07-14.md).
-#
-# This Lambda had NO Errors alarm. It was one of SIX in that state out of 13 —
-# not the one the authorizing message claimed, which is corrected in §2.3f.
-# None of the six was ever decided about: the seven that ARE alarmed were each
-# added by the PR that created them, and these six by PRs that did not think
-# to. The ratchet added alongside makes that omission fail the build.
-# ---------------------------------------------------------------------------
-
-resource "aws_cloudwatch_metric_alarm" "start_watchdog_errors" {
-  alarm_name          = "tv-${var.environment}-start-watchdog-errors"
-  alarm_description   = "The START WATCHDOG itself FAILED. This is the Lambda that starts the trading box at 08:30 IST, retries a failed start, and verifies the 00:35 stop - so when it dies silently the box simply does not come up and NOTHING says so: its own not-invoked alarm covers a dropped SCHEDULE, not a throwing run. A failure here means the next trading morning is at risk, or the kept public address could not be put back: see docs/runbooks/eip-release.md. Triage: read the Lambda log group; a capacity refusal is a classify_start_failure verdict and pages separately."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 300
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "notBreaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.start_watchdog.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # NO ok_actions (the round-14 precedent): these run on a schedule, so the
-  # post-ALARM auto-OK only means the single Errors datapoint AGED OUT of the
-  # lookback — never that anything was fixed. The telegram-webhook Lambda
-  # forwards every OK as a green "recovered" page, so a symmetric ok_actions
-  # here would produce a Rule-11 false recovery per failure episode. The real
-  # recovery signal is the NEXT scheduled run succeeding.
-  ok_actions = []
-}
+# alarm "start_watchdog_errors" REMOVED 2026-12-30 (operator Quote 73, 10-alarm
+# free-tier stack; docs/audits/2026-11-alarm-review.md). Scheduler liveness
+# remains covered by `start_watchdog_not_invoked` below (Slot #10).
 
 # ---------------------------------------------------------------------------
-# 2026-08-25 — "did the box-starter RUN?" (the §2.3f follow-up, now taken)
-#
-# `dhan-rest-only-noise-lock-2026-07-14.md` §2.3f records this verbatim as a
-# real follow-up, and records that an earlier draft of that section CLAIMED
-# this alarm already existed. It did not: a tree-wide scan for
-# `metric_name = "Invocations"` returned exactly two alarms, on the token
-# minter and the market-hours gate. This closes it.
-#
-# Why it matters more here than for most Lambdas: this is the component that
-# STARTS the trading box at 08:30 IST, retries the start, and verifies the
-# 16:30 stop. Its Errors alarm is blind to the failure that actually happened
-# to this repo on 2026-07-02 — EventBridge dropped schedules repo-wide — and
-# a schedule that never fires produces no error to alarm on. The observable
-# symptom of a dropped start schedule is a trading day that silently does not
-# happen, discovered by the operator rather than by a page. CloudWatch CPU
-# already recorded exactly that shape three times in August (Aug 5, 7 and 8 at
-# 0 hours), for a different cause; nothing would have distinguished this one.
-#
-# 6-hour window because the hourly `cron(5 * * * ? *)` rule below makes six
-# invocations the expectation, so a single miss cannot page. The MON-FRI
-# start/retry/stop-verify rules are additive on top of that; the hourly one is
-# what makes a 6h window safe every day of the week, weekends included.
-#
-# ok_actions = [] — recovery is "a datapoint appeared", not a fix worth a page.
+# 2026-08-25 — "did the box-starter RUN?" (KEPT Slot #10 under Quote 73)
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "start_watchdog_not_invoked" {
   alarm_name          = "tv-${var.environment}-start-watchdog-not-invoked"
-  alarm_description   = "The start-watchdog did NOT RUN in the last 6h - its EventBridge schedule was dropped or disabled (the 2026-07-02 scheduler-drop class). This is the component that starts the trading box each morning and verifies the evening stop; while it is not running a missed start looks exactly like a quiet day, and its Errors alarm cannot see this (no invocation = no error)."
+  alarm_description   = "The start-watchdog did NOT RUN in the last 6h - its EventBridge schedule was dropped or disabled (the 2026-07-02 scheduler-drop class). This is the component that starts the trading box each morning and verifies the evening stop; while it is not running a missed start looks exactly like a quiet day (no invocation = no error)."
   comparison_operator = "LessThanThreshold"
   evaluation_periods  = 1
   metric_name         = "Invocations"

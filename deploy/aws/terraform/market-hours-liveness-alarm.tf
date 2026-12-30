@@ -187,71 +187,10 @@
 #   Evaluation shape, treat_missing_data = "breaching", dimensions and the
 #   09:20–15:35 IST window gate are UNCHANGED (metric_name-only swap).
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "market_hours_liveness_missing" {
-  alarm_name        = "tv-${var.environment}-market-hours-liveness-missing"
-  alarm_description = "App liveness signal ABSENT during MARKET HOURS — tv_dhan_feed_last_tick_age_secs (published every 30s by the live lane's silence timer, unconditionally and before the market-hours gate) has not been published for ~5 min. MISSING here means the PROCESS is gone: wedged, crash-looping, OOM-killed or dead. It does NOT mean the feed went quiet — a live process with a stale feed keeps publishing a climbing age, and that class is owned by tv-${var.environment}-dhan-no-ticks-flowing (same gauge, Maximum >= 300). Signal moved 2026-09-16: the previous metric (tv_rest_1m_fire_heartbeat) lost all three producers when the per-minute REST legs were removed under the operator's sockets-only directive; this alarm is the only ~5-minute detector in the gated set, so it was re-pointed rather than retired. Check: SSM → the box → 'systemctl status tickvault' + 'systemctl is-failed tickvault' + 'docker ps' + tail /opt/tickvault/logs/errors.jsonl. See operator-charter-forever.md §C."
-
-  # LessThanThreshold / threshold=0 / statistic=Maximum: the metric is an AGE
-  # in seconds and is therefore >= 0, so a present value never satisfies <0
-  # (present = OK); a MISSING metric is forced BREACHING below. Same math as
-  # boot-heartbeat-alarm.tf, and it holds for the re-pointed gauge for the same
-  # reason it held for the lag p99 and the heartbeat marker before it: all
-  # three are non-negative, so only ABSENCE can trip this comparison.
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 5 # five missing 60s periods = ~5 min absent before paging
-  # 2026-09-16 (sockets-only removal): was tv_rest_1m_fire_heartbeat, whose
-  # THREE producers — the cadence executor and two sites in the spot-1m boot
-  # module — were all deleted with the per-minute market-data REST legs under
-  # the operator's directive recorded in
-  # `no-rest-except-live-feed-2026-06-27.md` §12.10.
-  #
-  # ⚠ THIS RE-POINT IS NOT OPTIONAL, and it is the sharp edge of that removal.
-  # This alarm is `treat_missing_data = "breaching"` (see below), so deleting
-  # the producers WITHOUT moving the metric would have paged every gated
-  # market window, every trading day, forever. A permanently-RED alarm is
-  # WORSE than a permanently-green one: green gets ignored, red gets MUTED —
-  # and muting this one silently disables the app-liveness signal it exists
-  # to carry.
-  #
-  # RETIRING it was considered and REFUSED on measurement, not preference.
-  # `dhan-no-ticks-flowing` reads the same gauge but at 2 x 300s = ~10 min;
-  # this alarm is the ONLY 60-second-period alarm in the entire gated set, so
-  # retiring it would have DOUBLED detection latency on the one failure class
-  # it covers. `period` and `evaluation_periods` are therefore UNCHANGED: the
-  # ~5-minute detection is the whole point of keeping it.
-  #
-  # The replacement is a like-for-like liveness signal: published on the
-  # drain's 30-second silence timer, unconditionally and before the
-  # market-hours gate, so it is DENSE from the drain's first second and
-  # ABSENT exactly when the app is not running. Already EMF-selected, so this
-  # is a metric_name swap and costs nothing.
-  #
-  # The two alarms are complementary rather than duplicative: this one is the
-  # ~5-minute MISSING-data detector (the process or its exporter stopped
-  # publishing at all); `dhan-no-ticks-flowing` stays the ~10-minute
-  # STALE-data detector (the gauge is present and climbing).
-  #
-  # 2026-07-15 history (Groww live retirement): was
-  # tv_groww_exchange_lag_p99_seconds — its only sample producer (the Groww
-  # bridge) was deleted; see the 2026-07-15 HONEST SIGNAL CHOICE block above.
-  # 2026-07-13 history: was tv_realtime_guarantee_score (lane-owned
-  # publisher, retired with the lane).
-  metric_name = "tv_dhan_feed_last_tick_age_secs"
-  namespace   = local.app_namespace
-  period      = 60
-  statistic   = "Maximum"
-  threshold   = 0
-  # INTENTIONAL inverse of every other app alarm: during market hours a MISSING
-  # liveness signal is the condition we MUST page on, so missing data BREACHES.
-  treat_missing_data = "breaching"
-  dimensions         = local.app_dimensions
-
-  # Actions OFF by default; the window Lambda flips them ON 09:20–15:40 IST Mon-Fri
-  # so the intentional nightly/weekend stop (metric absent) can never false-page.
-  actions_enabled = false
-  alarm_actions   = local.app_alarm_actions
-  ok_actions      = local.app_alarm_ok
-}
+# alarm "market_hours_liveness_missing" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; dhan_no_ticks_flowing in live-lane-alarms.tf
+# watches the exact same tv_dhan_feed_last_tick_age_secs gauge with treat_missing_data =
+# "breaching" under this market-hours gate Lambda).
 
 # ---------------------------------------------------------------------------
 # Market-hours window gate Lambda — enables the gated alarms' actions during
@@ -417,187 +356,11 @@ resource "aws_lambda_function" "tv_market_hours_liveness_gate" {
       # above -- it is the authoritative list. A count written in prose here
       # goes stale the next time one is added, and six of them had (2026-09-08).
       ALARM_NAMES = join(",", [
-        aws_cloudwatch_metric_alarm.market_hours_liveness_missing.alarm_name,
-        # aggregator_no_seals retired 2026-07-15 (dead monitor — see
-        # app-alarms.tf section 9 note).
-        # order_update_reconnect_storm retired 2026-07-14 with the order-update
-        # WS spawn (operator Dhan noise lock; the 4 Dhan-lane alarms left the
-        # list 2026-07-13).
-        aws_cloudwatch_metric_alarm.app_log_ingestion_silent.alarm_name,
-        # 2026-08-29 -- hot_path_02 was ADDED HERE AND REVERTED BEFORE SHIPPING.
-        # The finding is real; the obvious fix is wrong, and both are recorded
-        # so the next session does not re-make the mistake.
-        #
-        # THE FINDING (real): one block in `tick_persistence.rs` increments
-        # `tv_ticks_dropped_total` AND `tv_ticks_spilled_total` AND emits
-        # `error!(code = HOT-PATH-02)`. The noise lock gated `ticks_spilling`
-        # expressly so the 17:30 shutdown-flush rescue stops paging every
-        # evening -- but `hot_path_02` fires on the IDENTICAL event and is NOT
-        # gated. So the nightly false page survives the gate added to stop it,
-        # and every in-session rescue pages TWICE.
-        #
-        # WHY GATING THE CODE IS THE WRONG FIX: HOT-PATH-02 has **33 emit
-        # sites across four files** -- dhan_feed_stack (12), depth_persistence
-        # (11), tick_persistence (9) and seal_writer_loop (1). The seal writer
-        # is a different subsystem from the tick spill entirely. Adding this
-        # alarm to the gate silences all 33 overnight to quiet one, which is
-        # strictly worse than the double page it fixes.
-        #
-        # (An earlier draft of this very entry asserted "HOT-PATH-02 has one
-        # emit site". It does not. The claim was checked with one grep and
-        # reverted before it shipped -- recorded because a confident false
-        # premise attached to an alarm-silencing change is the exact failure
-        # this file keeps finding elsewhere.)
-        #
-        # THE RIGHT FIX, not taken here: scope the filter by `$.source` the way
-        # the WS-GAP-03 alarms do, so only the spill-rescue emit is gated and
-        # the other 32 sites keep paging. That needs a `source` field on that
-        # one emit site plus its own filter -- a code change, its own unit of
-        # work, and its own dated row in the noise lock.
-        # 2026-08-18: dhan_live_lane_down JOINS the gate. It is not an
-        # off-hours false-pager like the others here — it is the opposite
-        # problem. Its treat_missing_data flipped notBreaching -> breaching in
-        # live-lane-alarms.tf so that a CRASHED app (which publishes no
-        # datapoint at all) actually pages, instead of its absence reading as
-        # health. That flip is only safe while something disables the alarm's
-        # actions overnight, and this list is that something. The two changes
-        # are one change: separating them re-creates the nightly false page the
-        # old comment correctly warned about.
-        aws_cloudwatch_metric_alarm.dhan_live_lane_down.alarm_name,
-        # 2026-08-21: dhan_no_ticks_flowing JOINS the gate, for the same reason
-        # and under the same rule as dhan_live_lane_down directly above.
-        #
-        # It treats missing data as breaching because a lane that dials and
-        # never receives a frame never REGISTERS its counter series at all —
-        # the drain's counter handles are built lazily inside the frame arm —
-        # so notBreaching would read a completely dark feed as health. That is
-        # the same blindness the flip above was made to fix, arriving from a
-        # different direction.
-        #
-        # `breaching` is only safe while something disables the actions
-        # overnight, and this list is that something. Authorization and the
-        # binding constraints are the dated §2.3b row in
-        # dhan-rest-only-noise-lock-2026-07-14.md. Count: read ALARM_NAMES above.
+        # Quote 73 (2026-12-30): only dhan_no_ticks_flowing remains in the market-hours
+        # gated set under the 10-alarm free-tier cap (market_hours_liveness_missing,
+        # app_log_ingestion_silent, dhan_live_lane_down, boot_heartbeat_gate_not_invoked,
+        # and ws_no_alive_connections were removed).
         aws_cloudwatch_metric_alarm.dhan_no_ticks_flowing.alarm_name,
-        # 2026-08-21: the two SPILL-TIER alarms JOIN the gate.
-        #
-        # Unlike the two directly above, these are notBreaching — a stopped box
-        # publishes nothing and that is health, not a failing drain. So they do
-        # not NEED the gate to avoid a missing-data page. They join it for the
-        # other reason: both fire at threshold 1 on a cumulative Sum, and the
-        # box's own shutdown flush is exactly when a last-moment spill is most
-        # likely. Without the gate that lands as a 17:30 page every evening it
-        # happens, on a box that is deliberately going away.
-        #
-        # Authorization and the binding constraints are the dated §2.3c row in
-        # dhan-rest-only-noise-lock-2026-07-14.md. Count: read ALARM_NAMES above (it is authoritative).
-        # 2026-10-22: depth_steering_stalled LEFT the gate with its alarm
-        # (deleted by the alarm review under operator Quote 37, noise-lock
-        # §2.14; depth is switched off). Restore both together if depth
-        # returns.
-        # 2026-09-08: aggregator_refusal_rate_high JOINS the gate, because it
-        # was firing on windows that lie ENTIRELY BEFORE THE MARKET OPENS.
-        #
-        # THE INCIDENT. The operator was paged at 09:07 IST with "more than a
-        # quarter of prices arrive with a bad time stamp -- normal is under
-        # 10%". The alarm's period is 300 s with evaluation_periods = 2, so the
-        # windows it judged spanned roughly 08:57-09:07 -- the pre-open, when
-        # almost nothing has printed.
-        #
-        # WHY THAT PRODUCES A HIGH RATIO WITH NOTHING WRONG. The numerator
-        # tv_aggregator_tick_refused_total folds SIX reason labels (the EMF
-        # processor sums label values into one series). Three of them --
-        # untraded_sentinel, untraded_timestamp, stale_trading_day -- are the
-        # "this instrument has not traded today" population, which before the
-        # bell is nearly every option strike in the universe. The ratio is
-        # therefore structurally high pre-open and says nothing about the feed.
-        # The 25% threshold was calibrated against SESSION-scale figures
-        # (2.41% on 2026-08-27, 7.0% on 2026-08-28), never against a pre-open
-        # window.
-        #
-        # WHY THE GATE IS THE RIGHT FIX AND NOT A NARROWED NUMERATOR. Splitting
-        # the benign reasons out of the numerator is the better long-term
-        # answer and is NOT taken here: the six reasons share one metric name
-        # by construction, so separating them means a new EMF name -- ~$0.30/mo
-        # against a September forecast of $142.24 and an automatic
-        # STOP_EC2_INSTANCES line at $135.00. That needs an operator lever, not
-        # a cost note. The gate costs nothing and removes the false page today.
-        #
-        # WHAT THE GATE DOES NOT FIX, stated so it is not mistaken for fixed:
-        # in-session the ratio still folds benign reasons into a defect
-        # threshold, so a genuine timestamp regression and a quiet market are
-        # still not distinguishable by this alarm alone. The per-reason split
-        # lives only in the 30-second AGGREGATOR-DROP-01 log line.
-        # 2026-08-26: dhan_worst_socket_deaf JOINS the gate — OPERATOR-APPROVED
-        # ("Yes, phone me", 2026-08-26).
-        #
-        # It is notBreaching, so unlike dhan_live_lane_down and
-        # dhan_no_ticks_flowing it does not NEED the gate to avoid a
-        # missing-data page. It needs the gate for the OTHER reason, and the
-        # reason is daily rather than occasional: after the 15:30 close every
-        # socket legitimately stops delivering, so the worst-connection age
-        # climbs past its 600 s threshold within ten minutes and this alarm
-        # would fire on a market that is simply shut — every single trading
-        # day, at ~15:40. That is the fastest possible way to train an operator
-        # to ignore an alarm, which is exactly what this file's own notes on
-        # the two alarms above warn about.
-        #
-        # Authorization and the binding constraints are the dated §2.3i row in
-        # dhan-rest-only-noise-lock-2026-07-14.md. Count: read ALARM_NAMES
-        # alarms — this one and the depth-steering sibling added the same day.
-        # 2026-09-01: the THREE "did it run?" alarms JOIN the gate.
-        #
-        # These are a different shape from everything above and the reason is
-        # arithmetic, not judgement. Each watches a Lambda whose EventBridge
-        # schedule is MON-FRI, with period = 86400, evaluation_periods = 1 and
-        # treat_missing_data = "breaching". On Saturday and Sunday the watched
-        # Lambda correctly does not run, so its Invocations datapoint is
-        # ABSENT, so every one of them breaches -- roughly six pages every
-        # weekend, on three checks that are working exactly as designed.
-        #
-        # treat_missing_data is deliberately NOT changed: ABSENCE IS THE
-        # CONDITION these alarms detect (a dropped schedule produces no
-        # invocation and therefore no error, which is why their sibling Errors
-        # alarms are structurally blind to it). Flipping them to notBreaching
-        # would silence the weekend noise by making the check itself blind --
-        # trading a false page for a false OK, which is the worse of the two.
-        #
-        # The gate is the correct half to change: it disables their ACTIONS
-        # from Friday 15:35 IST to Monday 09:20 IST, so the weekend ALARM
-        # transition happens silently, and the open path's reset-to-OK (which
-        # now runs BEFORE enable, corrected 2026-08-28) means Monday morning
-        # brings no spurious "recovered" page either.
-        #
-        # Detection is not materially weakened: all three watched Lambdas fire
-        # in the morning (08:45, 08:50, 08:50/09:20 IST), so a dropped weekday
-        # schedule is already missing by the time the gate opens at 09:20 --
-        # the reset to OK re-evaluates against a still-missing datapoint and
-        # pages within a minute or two.
-        #
-        # HONEST RESIDUAL: the open path skips enabling when the box is down or
-        # the holiday marker is today. So on a day the tv-app box fails to
-        # start, a simultaneously-dropped Lambda schedule would not page. That
-        # is accepted -- a box that did not start is itself already paged for
-        # loudly by the start-watchdog, and these three are checks ON the
-        # checks, not the primary signal.
-        #
-        # Count: read ALARM_NAMES above (it is authoritative).
-        # 2026-11-11 (operator Quote 53 alarm review): the deploy-watchdog and
-        # market-open-readiness did-it-run alarms were removed; the
-        # boot-heartbeat-gate one is KEPT, because that gate arms the kept
-        # boot-heartbeat-missing page. The Muhurat open below still skips it.
-        aws_cloudwatch_metric_alarm.boot_heartbeat_gate_not_invoked.alarm_name,
-        # Joined 2026-09-23 (dhan-rest-only-noise-lock-2026-07-14.md §2.3x).
-        # The process publishes 0 for this gauge from its 08:30 boot until the
-        # lane dials at 09:00, and again after the post-close stand-down, so
-        # two legitimate-zero windows paged the operator before the open. It
-        # ships actions_enabled = false and is armed here only in-session.
-        aws_cloudwatch_metric_alarm.ws_no_alive_connections.alarm_name,
-        # tick_gap_instruments_silent retired in PR-C3 (2026-07-14).
-        # boundary_catchup_storm_dhan retired 2026-07-17 (stage-3 dead-WS
-        # sweep — its metric's writer, the tick aggregator, is deleted).
-        # dhan_exchange_lag_p99_high retired 2026-07-17 (dead Dhan-lag chain).
-        # groww_exchange_lag_p99_high retired 2026-07-15 (Groww live feed removal).
       ])
       # Weekday-NSE-holiday safety: the open path skips enabling when this
       # instance is not up (the holiday gate self-stop). Referencing
@@ -647,44 +410,9 @@ resource "aws_cloudwatch_log_group" "tv_market_hours_liveness_gate" {
 # now 13 with ws-no-alive-connections. Count ALARM_NAMES; never quote a
 # number from this comment.)
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "market_hours_gate_lambda_errors" {
-  alarm_name = "tv-${var.environment}-market-hours-gate-errors"
-  # CloudWatch caps alarm_description at 1024 chars — the count history
-  # (12 -> 8 PR-C2, -> 7 Dhan noise lock, -> 6 PR-C3 2026-07-14 with
-  # tick-gap-instruments-silent retired alongside its deleted gauge
-  # producer, -> 4 on 2026-07-15: groww-exchange-lag-p99-high +
-  # aggregator-no-seals retired with the Groww live feed, -> 2 on
-  # 2026-07-17: boundary-catchup-storm-dhan retired with the stage-3
-  # tick-aggregator deletion + dhan-exchange-lag-p99-high retired with the
-  # dead Dhan-lag publisher chain) lives HERE in
-  # the comment; the description keeps only the operator-actionable core.
-  alarm_description   = "The market-hours gate Lambda FAILED. Its 09:20 IST open arms the gated alarms, a check every 10 min until 15:20 IST retries any still off, and the Lambda's ALARM_NAMES env is the authoritative list - the ONLY place to read the current set. Do not trust any count or list written here or in a runbook: this description carried a hand-copied count until 2026-09-08 and it was wrong by 4x. A failed OPEN can leave gated alarms disarmed (the 2026-07-06 leg-3 zero-page class); a failed CLOSE leaves them armed overnight (false-page risk). NO green OK page follows this alarm - ok_actions are suppressed, because an auto-OK is an aged-out datapoint, never a fix. Read the gate Lambda log group, then manually re-arm or verify EVERY alarm named in ALARM_NAMES REGARDLESS."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 300
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "notBreaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.tv_market_hours_liveness_gate.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # NO ok_actions (round-14): this Lambda ran 2x/day (09:20 open / 15:35
-  # close; plus the re-arm checks since 2026-12-24), so the post-ALARM auto-OK is always AGED-OUT, never a fix — a
-  # recurring Rule-11 false-recovery green per failure episode. Worse, for
-  # THIS watchman the green also invited skipping the manual re-arm of the
-  # gated alarms named in ALARM_NAMES (the leg-3 reconnect-storm pager + PR-C3's tick-gap alarm
-  # retired 2026-07-14; groww-exchange-lag-p99-high + aggregator-no-seals
-  # retired 2026-07-15 with the Groww live feed; boundary-catchup-storm-dhan
-  # retired 2026-07-17 with the stage-3 tick-aggregator deletion;
-  # dhan-exchange-lag-p99-high
-  # retired 2026-07-17 with the dead Dhan-lag chain) — the description above
-  # says: re-arm manually
-  # REGARDLESS.
-  ok_actions = []
-}
+# alarm "market_hours_gate_lambda_errors" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; the market-hours gate Lambda + open/close/rearm
+# EventBridge rules remain active for dhan_no_ticks_flowing).
 
 # Open the liveness window at 09:20 IST (03:50 UTC) Mon-Fri — 5 min after the
 # 09:15 IST market open. The 09:20 minute is LOAD-BEARING for a reason that has
@@ -850,17 +578,12 @@ resource "aws_cloudwatch_event_target" "tv_market_hours_liveness_muhurat_open" {
   rule      = aws_cloudwatch_event_rule.tv_market_hours_liveness_muhurat_open[each.key].name
   target_id = "tv-market-hours-liveness-muhurat-open"
   arn       = aws_lambda_function.tv_market_hours_liveness_gate.arn
-  # The did-it-run alarms watch MON-FRI Lambdas (Invocations < 1 over a
-  # day, breaching): armed on a weekend Muhurat date they would page for a
-  # check that correctly did not run, so the gate leaves them disarmed
-  # (market_hours_gate::alarms_to_open, a subset only). 2026-11-11 (operator
-  # Quote 53, docs/audits/2026-11-alarm-review.md): the deploy-watchdog and
-  # market-open-readiness ones were removed, so one is left to skip.
+  # Quote 73 (2026-12-30): boot_heartbeat_gate_not_invoked was removed under the
+  # 10-alarm free-tier cap; only dhan_no_ticks_flowing remains in ALARM_NAMES, so
+  # Muhurat open arms it with no alarms to skip.
   input = jsonencode({
-    mode = "open"
-    skip_alarms = [
-      aws_cloudwatch_metric_alarm.boot_heartbeat_gate_not_invoked.alarm_name,
-    ]
+    mode        = "open"
+    skip_alarms = []
   })
 }
 
@@ -907,61 +630,11 @@ resource "aws_lambda_permission" "tv_market_hours_liveness_close" {
 }
 
 output "market_hours_liveness_alarm_name" {
-  description = "Market-hours liveness alarm (pages on a wedged/crash-looped/dead app in the 09:20-15:45 IST window). Signal: the tv_dhan_feed_last_tick_age_secs gauge MISSING (treat_missing_data=breaching) — published every 30s by the live lane's silence timer, in the CW-agent EMF selector (deploy/aws/cloudwatch-agent.json). Signal moved off tv_rest_1m_fire_heartbeat on 2026-09-16 (the per-minute REST legs were removed under the operator's sockets-only directive, taking all three of that gauge's producers with them; re-pointed rather than retired because at 60s x 5 this is the only ~5-minute detector in the gated set), off tv_groww_exchange_lag_p99_seconds on 2026-07-15 (Groww live-feed retirement) and off tv_realtime_guarantee_score on 2026-07-13 (PR-C2). Takes over from the boot-heartbeat window at exactly 09:20 IST (2026-07-09 — no seam over the 09:15 open). The same gate Lambda also window-gates the other ALARM_NAMES entries."
-  value       = aws_cloudwatch_metric_alarm.market_hours_liveness_missing.alarm_name
+  description = "Market-hours gated liveness alarm (Quote 73: dhan_no_ticks_flowing in live-lane-alarms.tf watches tv_dhan_feed_last_tick_age_secs with treat_missing_data=breaching under this 09:20-15:45 IST gate Lambda)."
+  value       = aws_cloudwatch_metric_alarm.dhan_no_ticks_flowing.alarm_name
 }
 
-# =============================================================================
-# 2026-08-10 — "DID THE GATE ACTUALLY RUN?" alarm
-# =============================================================================
-# THE GAP THIS CLOSES. The market-hours liveness alarm above is deliberately
-# actions_enabled=false and is ARMED each weekday morning by the gate Lambda.
-# That makes the gate a single point of failure for app-death detection, and
-# nothing watched whether it ran. Its own Errors alarm cannot see this: a Lambda
-# that is NEVER INVOKED produces no error, so the Errors alarm sits permanently
-# OK on notBreaching.
-#
-# Consequence if one EventBridge firing is dropped — a class this repo has
-# ALREADY suffered (the 2026-07-02 repo-wide scheduler drop, which is why
-# postmerge-catchup.yml exists): the liveness alarms stay disarmed for the whole
-# session, the app's own Telegram path is dead by definition (it dies with the
-# process), the EC2 alarms stay green because the INSTANCE is healthy and only
-# the PROCESS is dead, and the operator dashboards render empty because the app
-# is what serves them. The app can be dead an entire trading day and reach
-# nobody, with every console surface showing OK.
-#
-# Pattern copied from dhan_token_minter_not_invoked, which already proves it.
-#
-# WHY 3 PERIODS AND NOT 1 — the honest trade-off. The token minter runs DAILY,
-# so a 1-day window works there. This gate runs WEEKDAYS ONLY
-# (cron(50 3 ? * MON-FRI *)), so a 1-day breaching window would false-page every
-# Saturday and Sunday. A weekend produces at most TWO consecutive missing days,
-# so requiring THREE consecutive breaching periods is the smallest window that
-# is quiet on weekends.
-#
-# The cost of that choice, stated rather than buried: detection takes up to ~3
-# days, so a firing dropped on Monday is not reported until Wednesday. That is
-# strictly better than the current state (never reported) but it is NOT
-# same-day. Making it same-day needs either a weekday-aware evaluator or a
-# heartbeat the gate itself publishes — a larger change, deliberately not taken
-# here.
-resource "aws_cloudwatch_metric_alarm" "market_hours_liveness_gate_not_invoked" {
-  alarm_name          = "tv-${var.environment}-market-hours-gate-not-invoked"
-  alarm_description   = "The market-hours liveness GATE Lambda has not run for ~3 days - its EventBridge schedule was dropped or disabled. While it does not run, the app-death liveness alarms stay DISARMED (actions_enabled=false) and a dead app reaches nobody. The gate's Errors alarm cannot detect this: no invocation means no error."
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 3
-  datapoints_to_alarm = 3
-  metric_name         = "Invocations"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  # breaching: a MISSING Invocations datapoint is precisely the condition being
-  # detected, so missing data must count as bad, not be ignored.
-  treat_missing_data = "breaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.tv_market_hours_liveness_gate.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = []
-}
+# alarm "market_hours_liveness_gate_not_invoked" REMOVED 2026-12-30 (operator Quote 73 —
+# Wave 54 sub-₹2,500/mo 10-alarm free-tier cap; the gate Lambda and its EventBridge
+# open/close/rearm/Muhurat schedules remain active for dhan_no_ticks_flowing).
+

@@ -809,8 +809,8 @@ jobs:
             local DOW HHMM UP_WINDOW=no
             read -r DOW HHMM < <(TZ=Asia/Kolkata date '+%u %H%M') || exit 1
             HHMM=$((10#$HHMM))
-            # EventBridge can already be stopping the box during the 00:35 IST (Tue-Sat) minute (Quote 71).
-            if { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ]; } || { [ "$DOW" -ge 2 ] && [ "$DOW" -le 6 ] && [ "$HHMM" -lt 35 ]; }; then UP_WINDOW=yes; fi
+            # EventBridge can already be stopping the box during the 16:30 IST minute (Quote 73).
+            if [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ] && [ "$HHMM" -lt 1630 ]; then UP_WINDOW=yes; fi
             if [ "$UP_WINDOW" = yes ]; then return 0; fi
             echo "DEPLOY_SKIP_REASON=intentional_stopped" >> "$GITHUB_ENV"
             # 2026-12-24: an automatic retry exists only to install a commit. It was
@@ -1000,18 +1000,18 @@ jobs:
         # 2026-12-24: the band starts at 08:40 IST here (was 09:00). The swap
         # takes about 2 min and has slow paths of several minutes, so a check
         # that passed at 08:59 restarted the app inside the 09:00 band.
-        # 2026-12-27 (Quote 71): stop moved 16:30 -> 00:35 IST Tue-Sat (19:05 UTC
-        # Mon-Fri), so automatic installs are refused from 00:25 IST through
-        # 08:29 IST Tue-Sat (10 min before the 00:35 stop through the post-close
-        # sweeps 00:50..01:55 IST and the overnight drain-hold ceiling).
+        # 2026-12-30 (Quote 73): stop restored 00:35 -> 16:30 IST Mon-Fri (11:00 UTC),
+        # so automatic installs are refused Mon-Fri/Muhurat >= 16:20 IST (10 min before
+        # the 16:30 stop through the 16:55..17:55 sweeps and drain hold) OR Tue-Sat
+        # < 08:30 IST (overnight off-window).
         # An install takes about 2.5 min; 10 min leaves room for a slow start.
-        # A server still up after 00:50 is held by the app's post-close work,
+        # A server still up after 16:45 is held by the app's post-close work,
         # and no stop path asks whether an install is running: the sweeps from
-        # 01:00 stop it the moment that work ends. The 15:52 install and the
+        # 16:55 stop it the moment that work ends. The 15:52 install and the
         # next trading day deliver the commit.
         # A person who starts a run by hand or pushes a release tag is not
         # refused (no automatic run installs a tag), and neither is an ordinary
-        # weekend daytime/evening run or Sunday-into-Monday night (no 00:35 stop).
+        # weekend daytime/evening run or Sunday-into-Monday night.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
           DEPLOY_ORIGIN: ${{ inputs.automatic_retry && 'automatic_retry' || github.event_name }}
@@ -1022,7 +1022,7 @@ jobs:
             exit 0
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes; HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && [ "${GITHUB_REF_TYPE:-}" != tag ] && { [ "$MUHURAT" = "yes" ] || { [ "$DOW" -ge 2 ] && [ "$DOW" -le 6 ]; }; } && [ "$HHMM" -ge 25 ] && [ "$HHMM" -lt 830 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 00:35, or as soon as its post-close work ends, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
+          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && [ "${GITHUB_REF_TYPE:-}" != tag ] && { { { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ]; } || { [ "$DOW" -ge 2 ] && [ "$DOW" -le 6 ] && [ "$HHMM" -lt 830 ]; }; }; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, or as soon as its evening work ends, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
           if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
             echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
@@ -1882,7 +1882,7 @@ jobs:
         # COST-HARDENING 2026-06-30 (never-cross): when an after-close /
         # workflow_dispatch deploy self-started a STOPPED box (the step above set
         # DEPLOY_STARTED_STOPPED_BOX=yes), leave it running ONLY if we are inside
-        # the 08:30-00:35 IST Mon-Fri trading up-window (through 00:35 IST Tue-Sat, Quote 71). If we are OUTSIDE the window, the
+        # the 08:30-16:30 IST Mon-Fri trading up-window (Quote 73). If we are OUTSIDE the window, the
         # box would otherwise bill all night until the hourly hard-stop guard
         # catches it — so stop it here, immediately, at the end of the deploy.
         # always() so it runs whether the deploy passed or failed. We NEVER stop a
@@ -1896,8 +1896,8 @@ jobs:
           param() { timeout 20 aws ssm get-parameter --region "$REGION" --name "/tickvault/prod/$1" --query Parameter.Value --output text 2>/dev/null || true; }
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes  # 1=Mon..7=Sun
           HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); SESSION_DAY=$(date -u -d '-3 hours' +%F); HSTOP=$(param holiday-stop-date); HOLIDAY=no; if { [ -n "$HSTOP" ] && [ "$HSTOP" = "$SESSION_DAY" ]; } || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$SESSION_DAY\""; then HOLIDAY=yes; fi
-          if [ "$MUHURAT" = "yes" ] || { [ "$HOLIDAY" != "yes" ] && { { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ]; } || { [ "$DOW" -ge 2 ] && [ "$DOW" -le 6 ] && [ "$HHMM" -le 35 ]; }; }; }; then
-            echo "Inside 08:30-00:35 IST Mon-Fri trading window (through 00:35 IST Tue-Sat), or a Muhurat date (the Muhurat start watchdog owns the box today) — leaving the box running."
+          if [ "$MUHURAT" = "yes" ] || { [ "$HOLIDAY" != "yes" ] && [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ] && [ "$HHMM" -le 1630 ]; }; then
+            echo "Inside 08:30-16:30 IST Mon-Fri trading window, or a Muhurat date (the Muhurat start watchdog owns the box today) — leaving the box running."
             exit 0
           fi
           # 2026-12-24: a box still writing the day's data (`drain-hold`) or kept
@@ -1910,7 +1910,7 @@ jobs:
           echo "Outside the up-window (dow=$DOW time=$HHMM) and THIS run started the box — stopping it to avoid an out-of-window bill."
           # Announce the stop to the app first (dhan-rest-only-noise-lock
           # §2.3x, 2026-09-23): the SIGTERM this stop delivers lands outside
-          # the 00:30-00:50 IST quiet window, so without the planned-restart
+          # the 16:25-16:45 IST quiet window, so without the planned-restart
           # marker the app pages "Unexpected stop" for a stop this workflow
           # chose. Best effort and bounded: if the marker cannot be written,
           # the stop still happens and simply pages — the loud direction.

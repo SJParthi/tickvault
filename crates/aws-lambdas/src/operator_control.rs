@@ -3543,7 +3543,7 @@ mod tests {
         };
         assert_eq!(
             format_mtd_cost_reading(fresh, jan_4),
-            "6.25 of $80 (as of 4 Jan)"
+            "6.25 of $27 (as of 4 Jan)"
         );
 
         let unstamped = crate::budget_spend::SpendReading {
@@ -3552,12 +3552,12 @@ mod tests {
         };
         assert_eq!(
             format_mtd_cost_reading(unstamped, jan_4),
-            "4.50 of $80 (date unknown)"
+            "4.50 of $27 (date unknown)"
         );
         // On UTC days 1 to 3 it may still be December's total.
         assert_eq!(
             format_mtd_cost_reading(unstamped, jan_4 - TimeDelta::days(1)),
-            "4.50 of $80 (may be last month's, date unknown)"
+            "4.50 of $27 (may be last month's, date unknown)"
         );
     }
 
@@ -5191,13 +5191,14 @@ mod tests {
         // 2026-12-24 (night audit): Restart, Stop app and Restart QuestDB show the
         // result the box reported, not a tick for sending; an old tab uses the stored
         // key before it locks. Paid for by one message list in pollNuke.
-        // 2026-12-27 (Quote 71, MCX Choice B): stopped-box banner reads
-        // "auto-stops 00:35 IST" (was 16:30), unchanged byte length (107,813).
+        // 2026-12-27 (Quote 71, MCX Choice B): stopped-box banner read
+        // "auto-stops 00:35 IST". 2026-12-30 (Quote 73, NSE-only sub-₹2,500/mo):
+        // restored to "auto-stops 16:30 IST", unchanged byte length (107,813).
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "fd1ae1071323557a612ae190f04e3be9adb99e14e918dad18edb1089cff7e949"
+            "8619f4f35f235eed0956a23c20bf83a34798fd5bb59a47aa39dea92503783d7f"
         );
         assert_eq!(CONSOLE_HTML.len(), 107_813);
     }
@@ -8871,7 +8872,7 @@ data-pull phase, so the system is never blinded mid-trade";
         // One calm banner replaces the per-shield "unreachable" scatter…
         assert!(CONSOLE_HTML.contains(r#"id="stoppedbanner""#));
         assert!(CONSOLE_HTML.contains(
-            "Box stopped (auto-stops 00:35 IST, auto-starts 08:30 Mon–Fri) — guarantees resume on start"
+            "Box stopped (auto-stops 16:30 IST, auto-starts 08:30 Mon–Fri) — guarantees resume on start"
         ));
         assert!(CONSOLE_HTML.contains("$('stoppedbanner').hidden=running"));
         // …and the shield greys out as "—" ONLY when the box is not running.

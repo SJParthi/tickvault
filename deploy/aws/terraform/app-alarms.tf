@@ -151,23 +151,11 @@ resource "aws_cloudwatch_metric_alarm" "questdb_disconnected" {
 
 
 # ---------------------------------------------------------------------------
-# 6. JWT token expiring within 4h — must force-renew before SEBI 24h cap
+# 6. JWT token expiring within 4h — alarm "token_remaining_low" REMOVED
+# 2026-12-30 (operator Quote 73, 10-alarm free-tier stack;
+# docs/audits/2026-11-alarm-review.md). Token failures still page via
+# errcode-data-loss (DH-901 / AUTH-GAP-04 / AUTH-GAP-05).
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "token_remaining_low" {
-  alarm_name          = "tv-${var.environment}-token-remaining-low"
-  alarm_description   = "Dhan JWT has < 4h remaining. Token manager should auto-refresh; alarm if it does not. See AUTH-GAP-03 runbook."
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 3
-  metric_name         = "tv_token_remaining_seconds"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Minimum"
-  threshold           = 14400 # 4 hours
-  treat_missing_data  = "notBreaching"
-  dimensions          = local.app_dimensions
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = local.app_alarm_ok
-}
 
 # ---------------------------------------------------------------------------
 # 7/8/8b. Tick backpressure-chain alarms — RETIRED 2026-07-18 (stage-4
@@ -210,83 +198,28 @@ resource "aws_cloudwatch_metric_alarm" "token_remaining_low" {
 # ---------------------------------------------------------------------------
 # 10. Order rejections — OMS or Dhan-side issue
 # ---------------------------------------------------------------------------
-# REJECTION-CLASS SPLIT (C4, 2026-07-14 hostile review): there are TWO
-# DISJOINT rejection classes. (a) Place-time API errors (DH-905/DH-906
-# at the place_order Err arm) — these fire the OrderRejected Telegram +
-# the `rejected` order_audit row AND (since the C4 fix) increment
-# tv_orders_rejected_total, so they page this alarm. (b) WS-reported
-# REJECTED transitions (process_order_update — the order-update WS is
-# functional-dormant today) — these increment the counter/alarm but
-# produce NO Telegram/audit row (the fire_alert at that transition is a
-# Phase-1 follow-up). The alarm and the Telegram are NOT one signal chain.
 # alarm "orders_rejected" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
+# docs/audits/2026-11-alarm-review.md).
 
 # ---------------------------------------------------------------------------
 # RETIRED (PR-C2, 2026-07-13): `realtime_guarantee_critical`
-# (tv_realtime_guarantee_score < 0.80) — the SLO evaluator/publisher was
-# deleted per the operator PARK ruling (wave-3-d-error-codes.md banner), so
-# the score is never published again. Removed with its window-gate entry;
-# the market-hours liveness alarm was re-pointed to the Groww lag gauge in
-# Phase A.
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # 12. Wall-clock skew > 1s — IST timestamp math at risk
 # ---------------------------------------------------------------------------
 # alarm "clock_skew_high" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
+# docs/audits/2026-11-alarm-review.md).
 
 # ---------------------------------------------------------------------------
-# 13. Root volume filling — the "grow online when the alarm fires" trigger
-#     (operator lock 2026-05-29: start 30 GB, grow on alarm).
-#
-# WHY THIS IS NEEDED: retention_days=90 (config/base.toml) means a ~90-day
-# (3-month) data-pull NEVER ages a partition past the eviction window — so the
-# disk only grows for the whole run, with zero auto-eviction. This alarm is the
-# trip-wire. RESPONSE (no downtime, no data loss — gp3 grows online):
-#   1. grow the LIVE volume online: scripts/aws-upgrade-instance.sh --ebs-size N
-#      (aws ec2 modify-volume; terraform apply does NOT touch the live volume —
-#      volume_size is in lifecycle.ignore_changes) + bump ebs_gp3_size_gb in
-#      variables.tf so fresh-provision intent matches (done 30 -> 50 on
-#      2026-07-13 when the fs hit 82%).
-#   2. on the box (SSM): sudo growpart /dev/nvme0n1 1 && sudo xfs_growfs /
-#      (or wait for the next daily boot — AL2023 cloud-init growpart/resizefs
-#      run every boot and auto-expand the fs).
-#   See docs/runbooks/may31-inplace-upgrade-and-access.md §2.1.
-#
-# Uses a CloudWatch Metrics Insights query so we do NOT have to pin the
-# CWAgent disk dimensions (device/fstype vary); it selects by InstanceId +
-# mount path only.
-# ---------------------------------------------------------------------------
-# 2026-08-25 — THRESHOLD RAISED 75 -> 90, AND WHY THAT IS NOT A WEAKENING.
-#
-# Measured state on the box: the root volume is structurally stuck at 86%.
-# Retention has never dropped a single partition (partition_archive_audit held
-# 1,000 rows, every one outcome='s3_conflict', zero successes ever — now paged
-# by tv-<env>-partition-archive-failed in loss-and-retention-alarms.tf), so the
-# oldest ticks on a nominal 1-day hot window date to 2026-06-02.
-#
-# At a 75% threshold this alarm has therefore been in ALARM continuously, with
-# no edge, for as long as the condition has existed. A PERMANENTLY LATCHED
-# alarm is worse than no alarm: it cannot transition, so it can never page
-# again, and every day it sits red teaches the operator that red is this
-# alarm's normal colour. By the time 75% meant something the operator had
-# already been trained to scroll past it. That is the same alert-fatigue
-# failure `dhan-rest-only-noise-lock-2026-07-14.md` §2.3a describes, arriving
-# from the opposite direction — not too many pagers, one pager that never stops.
-#
-# 90% restores the EDGE: the alarm is OK today at 86%, so its next transition
-# is a real event. The 4 points of headroom that buys is deliberately thin, and
-# it is not the early warning — 13b below is. Losing sensitivity between 75 and
-# 90 is the price of getting a working transition back, and it is only
-# acceptable BECAUSE a trend alarm now covers the range this one gave up.
+# 13. Root volume filling — KEPT Slot #3 under Quote 73 (threshold lowered
+#     90 -> 85 on 2026-12-30 for 40 GB gp3 = 6 GB runway).
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "disk_used_high" {
   alarm_name          = "tv-${var.environment}-disk-used-high"
-  alarm_description   = "Root volume > 90% full - the CEILING. There is NO early-warning trend alarm any more: tv-<env>-disk-fill-rate-high was removed 2026-11-11 (operator Quote 53, docs/audits/2026-11-alarm-review.md), so this page can be the first sign of a fill that has been building for days. Read tv_spill_dir_free_bytes on the box to judge how fast it is filling. Raised 75->90 on 2026-08-25: the box was structurally stuck at 86%, so at 75 this alarm was permanently latched in ALARM, could never transition, and could never page again. Grow online (no downtime): scripts/aws-upgrade-instance.sh --ebs-size N (modify-volume; grown 30->50 on 2026-07-13, 100->200 on 2026-08-21), then on the box: sudo growpart /dev/nvme0n1 1 && sudo xfs_growfs / (or the next daily boot's cloud-init growpart/resizefs). gp3 grows online and can NEVER shrink. First check whether retention is actually running: SELECT outcome, count() FROM partition_archive_audit. See may31-inplace-upgrade-and-access.md §2.1."
+  alarm_description   = "Root volume > 85% full (~6 GB runway on 40 GB gp3 under Quote 73). Lowered 90->85 on 2026-12-30 (Quote 73; was 90% on 150 GB). There is NO early-warning trend alarm (disk-fill-rate-high removed Quote 53, spill-dir-free-low removed Quote 73). Check retention first: SELECT outcome, count() FROM partition_archive_audit. If growth is genuinely needed, follow scripts/aws-upgrade-instance.sh --ebs-size N (capped at 40 GB without a fresh dated owner quote), then sudo growpart /dev/nvme0n1 1 && sudo xfs_growfs /. See may31-inplace-upgrade-and-access.md §2.1."
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
-  threshold           = 90
+  threshold           = 85
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.app_alarm_actions
   ok_actions          = local.app_alarm_ok
@@ -299,215 +232,22 @@ resource "aws_cloudwatch_metric_alarm" "disk_used_high" {
   }
 }
 
-# ---------------------------------------------------------------------------
-# 13b. Root volume FILL TREND — the early warning alarm 13 stopped being
-#      (2026-08-25).
-#
-# Alarm 13 answers "are we nearly full?". It cannot answer "are we filling?",
-# and on this box that is the question with lead time in it. The disk moved
-# from comfortable to 86% with a projected mid-session fill date, and the only
-# thing that reported the trajectory was somebody reading the number.
-#
-# WHAT IT MEASURES. RATE() of the same Metrics Insights series alarm 13 uses,
-# scaled by 86,400 so the threshold reads in the operator's own units:
-# PERCENTAGE POINTS PER DAY. Threshold 4 pts/day means "at this rate the
-# remaining headroom is gone inside about a working week" — early enough to
-# grow the volume in a maintenance window instead of mid-session.
-#
-# WHY A 6-HOUR PERIOD AND TWO DATAPOINTS, not the 5 minutes alarm 13 uses. The
-# box runs ~9 hours a weekday, so intraday growth is roughly 2.7x the 24-hour
-# average by construction. A 5-minute rate window would convert any ordinary
-# busy hour into an alarming points-per-day figure and page constantly. Six
-# hours spans most of a session and, across the overnight stop, most of a day;
-# requiring TWO consecutive such windows (~12h of sustained fill) means a
-# compaction burst or one heavy afternoon cannot trip it alone.
-#
-# NOT market-hours gated. Growth is measured across the overnight gap on
-# purpose — that is what makes the 6-hour windows approximate a daily rate
-# rather than a session rate — and the gate would discard exactly those
-# windows.
-#
-# treat_missing_data = notBreaching: a stopped box publishes no disk samples,
-# and a stopped box is not filling. `breaching` would page every night for the
-# absence of a problem.
-#
-# HONEST RESIDUAL, stated rather than discovered at apply time: this is metric
-# math layered on a Metrics Insights query. The Insights query returns a single
-# time series (no GROUP BY), which is the documented precondition, but the
-# combination is not exercised elsewhere in this repo. If CloudWatch rejects
-# it, `terraform apply` fails LOUDLY at plan/apply — it cannot land as a
-# silently-broken alarm, which is the failure mode that would actually matter.
-# The fallback is to alarm the raw CWAgent metric with explicit device/fstype
-# dimensions; alarm 13 uses Insights precisely to avoid pinning those, so that
-# fallback trades one fragility for another and should only be taken if forced.
-#
-# A DROP IS NOT AN ALARM. A partition drop or a volume grow makes the rate
-# strongly negative; GreaterThanThreshold ignores that, which is correct — the
-# disk shrinking is the outcome we want.
-# ---------------------------------------------------------------------------
 # alarm "disk_fill_rate_high" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
-
-# ---------------------------------------------------------------------------
-# RETIRED (PR-C2, 2026-07-13): `ws_frame_dropped_no_wal`
-# (tv_ws_frame_dropped_no_wal_total) + `ws_reconnect_gap_high`
-# (tv_ws_reconnect_gap_seconds_total) — both counters were emitted only by
-# the deleted main-feed `connection.rs` read loop. The surviving durable
-# floor is the WAL writer's own WS-SPILL-01/02 codes + the ws_event_audit
-# chain; order-update/Groww reconnects keep their own pagers.
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# 16. Disk-health watcher respawn churn (G3) — the watcher that guards the
-# "disk full + QuestDB down" gap died and was respawned by its supervisor.
-# `tv_disk_watcher_respawn_total` increments once per watcher death. A
-# rate-alarm (Sum over 5m) pages only on a FLAPPING watcher (a real bug),
-# not on a benign one-off respawn at shutdown.
-# ---------------------------------------------------------------------------
+# docs/audits/2026-11-alarm-review.md).
 # alarm "disk_watcher_respawn" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
-
-# ---------------------------------------------------------------------------
-# 16b. Groww sidecar stall-restart storm — RETIRED 2026-07-15 (Groww
-# live-feed retirement): `tv_feed_sidecar_stall_restart_total` was
-# incremented ONLY by the deleted sidecar stall watchdog
-# (groww_sidecar_supervisor.rs), so the alarm could never fire again.
-# The FEED-STALL-01 errcode filter + the feed-stall-restarts counter pager
-# (feed-stall-restart-alarm.tf) were removed in the same PR.
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Post-close tick anomaly alarm — RETIRED 2026-07-18 (stage-4 dead-producer
-# sweep). Its metric, tv_late_tick_after_boundary_total, lost its only emit
-# site when the per-tick check in tick_processor.rs was deleted with the dead
-# Dhan tick chain (2026-07-17, stage-2 sweep) — the metric can never emit a
-# datapoint again, so the alarm was a permanently-dead monitor.
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# 17. Host memory > 80% — the "time to upgrade" capacity signal.
-# Auto-DETECT, not auto-spend: this alarm tells the operator WHEN the box is
-# running hot, so they can decide to run scripts/aws-upgrade-instance.sh to a
-# bigger type AFTER the dated-quote + 4-file lock flip — it never resizes
-# anything itself.
-#
-# 2026-09-01 CORRECTION. This block described the box as "t4g.medium 4 GiB
-# (2026-07-15 downsize lock)" with "t4g.large 8 GiB is the rip-cord". Both were
-# stale by three weeks: the instance was recreated as r8g.xlarge (4 vCPU,
-# 32 GiB) on 2026-08-12 and VERIFIED live by `describe-instances` that day
-# (daily-universe-scope-expansion-2026-05-27.md, Quote 15 resolution).
-#
-# The staleness was not cosmetic. An operator woken by this alarm read that
-# they were on a 4 GiB box and that the fix was to move to 8 GiB — while
-# standing on 32 GiB. That is triage advice pointing at the wrong machine and
-# at an upgrade that would be a DOWNGRADE. The threshold itself was always
-# correct; only the advice attached to it was wrong.
-#
-# Per §7 Rule 2 the real rip-cord above r8g.xlarge is r8g.2xlarge (64 GiB), and
-# that rule's own FLAG still stands: the tick-volume figure it sizes against is
-# Assumed, so the first live session at scale is the measurement.
-#
-# Mirrors disk_used_high:
-# a CloudWatch Metrics Insights query so we do NOT pin CWAgent mem dimensions.
-# CWAgent already publishes mem_used_percent (user-data.sh.tftpl metrics block).
-# ---------------------------------------------------------------------------
+# docs/audits/2026-11-alarm-review.md).
 # alarm "mem_used_high" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
+# docs/audits/2026-11-alarm-review.md).
 
 # ---------------------------------------------------------------------------
-# Output — operator-facing reminder + alarm list
+# 20. Spill-directory free bytes — alarm "spill_dir_free_low" REMOVED
+# 2026-12-30 (operator Quote 73, 10-alarm free-tier stack;
+# docs/audits/2026-11-alarm-review.md). Covered by `disk_used_high` (>85% on
+# 40 GB gp3) and `STORAGE-GAP-05` via `errcode-data-loss`.
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 20. Spill-directory free bytes — the INTRADAY disk early warning.
-#
-# Authorized by dhan-rest-only-noise-lock-2026-07-14.md §2.3g (operator
-# 2026-08-25, naming "disk rpessure ... disk spill" and ruling out human
-# monitoring). Recorded there BEFORE this resource, per the rule-file-first
-# law.
-#
-# WHY THIS EXISTS WHEN `disk_fill_rate_high` ALREADY WATCHES THE DISK. They
-# measure different things, and on the day it mattered only one of them could
-# have helped. MEASURED from the live account, 2026-08-25:
-#
-#   08:30 IST  38.8 GB free   0 tables suspended
-#   09:30 IST  14.5 GB free   0
-#   10:30 IST  20,480 BYTES   3      <- full
-#   11:30 IST  20,480 bytes  15
-#   13:30 IST  58.6 GB free   0      <- archival recovered it
-#
-# Through all of that `disk_fill_rate_high` read 1.46 points per day against a
-# threshold of 4, and it was arithmetically RIGHT: the 24-hour drift stays low
-# precisely because overnight archival drops partitions. A daily-trend alarm
-# cannot see an intraday fill by construction. Its 6-hour window is correct for
-# the trend it measures and must not be shortened (§2.3g records the audit
-# claim that it "cannot fire", and the live describe-alarms output that refutes
-# it).
-#
-# WHY 20 GiB. At the MEASURED open burn of ~24 GB/hour that is roughly one hour
-# of headroom — enough to act, and past the archiver's own 75%-used high-water
-# so the pressure episode has already started and not helped. Free BYTES rather
-# than percent-used deliberately: the volume has grown 30 -> 50 -> 100 -> 200 GB
-# and a percentage threshold silently means a different amount of time at every
-# size, while an hour of runway is an hour at any size.
-#
-# Minimum, not Average: a 5-minute window that touched zero has no headroom
-# left, and averaging that with four healthy samples hides it.
-#
-# notBreaching + ungated: the box is stopped overnight, so no-data is the
-# normal off-hours state. This reports a DEFECT, never silence — the dark-lane
-# case belongs to dhan-no-ticks-flowing.
-#
-# NO ok_actions. Free space coming back means archival dropped partitions or
-# the operator grew the volume; neither is news, and a green "recovered" for a
-# volume that is still fuller than it was is the Rule-11 false recovery.
-# ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "spill_dir_free_low" {
-  alarm_name          = "tv-${var.environment}-spill-dir-free-low"
-  alarm_description   = "Root volume free space is at or below 20 GiB - roughly ONE HOUR of headroom at the measured 24 GB/hour open burn. On 2026-08-25 this gauge went 38.8 GB -> 14.5 GB -> 20 KB across two hours and nothing was watching it; the volume then sat full for three hours and 15 QuestDB tables suspended themselves, which silently discards rows while ILP keeps ACKing. ACT NOW, in this order: (1) SELECT outcome, count() FROM partition_archive_audit - if archival is failing, that is the cause and it is fixable without spending money; (2) check pressure_hot_days is at its 2-day floor already; (3) grow gp3 online: scripts/aws-upgrade-instance.sh --ebs-size N, then on the box sudo growpart /dev/nvme0n1 1 && sudo xfs_growfs / . gp3 can NEVER shrink, so go up in steps. Companion alarm: tv-<env>-disk-used-high (the 90% ceiling). The multi-day trend alarm tv-<env>-disk-fill-rate-high was removed 2026-11-11 (operator Quote 53, docs/audits/2026-11-alarm-review.md), so nothing warns days ahead."
-  comparison_operator = "LessThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "tv_spill_dir_free_bytes"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Minimum"
-  threshold           = 21474836480 # 20 GiB
-  treat_missing_data  = "notBreaching"
-  dimensions          = local.app_dimensions
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = []
-}
-
-# ---------------------------------------------------------------------------
-# 21. QuestDB WAL-suspended tables — the silent-loss detector.
-#
-# Authorized by dhan-rest-only-noise-lock-2026-07-14.md §2.3g.
-#
-# A WAL-suspended QuestDB table KEEPS ACCEPTING AND ACKING ILP writes while
-# never applying them. That is the one failure in the whole durability chain
-# where every writer reports success and the rows are simply not there: the
-# flush returns Ok, tv_ticks_dropped_total stays 0, tv_ticks_spilled_total
-# stays 0, and tv_dhan_feed_last_tick_age_secs stays fresh, so no other alarm
-# in family (5) can see it. On 2026-08-25 this gauge reached 15 and the
-# operator found out by asking why a table was empty.
-#
-# THRESHOLD 1, not 3. A single suspended table is already silent loss for that
-# table, and there is no such thing as an acceptable number of them.
-#
-# Maximum: suspension is transient-but-serious, and averaging a 5-minute window
-# would let a table suspend and resume between samples unnoticed.
-#
-# WHY THIS ALARM IS ONLY HONEST BECAUSE THE PROBE WAS FIXED FIRST. Until
-# 2026-08-25 a QuestDB schema drift that changed the `suspended` cell's TYPE
-# made parse_wal_tables_response skip every row and return Ok(vec![]), and
-# emit_wal_delta then set this gauge to a confident ZERO. Alarming a gauge
-# whose producer can fail open would have been alarming a lie; the probe now
-# returns AllRowsSkipped instead. Residual, stated rather than hidden:
-# tv_wal_suspension_probe_failed_total is still not EMF-selected (the
-# user-data template is at exactly its byte budget with zero free - see
-# §2.3d-ii), so a probe failure is counted on the box and invisible here.
-#
-# NO ok_actions. RESUME WAL succeeding does not replay what was discarded
-# while suspended; a green "recovered" would say otherwise.
+# 21. QuestDB WAL-suspended tables — KEPT Slot #5 under Quote 73.
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "questdb_wal_suspended" {
   alarm_name          = "tv-${var.environment}-questdb-wal-suspended"
@@ -525,91 +265,16 @@ resource "aws_cloudwatch_metric_alarm" "questdb_wal_suspended" {
   ok_actions          = []
 }
 
-
-
-# ---------------------------------------------------------------------------
-# WAL APPLY LAG — the slope, not the cliff.
-#
-# ADDED 2026-08-26 after a live incident the operator found by asking, not by
-# being paged in time. `market_depth` reached 48,454 transactions behind and
-# stayed there ~95 minutes: rows accepted and ACKed by ILP, written to the WAL,
-# and never becoming queryable. `max(ts)` froze at 11:44:46 while the depth
-# sockets stayed connected and Dhan kept acking subscriptions.
-#
-# tv-<env>-questdb-wal-suspended could not see it: `suspended` was FALSE
-# throughout. Suspension is the cliff; this is the slope, and the slope is
-# where an operator can still act.
-#
-# The app-side growth detector (WAL-SUSPEND-01, source=apply_lag_growing) DID
-# fire and DID page - 85 minutes late, because its condition is five
-# CONSECUTIVE polls of non-decreasing lag and a real backlog oscillates: one
-# poll where apply gains a little resets the counter to zero. That signal
-# stays; it is the one that distinguishes "busy" from "losing ground". This
-# alarm is the complement - a MAGNITUDE threshold that fires on a large
-# backlog however jagged its shape.
-#
-# THRESHOLD, and why not lower: a busy table is always somewhat behind - that
-# is what asynchronous WAL apply means - and the app-side floor for "worth
-# considering at all" is WAL_APPLY_LAG_MIN_TXN = 1,000. 10,000 is an order of
-# magnitude above that floor and a fifth of the observed incident, so it fires
-# well inside a session while a healthy busy table never reaches it. Measured
-# reference: ticks ran 663 behind at the same moment market_depth was at
-# 48,454.
-#
-# ok_actions is deliberately EMPTY. The backlog drains on its own after market
-# close when writes stop, so a green "recovered" at 16:00 would say the problem
-# was handled when what actually happened is that the day ended.
-# ---------------------------------------------------------------------------
 # alarm "questdb_wal_apply_lag" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
-
-# The WAL-suspension alarm above reads a GAUGE. This alarm watches the PRODUCER
-# of that gauge, and it exists because the gauge could once lie.
-#
-# Before #1816, `parse_wal_tables_response` returned Ok(vec![]) when every row
-# was skipped, and `emit_wal_delta` turned that into a confident 0 - "no tables
-# suspended" - while tables were in fact suspended and dropping rows. A QuestDB
-# upgrade rendering `suspended` as the string "true" produces exactly that: the
-# header is intact, so MissingColumn never fires and nothing looks wrong.
-#
-# #1816 made that path fail LOUD (WalProbeFailure::AllRowsSkipped) instead of
-# fail open. This alarm is the other half: without it the probe reports its own
-# failure to a counter nobody reads, and the gauge simply stops updating - which
-# on `notBreaching` reads as health. An alarm whose input can silently stop is
-# not an alarm, and shipping the loud failure without a route to the operator
-# would have left tv-<env>-questdb-wal-suspended blind in the one scenario it
-# was built for.
-#
-# ok_actions is deliberately empty: this counter ages out of its 5-minute window
-# on its own, so a return to OK means the last failure fell off the edge, never
-# that the probe was repaired.
+# docs/audits/2026-11-alarm-review.md).
 # alarm "questdb_wal_probe_failed" REMOVED 2026-11-11 (operator Quote 53, alarm review
-# docs/audits/2026-11-alarm-review.md). The comments above are kept as history.
+# docs/audits/2026-11-alarm-review.md).
 
 output "app_cloudwatch_alarms" {
-  description = "The 5 application-level alarms declared in THIS file (12 until 2026-11-11, when the operator Quote 53 alarm review, docs/audits/2026-11-alarm-review.md, removed seven). The list below names EVERY alarm resource here and is pinned by cloudwatch_app_alarms_wiring.rs::the_app_alarms_output_names_every_alarm_in_the_file - a hand-maintained list silently omitted disk_fill_rate_high and questdb_wal_apply_lag, and the count in this very description read 15 against 12 resources and 10 listed, so it is derived and guarded now rather than copied. CORRECTED 2026-09-17, three claims at once: (a) the count; (b) \"2 more silent-feed alarms live in silent-feed-alarms.tf\" - that file declares ZERO and its own output says so, every one having been retired 2026-07-15/17 with its producer; (c) \"still well inside the $55 budget cap\" - the ceiling is $150 since 2026-08-25 (operator Quote 19), the AUTOMATIC STOP_EC2_INSTANCES action line is $135, and the September forecast measured 2026-09-06 was $142.24, i.e. ABOVE it - so a new alarm needs a lever, not a cost note (dhan-rest-only-noise-lock-2026-07-14.md section 2.3n). History kept: PR-C2 2026-07-13 retired 5 Dhan-lane alarms; order-update-ws-inactive retired 2026-07-14 per the Dhan noise lock; tick-gap-instruments-silent retired in PR-C3 2026-07-14; groww-ws-inactive + groww-stall-restart-storm retired 2026-07-15 with the Groww live feed; spill-dir-free-low + questdb-wal-suspended added 2026-08-25 (section 2.3g) and questdb-wal-probe-failed 2026-08-25 (section 2.3h, the blind-detector guard on that pair). The 2026-07-15 note that the Groww retirement ADDED tv_rest_1m_fire_heartbeat is itself superseded: that heartbeat lost its three producers with the per-minute REST legs on 2026-09-16, and the market-hours liveness alarm was re-pointed to tv_dhan_feed_last_tick_age_secs rather than retired."
+  description = "The 3 application-level alarms declared in THIS file under operator Quote 73 (2026-12-30, 10-alarm free-tier stack; was 5 under Quote 53, 12 before Quote 53). Pinned by cloudwatch_app_alarms_wiring.rs."
   value = [
     aws_cloudwatch_metric_alarm.disk_used_high.alarm_name,
-    # groww_ws_inactive + groww_stall_restart_storm retired 2026-07-15
-    # (Groww live-feed retirement).
     aws_cloudwatch_metric_alarm.questdb_disconnected.alarm_name,
-    # tick_gap_instruments_silent retired in PR-C3 (2026-07-14).
-    aws_cloudwatch_metric_alarm.token_remaining_low.alarm_name,
-    # spill_dropped + dlq_ticks retired 2026-07-18 (stage-4 unit A —
-    # dead-tick alarm chains; the ticks table has no writer anymore).
-    # aggregator_no_seals retired 2026-07-15 (Groww live-feed retirement —
-    # the seals metric lost its last live producer; see section 9 note).
-    # Added 2026-08-25 per dhan-rest-only-noise-lock-2026-07-14.md §2.3g: on
-    # 2026-08-25 the volume went 38.8 GB -> 20 KB free in two hours and 15
-    # QuestDB tables suspended themselves, and NEITHER gauge had an alarm.
-    aws_cloudwatch_metric_alarm.spill_dir_free_low.alarm_name,
     aws_cloudwatch_metric_alarm.questdb_wal_suspended.alarm_name,
-    # Added to the LIST 2026-09-17 — both alarms have been declared in this
-    # file all along and were simply never listed here. An output named
-    # `app_cloudwatch_alarms` that omits two of its file's alarms is the
-    # quiet-inaccuracy class this repo keeps re-learning, so the omission is
-    # now impossible: the guard named in the description above requires this
-    # list to name every `aws_cloudwatch_metric_alarm` resource in the file.
-    # late_tick_after_boundary retired 2026-07-18 (stage-4 unit A).
   ]
 }

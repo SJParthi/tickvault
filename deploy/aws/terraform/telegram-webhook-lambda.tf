@@ -183,28 +183,9 @@ resource "aws_sns_topic_subscription" "telegram_webhook" {
 # This is the L1 DETECT layer's self-defense per charter §C.
 # ---------------------------------------------------------------------------
 
-resource "aws_cloudwatch_metric_alarm" "telegram_webhook_errors" {
-  alarm_name          = "tv-${var.environment}-telegram-webhook-errors"
-  alarm_description   = "Telegram webhook Lambda is failing — Telegram alerts may be silently dropped. Check CloudWatch logs at /aws/lambda/tv-${var.environment}-telegram-webhook."
-  comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 300
-  statistic           = "Sum"
-  threshold           = 0
-  treat_missing_data  = "notBreaching"
-
-  dimensions = {
-    FunctionName = aws_lambda_function.telegram_webhook.function_name
-  }
-
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # Wave-33 H2: no ok_actions — notBreaching over 5-min Sum(Errors) would
-  # otherwise auto-clear to OK after 5 quiet minutes and fire a false recovery
-  # page (or loop ALARM<->OK whenever the webhook itself is broken).
-  ok_actions = []
-}
+# alarm "telegram_webhook_errors" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; SNS email subscription remains the independent
+# delivery backstop on tv_alerts).
 
 # ---------------------------------------------------------------------------
 # Outputs

@@ -1338,9 +1338,10 @@ fn every_alarm_description_in_every_tf_file_fits_the_aws_ceiling() {
     }
 
     assert!(
-        checked >= 40,
+        checked >= 8,
         "only {checked} alarm_description literals found across {} .tf files — \
-         this guard would be near-vacuous. Did the parser or the layout change?",
+         Quote 73 keeps 8 singleton alarms with literal descriptions + 1 for_each \
+         error_code block; this guard would be vacuous below 8",
         files.len()
     );
 

@@ -108,27 +108,7 @@ resource "aws_cloudwatch_log_group" "questdb_console_proxy" {
 # for the same failure class.
 # ---------------------------------------------------------------------------
 
-resource "aws_cloudwatch_metric_alarm" "app_log_ingestion_silent" {
-  alarm_name          = "tv-${var.environment}-app-log-ingestion-silent"
-  alarm_description   = "App log shipping is SILENT: /tickvault/${var.environment}/app ingested ZERO log events for ~15 min during market hours. The app itself may be perfectly healthy — the 2026-07-06 incident signature is the on-box CloudWatch agent tailing globs that no longer match the app's log files (data/logs/machine/ reorg). Triage via SSM on the box: 'sudo /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a status' + 'sudo tail -n 40 /opt/aws/amazon-cloudwatch-agent/logs/amazon-cloudwatch-agent.log' + 'ls -la /opt/tickvault/data/logs/machine/' — the agent's collect_list globs must match deploy/aws/cloudwatch-agent.json (machine/errors.jsonl.2* + machine/app.2*)."
-  namespace           = "AWS/Logs"
-  metric_name         = "IncomingLogEvents"
-  statistic           = "Sum"
-  period              = 300 # 5 min × 3 evaluation periods = ~15 min of silence
-  evaluation_periods  = 3
-  threshold           = 1
-  comparison_operator = "LessThanThreshold"
-  treat_missing_data  = "breaching" # INTENTIONAL inverse of the runaway guard — zero ingestion = no datapoint
+# alarm "app_log_ingestion_silent" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; log group retention policies and deploy-time
+# LOG-INGESTION-SMOKE remain intact).
 
-  dimensions = {
-    LogGroupName = aws_cloudwatch_log_group.tv_app.name
-  }
-
-  # Actions OFF by default; the market-hours gate Lambda flips them ON
-  # 09:20-15:40 IST Mon-Fri — only when the box is actually up — so the
-  # intentional nightly/weekend/NSE-holiday stop (box down => zero ingestion
-  # => missing datapoints) can never false-page.
-  actions_enabled = false
-  alarm_actions   = [aws_sns_topic.tv_alerts.arn]
-  ok_actions      = [aws_sns_topic.tv_alerts.arn]
-}

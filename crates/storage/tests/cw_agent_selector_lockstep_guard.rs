@@ -207,9 +207,10 @@ fn resource_block_extractor_is_bounded_at_own_closing_brace() {
     // after the alarm's own lines were deleted.
     let root = repo_root();
     let tf = read(&root.join("deploy/aws/terraform/app-alarms.tf"));
-    // disk_watcher_respawn was the second sample until 2026-11-11, when the
-    // operator Quote 53 alarm review removed it; spill_dir_free_low replaces it.
-    for block_name in ["questdb_disconnected", "spill_dir_free_low"] {
+    // disk_watcher_respawn was the second sample until 2026-11-11 (Quote 53);
+    // spill_dir_free_low left on 2026-12-30 (Quote 73 10-alarm Free-Tier cap);
+    // questdb_wal_suspended stays in app-alarms.tf and replaces it here.
+    for block_name in ["questdb_disconnected", "questdb_wal_suspended"] {
         let block = resource_block(&tf, block_name);
         assert_eq!(
             block
@@ -240,11 +241,14 @@ fn selector_extractor_is_not_vacuous() {
         live.starts_with("^(") && live.ends_with(")$"),
         "extractor must return the anchored regex, got: {live}"
     );
-    // 2026-12-14 (Quote 66): 23 -> 9 live EMF gauges; all event counters
-    // moved onto sparse `> 0` /metrics log filters (zero paging lost).
-    assert!(
-        live.matches("tv_").count() >= 9,
-        "selector regex should carry the 9 live tv_ EMF gauges, got: {live}"
+    // 2026-12-14 (Quote 66): 23 -> 9 live EMF gauges;
+    // 2026-12-30 (Quote 73): 9 -> 3 Free-Tier EMF gauges
+    // (tv_questdb_disconnected_seconds, tv_questdb_wal_suspended_tables,
+    // tv_dhan_feed_last_tick_age_secs).
+    assert_eq!(
+        live.matches("tv_").count(),
+        3,
+        "selector regex must carry exactly the 3 Quote 73 live tv_ EMF gauges, got: {live}"
     );
 }
 

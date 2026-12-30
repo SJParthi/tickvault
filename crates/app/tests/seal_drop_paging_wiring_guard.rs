@@ -279,22 +279,8 @@ fn test_seal_drop_fallback_filter_matches_emitted_series_shape() {
          sparse `> 0` /metrics log metric filter `seal_writer_dropped_sparse`"
     );
     assert!(
-        compact_tf.contains(&format!("metric_name=\"{DERIVED_METRIC}\"")),
-        "seal-drop-alarm.tf alarm metric_name must target {DERIVED_METRIC}"
+        !compact_tf.contains("resource\"aws_cloudwatch_metric_alarm\"\"seal_writer_dropped\""),
+        "seal_writer_dropped alarm must stay retired under Quote 73 (10-alarm Free Tier; \
+         AGGREGATOR-DROP-01 continues paging via errcode-data-loss Slot #8)"
     );
-    for needle in [
-        "statistic=\"Sum\"",
-        "period=300",
-        "threshold=1",
-        "treat_missing_data=\"notBreaching\"",
-        "ok_actions=[]",
-    ] {
-        assert!(
-            compact_tf.contains(needle),
-            "seal-drop-alarm.tf alarm shape drifted — missing `{needle}` \
-             (Sum of per-scrape deltas, aligned 300s window, a single dropped \
-             seal pages, sparse-metric missing data never breaches, and no \
-             false-recovery OK page)"
-        );
-    }
 }

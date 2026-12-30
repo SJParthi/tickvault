@@ -54,9 +54,9 @@ on:
         description: 'Type the EXACT root volume id to confirm (aws ec2 describe-instances --filters Name=tag:Name,Values=tv-prod-app --query "Reservations[].Instances[].BlockDeviceMappings[0].Ebs.VolumeId").'
         required: true
       target_size_gb:
-        description: 'New size in GB. Must be >= the current size (gp3 cannot shrink) and <= 150, the size of the rebuilt root (Quotes 32/33, 2026-10-21). Quote 51 (2026-11-07) rules no bigger disk, so a size above 150 needs a fresh dated owner quote AND an edit of this workflow. Keep the default to change only IOPS or throughput.'
+        description: 'New size in GB. Must be >= the current size (gp3 cannot shrink) and <= 40, the Quote 73 (2026-12-30) sub-₹2,500/mo root ceiling. A size above 40 needs a fresh dated owner quote AND an edit of this workflow. Keep the default to change only IOPS or throughput.'
         required: true
-        default: '150'
+        default: '40'
       target_iops:
         description: 'Provisioned IOPS. Must be 3000, the free gp3 baseline: Quote 30 (2026-10-13) rejects IOPS above 3,000 without a fresh dated owner quote, so a raise needs that quote AND an edit of this ceiling (audit B2, 2026-11-13).'
         required: true
@@ -183,8 +183,8 @@ jobs:
             echo "::error::gp3 can NEVER shrink. ${TARGET} < ${CUR} — refusing."
             exit 1
           fi
-          if [ "$TARGET" -gt 150 ]; then
-            echo "::error::${TARGET} GB is above the 150 GB root. Quote 51 (2026-11-07): no bigger disk."
+          if [ "$TARGET" -gt 40 ]; then
+            echo "::error::${TARGET} GB is above the 40 GB root ceiling (Quote 73, 2026-12-30)."
             echo "Growing needs a fresh dated owner quote AND an edit of this ceiling."
             exit 1
           fi

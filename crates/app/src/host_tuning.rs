@@ -108,6 +108,11 @@ const QDB_SHARE_DENOMINATOR: u64 = 10;
 const QDB_SHARE_MAX_G: u64 = 12;
 /// OS and page-cache floor kept out of the app's lowered ceiling.
 const OS_FLOOR_G: u64 = 1;
+/// On small hosts (`<= 8 GiB`, e.g. `t4g.large` with ~7.6 GiB usable RAM and
+/// no swap), reserve 2 GiB for AL2023 kernel + Docker + CloudWatch Agent +
+/// QuestDB's 512 MiB `/dev/shm` so `QDB_MEM_LIMIT + shm + MemoryHigh <= 6.5 GiB`.
+const SMALL_HOST_MEM_MAX_G: u64 = 8;
+const SMALL_HOST_OS_FLOOR_G: u64 = 2;
 const KIB_PER_GIB: u64 = 1_048_576;
 
 /// Dispatch `tickvault host-tuning <action>`. `None` when `args` is not this
@@ -594,8 +599,45 @@ fn dotenv_remove(text: &str, key: &str) -> String {
     out
 }
 
+/// Parses a Docker compose memory limit (`"6g"`, `"6GB"`, `"6GiB"`, `"6144m"`,
+/// `"6144MiB"`, `"6.5g"`, `"6291456k"`, or bare bytes, optionally quoted) into
+/// whole GiB rounded up. Returns `None` on empty, negative, non-finite, or
+/// unparseable input so callers fail CLOSED (clamping back to `questdb_share_g`).
+fn parse_mem_limit_g(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_at = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(trimmed.len());
+    let (num_str, unit_str) = trimmed.split_at(split_at);
+    let unit = unit_str.trim().to_ascii_lowercase();
+    let unit_bytes: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "ki" | "kib" => 1024,
+        "m" | "mb" | "mi" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gi" | "gib" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+    if let Ok(whole) = num_str.parse::<u64>() {
+        return Some(whole.saturating_mul(unit_bytes).div_ceil(GIB_BYTES));
+    }
+    let val = num_str.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    let bytes = (val * unit_bytes as f64).ceil();
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return None;
+    }
+    Some((bytes as u64).div_ceil(GIB_BYTES))
+}
+
 /// Plan the QuestDB lines of the compose `.env` for a host with `cores` CPUs
-/// and `mem_g` GiB (plan item 66, the r8g.large rebuild: 2 vCPU / 16 GiB).
+/// and `mem_g` GiB (plan item 66, the r8g.large rebuild; Quote 73, 8 GiB
+/// `t4g.large` downsize).
 ///
 /// - On a host with fewer than [`QDB_DEFAULT_CPUSET_MIN_CORES`] cores, a
 ///   missing or unsatisfiable `TV_QDB_CPUSET` becomes every online core
@@ -604,16 +646,33 @@ fn dotenv_remove(text: &str, key: &str) -> String {
 ///   the cores with the app, which `plan_cpu_guard` already runs unconfined
 ///   below 3 cores; on a 4-core host nothing changes.
 /// - With `set_mem_if_absent`, a missing `QDB_MEM_LIMIT` becomes the deploy
-///   formula's share ([`questdb_share_g`]); an existing one is left to the
-///   deploy, which owns it. The rebuild sets it before its first QuestDB
-///   start, so the new disk never starts QuestDB at the compose default of
-///   12g on a 16 GiB host.
+///   formula's share ([`questdb_share_g`]). Regardless of `set_mem_if_absent`,
+///   an existing `QDB_MEM_LIMIT` that is unparseable, `0` (Docker unlimited),
+///   or strictly exceeds `share_g` (e.g., stale `6g` carried over from
+///   `r8g.large` onto an 8 GiB `t4g.large`) is clamped fail-closed to `share_g`
+///   to prevent host OOM; a valid `1..=share_g` value is left untouched.
 ///
 /// `None` when nothing needs to change, or when `cores` is unknown (0).
 #[must_use]
 pub fn plan_questdb_host_env(
     cores: usize,
     mem_g: u64,
+    env_text: &str,
+    set_mem_if_absent: bool,
+) -> Option<String> {
+    plan_questdb_host_env_with_share(
+        cores,
+        mem_g,
+        (mem_g > 0).then(|| questdb_share_g(mem_g)),
+        env_text,
+        set_mem_if_absent,
+    )
+}
+
+fn plan_questdb_host_env_with_share(
+    cores: usize,
+    _mem_g: u64,
+    share_g: Option<u64>,
     env_text: &str,
     set_mem_if_absent: bool,
 ) -> Option<String> {
@@ -683,13 +742,23 @@ pub fn plan_questdb_host_env(
             changed = true;
         }
     }
-    if set_mem_if_absent && mem_g > 0 && dotenv_value(&text, "QDB_MEM_LIMIT").is_none() {
-        text = dotenv_upsert(
-            &text,
-            "QDB_MEM_LIMIT",
-            &format!("{}g", questdb_share_g(mem_g)),
-        );
-        changed = true;
+    if let Some(share_g) = share_g {
+        match dotenv_value(&text, "QDB_MEM_LIMIT") {
+            None if set_mem_if_absent => {
+                text = dotenv_upsert(&text, "QDB_MEM_LIMIT", &format!("{share_g}g"));
+                changed = true;
+            }
+            Some(existing)
+                if match parse_mem_limit_g(existing) {
+                    Some(n) => n == 0 || n > share_g,
+                    None => true,
+                } =>
+            {
+                text = dotenv_upsert(&text, "QDB_MEM_LIMIT", &format!("{share_g}g"));
+                changed = true;
+            }
+            _ => {}
+        }
     }
     changed.then_some(text)
 }
@@ -711,19 +780,43 @@ pub fn plan_questdb_host_env_with_unit_switch(
     set_mem_if_absent: bool,
     unit_switch: Option<&str>,
 ) -> Option<String> {
+    plan_questdb_host_env_with_unit_switch_and_share(
+        cores,
+        mem_g,
+        (mem_g > 0).then(|| questdb_share_g(mem_g)),
+        env_text,
+        set_mem_if_absent,
+        unit_switch,
+    )
+}
+
+fn plan_questdb_host_env_with_unit_switch_and_share(
+    cores: usize,
+    mem_g: u64,
+    share_g: Option<u64>,
+    env_text: &str,
+    set_mem_if_absent: bool,
+    unit_switch: Option<&str>,
+) -> Option<String> {
     let from_unit = unit_switch
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .filter(|_| dotenv_value(env_text, QDB_CORE_ISOLATION_KEY).is_none());
     let Some(value) = from_unit else {
-        return plan_questdb_host_env(cores, mem_g, env_text, set_mem_if_absent);
+        return plan_questdb_host_env_with_share(
+            cores,
+            mem_g,
+            share_g,
+            env_text,
+            set_mem_if_absent,
+        );
     };
     let mut input = env_text.to_string();
     if !input.is_empty() && !input.ends_with('\n') {
         input.push('\n');
     }
     input = dotenv_upsert(&input, QDB_CORE_ISOLATION_KEY, value);
-    let next = plan_questdb_host_env(cores, mem_g, &input, set_mem_if_absent)?;
+    let next = plan_questdb_host_env_with_share(cores, mem_g, share_g, &input, set_mem_if_absent)?;
     let next = dotenv_remove(&next, QDB_CORE_ISOLATION_KEY);
     // Only the switch line differed: nothing to write.
     let unchanged = {
@@ -743,10 +836,12 @@ pub fn plan_questdb_host_env_with_unit_switch(
 // TEST-EXEMPT: host reads and one file write; the decision is plan_questdb_host_env, tested below
 pub fn apply_questdb_host_env(set_mem_if_absent: bool) -> String {
     let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
-    let mem_g = std::fs::read_to_string("/proc/meminfo")
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| meminfo_total_kib(&m))
-        .map_or(0, |kib| kib / KIB_PER_GIB);
+        .unwrap_or(0);
+    let mem_g = mem_kib / KIB_PER_GIB;
+    let share_g = (mem_kib > 0).then(|| questdb_share_g_from_kib(mem_kib));
     let current = match read_file_nofollow(Path::new(COMPOSE_ENV_PATH)) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -757,9 +852,10 @@ pub fn apply_questdb_host_env(set_mem_if_absent: bool) -> String {
         }
     };
     let unit_switch = std::env::var(QDB_CORE_ISOLATION_KEY).ok();
-    let Some(next) = plan_questdb_host_env_with_unit_switch(
+    let Some(next) = plan_questdb_host_env_with_unit_switch_and_share(
         cores,
         mem_g,
+        share_g,
         &current,
         set_mem_if_absent,
         unit_switch.as_deref(),
@@ -1000,14 +1096,23 @@ fn questdb_share_g(mem_g: u64) -> u64 {
     (mem_g * QDB_SHARE_NUMERATOR / QDB_SHARE_DENOMINATOR).clamp(1, QDB_SHARE_MAX_G)
 }
 
+/// QuestDB's share in GiB directly from `/proc/meminfo` `MemTotal` KiB,
+/// reproducing `deploy-aws.yml`'s `MEMKB * 4 / 10 / 1048576` formula so boot
+/// tuning and deploy never flap `2g <-> 3g` on a real 7.55–7.75 GiB `t4g.large`.
+fn questdb_share_g_from_kib(mem_kib: u64) -> u64 {
+    (mem_kib.saturating_mul(QDB_SHARE_NUMERATOR) / QDB_SHARE_DENOMINATOR / KIB_PER_GIB)
+        .clamp(1, QDB_SHARE_MAX_G)
+}
+
 /// Decide the memory drop-in. It exists ONLY for a host where the unit's
 /// `MemoryHigh` is at or above physical RAM: there the throttle, the WAL
 /// catch-up stand-down (60 % of it) and the RESOURCE-02 page line (80 %) are
 /// all inert. On a host where the unit value is reachable nothing is written,
 /// so the locked host behaves exactly as the unit says.
-fn plan_memory_guard(
+fn plan_memory_guard_with_qdb(
     unit_high_g: Option<u64>,
     mem_g: u64,
+    qdb_g: u64,
     dropin_exists: bool,
 ) -> (DropIn, String) {
     let Some(unit_g) = unit_high_g.filter(|_| mem_g > 0) else {
@@ -1037,17 +1142,21 @@ fn plan_memory_guard(
             )
         };
     }
-    let qdb_g = questdb_share_g(mem_g);
+    let os_floor_g = if mem_g <= SMALL_HOST_MEM_MAX_G {
+        SMALL_HOST_OS_FLOOR_G
+    } else {
+        OS_FLOOR_G
+    };
     let want_g = mem_g
         .saturating_sub(qdb_g)
-        .saturating_sub(OS_FLOOR_G)
+        .saturating_sub(os_floor_g)
         .max(1);
     let text = format!(
         "[Service]\n\
          # Written by `tickvault host-tuning apply`: this host has {mem_g}G, so the unit's\n\
          # MemoryHigh={unit_g}G can never be reached -- the throttle, the WAL\n\
          # catch-up stand-down and the RESOURCE-02 page line would all be inert.\n\
-         # {mem_g}G total - {qdb_g}G QuestDB (the deploy formula) - {OS_FLOOR_G}G OS floor.\n\
+         # {mem_g}G total - {qdb_g}G QuestDB (the deploy formula) - {os_floor_g}G OS floor.\n\
          MemoryHigh={want_g}G\n"
     );
     (
@@ -1092,12 +1201,14 @@ fn guard_app_memory() {
     let unit_g = std::fs::read_to_string(INSTALLED_APP_UNIT_PATH)
         .ok()
         .and_then(|u| unit_memory_high_g(&u));
-    let mem_g = std::fs::read_to_string("/proc/meminfo")
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|m| meminfo_total_kib(&m))
-        .map_or(0, |kib| kib / KIB_PER_GIB);
+        .unwrap_or(0);
+    let mem_g = mem_kib / KIB_PER_GIB;
+    let qdb_g = questdb_share_g_from_kib(mem_kib);
     let (action, message) =
-        plan_memory_guard(unit_g, mem_g, Path::new(MEMORY_DROPIN_PATH).exists());
+        plan_memory_guard_with_qdb(unit_g, mem_g, qdb_g, Path::new(MEMORY_DROPIN_PATH).exists());
     apply_dropin(MEMORY_DROPIN_PATH, &action);
     emit(&message);
 }
@@ -1146,6 +1257,14 @@ fn command_stdout(command: &mut Command) -> Option<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    fn plan_memory_guard(
+        unit_high_g: Option<u64>,
+        mem_g: u64,
+        dropin_exists: bool,
+    ) -> (DropIn, String) {
+        plan_memory_guard_with_qdb(unit_high_g, mem_g, questdb_share_g(mem_g), dropin_exists)
+    }
 
     fn tuned() -> BTreeMap<&'static str, &'static str> {
         BTreeMap::from([
@@ -1475,8 +1594,12 @@ mod tests {
         assert!(next.contains("TV_QDB_HTTP_BIND=0.0.0.0\n"));
         assert!(next.contains("TV_QDB_CPUSET=0-1\n"));
         assert!(!next.contains("TV_QDB_CPUSET=2,3"));
-        // The deploy owns QDB_MEM_LIMIT: an existing value is left alone.
-        assert!(next.contains("QDB_MEM_LIMIT=12g\n"));
+        // Stale QDB_MEM_LIMIT exceeding questdb_share_g(15)=6g is clamped down to 6g.
+        assert!(next.contains("QDB_MEM_LIMIT=6g\n"), "{next}");
+        assert!(!next.contains("QDB_MEM_LIMIT=12g"));
+        // An operator QDB_MEM_LIMIT <= questdb_share_g(15)=6g is preserved untouched.
+        let valid_mem = "TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=2.0\nQDB_MEM_LIMIT=4g\n";
+        assert_eq!(plan_questdb_host_env(2, 15, valid_mem, true), None);
         // An operator value the host can satisfy is kept.
         let kept = plan_questdb_host_env(2, 15, "TV_QDB_CPUSET=1\nTV_QDB_CPUS=1.0\n", false);
         assert_eq!(kept, None);
@@ -1484,6 +1607,153 @@ mod tests {
         let wide = plan_questdb_host_env(2, 15, "TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=3.0\n", false)
             .expect("change");
         assert!(wide.contains("TV_QDB_CPUS=2.0\n"));
+    }
+
+    #[test]
+    fn test_wave54_t4g_large_8gib_clamps_stale_qdb_mem_and_keeps_ram_budget_safe() {
+        // Real t4g.large reports MemTotal ~= 7.55-7.75 GiB (mem_kib ~ 7_969_177, mem_g = 7).
+        // KiB formula MUST match deploy-aws.yml (`MEMKB * 4 / 10 / 1048576`) -> 3g so boot
+        // host-tuning and deploy never flap 2g <-> 3g on live t4g.large.
+        let t4g_real_kib: u64 = 7_969_177; // ~7.60 GiB
+        assert_eq!(questdb_share_g_from_kib(t4g_real_kib), 3);
+        assert_eq!(questdb_share_g_from_kib(8 * KIB_PER_GIB), 3);
+        assert_eq!(questdb_share_g_from_kib(16 * KIB_PER_GIB), 6);
+        assert_eq!(questdb_share_g_from_kib(32 * KIB_PER_GIB), 12);
+        assert_eq!(questdb_share_g_from_kib(0), 1);
+
+        // With 7.60 GiB (mem_g=7) and QDB=3g, MemoryHigh drops to 2G -> 3 + 0.5 + 2 = 5.5 GiB
+        // leaving ~2.1 GiB free for AL2023 + Docker + CWAgent (zero swap, zero overcommit).
+        let (real_action, real_msg) = plan_memory_guard_with_qdb(Some(20), 7, 3, false);
+        let DropIn::Write(real_text) = real_action else {
+            panic!("expected DropIn::Write on live 7.6 GiB t4g.large");
+        };
+        assert!(real_text.ends_with("MemoryHigh=2G\n"), "{real_text}");
+        assert!(real_msg.contains("20G -> 2G"), "{real_msg}");
+
+        // Direct KiB-share planner keeps 3g untouched on 7.6 GiB t4g.large (zero flap)
+        // and clamps stale 6g down to 3g.
+        assert_eq!(
+            plan_questdb_host_env_with_share(
+                2,
+                7,
+                Some(3),
+                "TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=2.0\nQDB_MEM_LIMIT=3g\n",
+                false
+            ),
+            None
+        );
+        let clamped_real = plan_questdb_host_env_with_share(
+            2,
+            7,
+            Some(3),
+            "TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=2.0\nQDB_MEM_LIMIT=6g\n",
+            false,
+        )
+        .expect("stale 6g on live 7.6 GiB t4g.large must clamp to 3g");
+        assert_eq!(dotenv_value(&clamped_real, "QDB_MEM_LIMIT"), Some("3g"));
+
+        // Parser covers all Docker units, decimals, bare bytes, and rejects garbage.
+        assert_eq!(parse_mem_limit_g("6g"), Some(6));
+        assert_eq!(parse_mem_limit_g("6GB"), Some(6));
+        assert_eq!(parse_mem_limit_g("6GiB"), Some(6));
+        assert_eq!(parse_mem_limit_g("6144m"), Some(6));
+        assert_eq!(parse_mem_limit_g("6144MiB"), Some(6));
+        assert_eq!(parse_mem_limit_g("6.5g"), Some(7));
+        assert_eq!(parse_mem_limit_g("6291456k"), Some(6));
+        assert_eq!(parse_mem_limit_g("6442450944"), Some(6));
+        assert_eq!(parse_mem_limit_g("0g"), Some(0));
+        assert_eq!(parse_mem_limit_g("0m"), Some(0));
+        assert_eq!(parse_mem_limit_g(""), None);
+        assert_eq!(parse_mem_limit_g("garbage"), None);
+        assert_eq!(parse_mem_limit_g("-1g"), None);
+        assert_eq!(parse_mem_limit_g("NaNg"), None);
+        assert_eq!(parse_mem_limit_g("1.2.3g"), None);
+        assert_eq!(parse_mem_limit_g(&format!("{}g", "9".repeat(310))), None);
+        assert_eq!(parse_mem_limit_g("99999999999999999999.5g"), None);
+        assert_eq!(parse_mem_limit_g("3073m"), Some(4));
+        assert_eq!(parse_mem_limit_g("1b"), Some(1));
+
+        // Whole-GiB fallback path (mem_g = 7 and nominal mem_g = 8).
+        for (mem_g, expected_qdb_g, expected_high_g) in [(7_u64, 2_u64, 3_u64), (8, 3, 3)] {
+            assert_eq!(questdb_share_g(mem_g), expected_qdb_g);
+
+            // Stale 6g, Docker unit variants, 0g/0m (Docker unlimited!), and garbage MUST clamp
+            // fail-closed on both boot (set_mem_if_absent = false) and rebuild (= true).
+            for stale in [
+                "6g",
+                "6G",
+                "\"6g\"",
+                "6gb",
+                "6GiB",
+                "6144m",
+                "6144mb",
+                "6.5g",
+                "6291456k",
+                "6442450944",
+                "0g",
+                "0m",
+                "garbage",
+            ] {
+                let env = format!("TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=2.0\nQDB_MEM_LIMIT={stale}\n");
+                for set_if_absent in [false, true] {
+                    let planned = plan_questdb_host_env(2, mem_g, &env, set_if_absent)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "bad/stale QDB_MEM_LIMIT={stale} on {mem_g}G host must clamp (set_if_absent={set_if_absent})"
+                            )
+                        });
+                    let want = format!("{expected_qdb_g}g");
+                    assert_eq!(
+                        dotenv_value(&planned, "QDB_MEM_LIMIT"),
+                        Some(want.as_str()),
+                        "mem_g={mem_g} stale={stale}: {planned}"
+                    );
+                    // Idempotent after clamping.
+                    assert_eq!(
+                        plan_questdb_host_env(2, mem_g, &planned, set_if_absent),
+                        None
+                    );
+                }
+            }
+
+            // Valid operator values 1..=questdb_share_g(mem_g) stay untouched.
+            for ok_g in 1..=expected_qdb_g {
+                let ok_env = format!("TV_QDB_CPUSET=0-1\nTV_QDB_CPUS=2.0\nQDB_MEM_LIMIT={ok_g}g\n");
+                assert_eq!(plan_questdb_host_env(2, mem_g, &ok_env, false), None);
+                assert_eq!(plan_questdb_host_env(2, mem_g, &ok_env, true), None);
+            }
+
+            // App MemoryHigh drop-in leaves >= 1.1 GiB for AL2023 kernel + Docker + CWAgent
+            // (QDB + 0.5g shm + MemoryHigh <= 6.5 GiB < 7.5 GiB; zero swap).
+            let (action, msg) = plan_memory_guard(Some(20), mem_g, false);
+            let DropIn::Write(text) = action else {
+                panic!("expected DropIn::Write on {mem_g}G host, got {action:?}");
+            };
+            assert!(
+                text.ends_with(&format!("MemoryHigh={expected_high_g}G\n")),
+                "{text}"
+            );
+            assert!(msg.contains(&format!("20G -> {expected_high_g}G")), "{msg}");
+            let committed_gib = expected_qdb_g as f64 + 0.5 + expected_high_g as f64;
+            assert!(
+                committed_gib <= 6.5,
+                "mem_g={mem_g}: QDB({expected_qdb_g}) + shm(0.5) + MemoryHigh({expected_high_g}) = {committed_gib} GiB overcommits 8 GiB t4g.large"
+            );
+        }
+
+        // `SMALL_HOST_MEM_MAX_G` (8 GiB) upper-boundary mutant killer: at mem_g = 9,
+        // `OS_FLOOR_G = 1` applies (`9 - 3 - 1 = 5G`) instead of `SMALL_HOST_OS_FLOOR_G = 2`.
+        let (action_9g, _) = plan_memory_guard(Some(20), 9, false);
+        let DropIn::Write(text_9g) = action_9g else {
+            panic!("expected DropIn::Write on 9G host, got {action_9g:?}");
+        };
+        assert!(text_9g.ends_with("MemoryHigh=5G\n"), "{text_9g}");
+
+        // Larger 16 GiB host still keeps valid 3g untouched (cov_infra_host_misc contract).
+        assert_eq!(
+            plan_questdb_host_env(8, 16, "QDB_MEM_LIMIT=3g\n", true),
+            None
+        );
     }
 
     #[test]

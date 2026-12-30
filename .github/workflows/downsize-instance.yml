@@ -146,7 +146,7 @@ env:
   # instance id at runtime') and exported to GITHUB_ENV. The old literal pin
   # (i-0b956d0209231a48b) outlived the instance it named and made every
   # dispatch refuse. Do not re-add a literal here.
-  EXPECTED_EIP: 13.234.145.177 # Dhan static-IP — abort loudly if it changes
+  EXPECTED_EIP: "" # Quote 73 (2026-12-30): EIP released (dynamic public IP); non-empty value enforces a pinned static IP
   # 2026-08-07 (operator Quote 12, daily-universe-scope-expansion-2026-05-27.md
   # §0/§7): retargeted t4g.medium -> t4g.large. This is an UPSIZE, not a
   # downsize — the workflow name is now a misnomer, kept because renaming it
@@ -180,11 +180,10 @@ env:
   # 8–16 GB — but raising it is a tuning decision with its own measurement,
   # NOT a free rider on an instance flip. Left at 1g so this workflow changes
   # exactly one thing.
-  FROM_TYPE: t4g.medium
-  # 2026-10-21 (Quotes 32/33): the lock is r8g.large; the 2026-10-22 rebuild
-  # (its one-off workflow, deleted after the 2026-10-28 run) moved the box there.
-  TO_TYPE: r8g.large
-  QDB_MEM: 1g
+  FROM_TYPE: r8g.large
+  # 2026-12-30 (Quote 73, Wave 54): lock is t4g.large (8 GiB, QDB_MEM=3g); supersedes r8g.large (Quotes 32/33).
+  TO_TYPE: t4g.large
+  QDB_MEM: 3g
 
 jobs:
   downsize:
@@ -491,7 +490,7 @@ jobs:
             echo "::error::expected $FROM_TYPE or $TO_TYPE, found $CUR_TYPE — refusing (unknown state; investigate manually)"
             exit 1
           fi
-          [ "$EIP" = "$EXPECTED_EIP" ] || { echo "::error::EIP is $EIP, expected $EXPECTED_EIP — Dhan static-IP drift; refusing"; exit 1; }
+          if [ -n "${EXPECTED_EIP:-}" ]; then [ "$EIP" = "$EXPECTED_EIP" ] || { echo "::error::EIP is $EIP, expected $EXPECTED_EIP — Dhan static-IP drift; refusing"; exit 1; }; fi
           case "$STATE" in
             running|stopped) echo "initial power state: $STATE (both tolerated)";;
             *) echo "::error::instance is mid-transition ($STATE) — re-dispatch once it settles"; exit 1;;
@@ -641,7 +640,7 @@ jobs:
           [ "$NEW_TYPE" = "$TO_TYPE" ] || { echo "::error::post-flip type is $NEW_TYPE"; exit 1; }
           EIP_AFTER=$(aws ec2 describe-addresses --region "$REGION" --filters "Name=instance-id,Values=$IID" \
             --query 'Addresses[0].PublicIp' --output text)
-          if [ "$EIP_AFTER" != "$EXPECTED_EIP" ]; then
+          if [ -n "${EXPECTED_EIP:-}" ] && [ "$EIP_AFTER" != "$EXPECTED_EIP" ]; then
             aws sns publish --region "$REGION" --topic-arn "arn:aws:sns:$REGION:$ACCT_ID:tv-prod-alerts" \
               --subject "🆘 downsize: STATIC IP CHANGED" \
               --message "🆘 After the resize the box public IP is $EIP_AFTER, expected $EXPECTED_EIP. The Dhan static-IP whitelist is broken — re-associate $EXPECTED_EIP IMMEDIATELY. Run: ${{ github.run_id }}"
@@ -862,14 +861,14 @@ jobs:
             FINAL_LINE="The box stays running (verified ${FINAL}) and will switch off on its usual 4:30 PM schedule."
           fi
           if [ "$MODE" = "retune_only" ]; then
-            HEAD_LINE="✅ Retune-only continuation finished: the server was already the smaller size (t4g.medium); the database cap is now confirmed at 1 GB"
+            HEAD_LINE="✅ Retune-only continuation finished: the server was already ${TO_TYPE}; the database cap is now confirmed at ${QDB_MEM}"
           else
-            HEAD_LINE="✅ The server is now the smaller size (t4g.medium) with the database capped at 1 GB"
+            HEAD_LINE="✅ The server is now ${TO_TYPE} with the database capped at ${QDB_MEM}"
           fi
           aws sns publish --region "$REGION" \
             --topic-arn "arn:aws:sns:$REGION:${{ steps.acct.outputs.id }}:tv-prod-alerts" \
-            --subject "✅ server downsized" \
-            --message "${HEAD_LINE}, done at ${IST_TIME}. Static IP unchanged. Rollback snapshot: ${SNAP} — NOT auto-deleted: delete it manually after the rollback week (about ₹210 a month on 50 GB until you do). Disk stays 50 GB tonight — the 20 GB fresh-disk step happens in your erase window. ${FINAL_LINE} Run: ${{ github.run_id }}"
+            --subject "✅ server resized (${TO_TYPE})" \
+            --message "${HEAD_LINE}, done at ${IST_TIME}. Rollback snapshot: ${SNAP} — NOT auto-deleted: delete it manually after the rollback week. ${FINAL_LINE} Run: ${{ github.run_id }}"
 
       # Review round 1: the failure Telegram reports the ACTUAL live end state
       # (type + power), never a blanket rollback claim — a post-flip failure
