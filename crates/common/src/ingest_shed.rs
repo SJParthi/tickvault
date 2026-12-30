@@ -777,7 +777,7 @@ pub fn seconds_left_in_capture_window_on(
     secs_of_day_ist: u32,
 ) -> Option<u32> {
     let Some(cal) = calendar else {
-        return crate::session_window::mcx_persist_end_secs_of_day_ist(date)
+        return crate::market_hours::effective_session_persist_end_secs_ist(date)
             .checked_sub(secs_of_day_ist);
     };
     if let Some((_start, own_end)) = cal.own_session_secs(date) {
@@ -818,8 +818,7 @@ fn seconds_left_in_capture_window_at(utc_secs: i64, secs_of_day_ist: u32) -> Opt
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .map(|dt| dt.date_naive());
     let Some(date) = today_ist else {
-        return (crate::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-            + crate::constants::MCX_ARRIVAL_GRACE_SECS)
+        return crate::market_hours::effective_fallback_persist_end_secs_ist()
             .checked_sub(secs_of_day_ist);
     };
     let cal = crate::market_hours::installed_session_calendar()
@@ -2907,5 +2906,65 @@ mod tests {
         // 3. Completely uncovered year and ordinary day returns false.
         let uncovered = chrono::NaiveDate::from_ymd_opt(2027, 1, 5).expect("date");
         assert!(!calendar_covers_capture_date(&cal, uncovered, 36_000));
+    }
+
+    #[test]
+    fn test_wave53_ingest_shed_caps_at_1545_when_mcx_paused() {
+        struct ResetMcxOverride;
+        impl Drop for ResetMcxOverride {
+            fn drop(&mut self) {
+                crate::market_hours::set_test_mcx_subscription_override(None);
+            }
+        }
+        let _guard = ResetMcxOverride;
+        crate::market_hours::set_test_mcx_subscription_override(Some(false));
+
+        let cfg = crate::config::TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:45:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "15:45:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = crate::trading_calendar::TradingCalendar::from_config(&cfg).expect("calendar");
+        let winter_fri = chrono::NaiveDate::from_ymd_opt(2026, 1, 30).expect("date");
+        let end = crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+
+        // Calendar = Some: weekday trading day caps at 15:45 IST when MCX is paused.
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), winter_fri, end - 1),
+            Some(1)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), winter_fri, end),
+            Some(0)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(Some(&cal), winter_fri, end + 1),
+            None
+        );
+
+        // Calendar = None fallback uses effective_session_persist_end_secs_ist (15:45 IST).
+        assert_eq!(
+            seconds_left_in_capture_window_on(None, winter_fri, end - 1),
+            Some(1)
+        );
+        assert_eq!(
+            seconds_left_in_capture_window_on(None, winter_fri, end + 1),
+            None
+        );
+
+        // Unrepresentable timestamp fallback uses effective_fallback_persist_end_secs_ist (15:45 IST).
+        assert_eq!(
+            seconds_left_in_capture_window_at(i64::MAX, end - 1),
+            Some(1)
+        );
+        assert_eq!(seconds_left_in_capture_window_at(i64::MAX, end), Some(0));
+        assert_eq!(seconds_left_in_capture_window_at(i64::MAX, end + 1), None);
     }
 }

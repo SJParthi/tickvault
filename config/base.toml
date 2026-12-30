@@ -1088,6 +1088,17 @@ cas_feed_enabled = false
 # not shrink. The index membership table then also carries those names that day.
 short_spot_list_uses_last_good = false
 
+# Quote 73 (2026-12-30) reversible cohort pause/expiry switches.
+# base.toml keeps legacy Wave 52 defaults (all cohorts ON, single expiry);
+# production.toml narrows live capture to NIFTY/BANKNIFTY + all expiries + GIFT NIFTY.
+subscribe_nse_equities = true
+subscribe_other_index_futures = true
+subscribe_stock_futures = true
+subscribe_stock_options = true
+subscribe_sensex_options = true
+subscribe_mcx = true
+index_options_all_expiries = false
+
 # ===========================================================================
 # Daily timeframe-consistency verifier (operator directive 2026-07-13 —
 # "how will you guarantee that all our defined timeframes internally are

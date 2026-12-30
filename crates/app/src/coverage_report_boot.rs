@@ -51,8 +51,8 @@ use tickvault_trading::candles::tf_index::TfIndex;
 
 use crate::contract_coverage::{CoverageKey, dated_path, sweep_dated, write_atomic};
 use crate::coverage_report::{
-    CoverageInputs, CoverageReport, CoverageVerdict, SpotName, build_coverage, render_page,
-    table_rows,
+    CoverageInputs, CoverageReport, CoverageVerdict, SpotName, build_coverage_with_policy,
+    render_page, table_rows,
 };
 use crate::expiry_scope_check::{readiness_reason, ymd_of};
 
@@ -520,23 +520,36 @@ fn compare(
     let record = crate::contract_coverage::read_contract_day_record(day)
         .ok()
         .flatten();
-    let spot_wanted = read_spot_list(&spot_list_paths(cfg, &date));
-    let fno_spots = read_spot_list(&[crate::dhan_universe::fno_underlying_artifact_path(&date)]);
+    let policy = crate::dhan_contract_universe::selection_policy_from_config(cfg);
+    let spot_wanted = read_spot_list(&spot_list_paths(cfg, &date)).map(|mut list| {
+        if !policy.subscribe_nse_equities {
+            list.retain(|s| s.key.1 == tickvault_common::constants::EXCHANGE_SEGMENT_IDX_I);
+        }
+        list
+    });
+    let fno_spots = if policy.subscribe_nse_equities {
+        read_spot_list(&[crate::dhan_universe::fno_underlying_artifact_path(&date)])
+    } else {
+        None
+    };
     let spot_subscribed = read_spot_subscribed(day);
     let names = crate::coverage_names::read_names_record(day).ok().flatten();
-    let report = build_coverage(&CoverageInputs {
-        day,
-        today_ymd: ymd_of(day),
-        open_secs: u32::try_from(MARKET_OPEN_IST_NANOS / NANOS_PER_SEC).unwrap_or(0),
-        contracts: contracts.as_ref().map(|rows| rows.as_slice()),
-        record: record.as_ref(),
-        spot_wanted: spot_wanted.as_deref(),
-        fno_spots: fno_spots.as_deref(),
-        spot_subscribed: spot_subscribed.as_ref(),
-        candles,
-        packets,
-        names: names.as_ref(),
-    });
+    let report = build_coverage_with_policy(
+        &CoverageInputs {
+            day,
+            today_ymd: ymd_of(day),
+            open_secs: u32::try_from(MARKET_OPEN_IST_NANOS / NANOS_PER_SEC).unwrap_or(0),
+            contracts: contracts.as_ref().map(|rows| rows.as_slice()),
+            record: record.as_ref(),
+            spot_wanted: spot_wanted.as_deref(),
+            fno_spots: fno_spots.as_deref(),
+            spot_subscribed: spot_subscribed.as_ref(),
+            candles,
+            packets,
+            names: names.as_ref(),
+        },
+        policy,
+    );
     let page = render_page(&report, names.as_ref());
     let rows = table_rows(&report, names.as_ref(), checked_at_ist_nanos);
     (report, page, rows)
@@ -684,7 +697,8 @@ pub fn should_run_coverage_report_on_day(calendar: &TradingCalendar, day: NaiveD
 #[must_use]
 pub fn should_run_post_mcx_coverage_report(calendar: &TradingCalendar, day: NaiveDate) -> bool {
     use chrono::Datelike;
-    calendar.is_trading_day(day)
+    tickvault_common::market_hours::mcx_subscription_enabled()
+        && calendar.is_trading_day(day)
         && !calendar.is_muhurat_trading_day(day)
         && !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
 }

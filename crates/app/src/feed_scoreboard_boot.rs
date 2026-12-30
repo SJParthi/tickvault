@@ -314,8 +314,12 @@ pub fn log_scoreboard_skip(date: chrono::NaiveDate) -> bool {
 /// window the reconciler gates on (`[09:00, 23:55)` IST). Pure.
 #[must_use]
 pub fn is_in_market_hours_secs(secs_of_day_ist: u32) -> bool {
-    (MARKET_HOURS_START_SECS_OF_DAY_IST..MCX_MARKET_HOURS_END_SECS_OF_DAY_IST)
-        .contains(&secs_of_day_ist)
+    let end = if tickvault_common::market_hours::mcx_subscription_enabled() {
+        MCX_MARKET_HOURS_END_SECS_OF_DAY_IST
+    } else {
+        MARKET_HOURS_END_SECS_OF_DAY_IST
+    };
+    (MARKET_HOURS_START_SECS_OF_DAY_IST..end).contains(&secs_of_day_ist)
 }
 
 /// Parse + validate the `TICKVAULT_SCOREBOARD_DATE=YYYY-MM-DD` past-day
@@ -2112,6 +2116,9 @@ pub struct SynthesizedProcessDeath {
 /// `23:55` winter via `mcx_close_secs_for_ist_day`, never earlier than
 /// `MARKET_HOURS_END_SECS_OF_DAY_IST`. Pure, O(1).
 fn mcx_market_hours_end_secs_for_nanos(prior_ts_ist_nanos: i64) -> i64 {
+    if !tickvault_common::market_hours::mcx_subscription_enabled() {
+        return i64::from(MARKET_HOURS_END_SECS_OF_DAY_IST);
+    }
     let ist_day = u32::try_from(prior_ts_ist_nanos.div_euclid(86_400 * NANOS_PER_SEC)).unwrap_or(0);
     let is_weekend = i32::try_from(ist_day)
         .ok()

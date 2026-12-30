@@ -392,7 +392,7 @@ pub(crate) const SESSION_END_SECS_IST: i64 =
 /// Pure, O(1).
 #[must_use]
 pub(crate) fn session_end_secs_ist_on(date: chrono::NaiveDate) -> i64 {
-    i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date))
+    i64::from(tickvault_common::market_hours::effective_session_persist_end_secs_ist(date))
 }
 
 /// Counter: segments uploaded (or found already uploaded) and marked.
@@ -1058,7 +1058,9 @@ pub fn upload_window_open_on(
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs_u32);
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
-        return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
+        let fallback_end =
+            i64::from(tickvault_common::market_hours::effective_fallback_persist_end_secs_ist());
+        return !(SESSION_START_SECS_IST..fallback_end).contains(&ist_secs_of_day);
     };
     let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
         i64::from(tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST)
@@ -1103,7 +1105,9 @@ pub fn upload_window_open(utc_secs: i64) -> bool {
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
         .contains(&secs_u32);
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
-        return !(SESSION_START_SECS_IST..SESSION_END_SECS_IST).contains(&ist_secs_of_day);
+        let fallback_end =
+            i64::from(tickvault_common::market_hours::effective_fallback_persist_end_secs_ist());
+        return !(SESSION_START_SECS_IST..fallback_end).contains(&ist_secs_of_day);
     };
     let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
         i64::from(tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST)

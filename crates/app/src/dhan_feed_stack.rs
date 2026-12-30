@@ -3224,7 +3224,11 @@ impl LiveIngest {
     /// delivers a single tick is still reported as silent rather than being
     /// invisible. Returns `false` when detector capacity is exhausted.
     pub fn seed(&mut self, security_id: u64, segment: ExchangeSegment, now_millis: u64) -> bool {
-        self.detector.seed((security_id, segment), now_millis)
+        let ok = self.detector.seed((security_id, segment), now_millis);
+        if ok && topup_slots::is_far_expiry_option_key(security_id, segment.binary_code()) {
+            self.detector.mark_far_expiry((security_id, segment));
+        }
+        ok
     }
 
     /// Folds one tick. `frame_seq` MUST be the sequence minted for this tick's
@@ -4823,11 +4827,16 @@ impl LiveIngest {
         let len = batch.len();
         let from = queue.cursor.min(len);
         let to = from.saturating_add(SEED_STEP_INSTRUMENTS).min(len);
+        let far_keys = topup_slots::far_expiry_option_keys();
         for inst in batch.get(from..to).unwrap_or_default() {
-            if self
-                .detector
-                .seed((inst.security_id, inst.segment), now_millis)
-            {
+            let key = (inst.security_id, inst.segment);
+            if self.detector.seed(key, now_millis) {
+                if far_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains(&(key.0, key.1.binary_code())))
+                {
+                    self.detector.mark_far_expiry(key);
+                }
                 queue.added = queue.added.saturating_add(1);
             }
         }
@@ -12046,6 +12055,7 @@ pub struct DhanFeedStackParams {
     /// `[dhan_universe] backup_top_n` (scope lock 2026-10-02): near-the-money
     /// contracts given a second copy on another main-feed socket. 0 = off.
     pub main_feed_backup_top_n: usize,
+    pub universe_policy: tickvault_common::config::UniverseSelectionPolicy,
     /// Item 3b: count missing first packets; resend only when explicitly enabled.
     pub subscribe_reconcile_auto_resubscribe: bool,
     /// `[dhan_universe] frame_silence_fast_path` (scope lock 2026-10-10):
@@ -13417,6 +13427,7 @@ async fn attach_depth_when_available(
     // attach finishes. 0 = off.
     backup_top_n: usize,
     subscribe_reconcile: Arc<crate::subscribe_reconcile::SubscribeReconcile>,
+    universe_policy: tickvault_common::config::UniverseSelectionPolicy,
 ) {
     // Publish a 0 for every contract-failure reason BEFORE the first attempt.
     //
@@ -13618,7 +13629,10 @@ async fn attach_depth_when_available(
         // commodity contract attach/late OPTFUT top-up stays active until MCX
         // close (`23:30` summer / `23:55` winter IST). On an evening restart,
         // skip NSE depth cleanly (zero false ERROR) while chasing MCX contracts.
-        if !depth_done && should_skip_nse_depth_after_close(now_ist, clock.is_special()) {
+        if !depth_done
+            && tickvault_common::market_hours::mcx_subscription_enabled()
+            && should_skip_nse_depth_after_close(now_ist, clock.is_special())
+        {
             info!(
                 ist_second_of_day = now_ist,
                 nse_hard_stop_ist = DEPTH_ATTACH_HARD_STOP_IST_SECS,
@@ -14075,6 +14089,7 @@ async fn attach_depth_when_available(
                     .saturating_add(spot_topup.as_ref().map_or(0, |(_, spare)| *spare))
             }),
             &dialed_spots,
+            universe_policy,
         )
         .await;
 
@@ -19316,6 +19331,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             Arc::clone(&params.instance_lock_held),
             params.main_feed_backup_top_n,
             Arc::clone(&subscribe_reconcile),
+            params.universe_policy,
         ));
     }
 
@@ -22413,6 +22429,7 @@ mod tests {
             depth_storage: Default::default(),
             tick_storage: Default::default(),
             main_feed_backup_top_n: 0,
+            universe_policy: Default::default(),
             subscribe_reconcile_auto_resubscribe: false,
             frame_silence_fast_path: FrameSilenceFastPath::default(),
             ltt_utc_autocorrect: tickvault_common::config::LttUtcAutocorrect::Off,

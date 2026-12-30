@@ -103,8 +103,17 @@ array_rows = true
 own_ilp_encoder = true
 
 [dhan_universe]
-# 2026-12-08 (Wave-19B): DhanHQ Data APIs for Pro Traders (CAS Live Feed API)
-# confirmed active until 08 Jan 2027. Enables dynamic Socket-0 CAS overlay
-# (RequestCode 23 at 15:30:00 IST, RequestCode 24 + IDX_I restore at 15:41:00 IST)
-# writing isolated `cas_snapshots` rows. base.toml keeps default false.
-cas_feed_enabled = true
+# 2026-12-30 (Wave 53, Quote 73): CAS live feed paused cleanly while
+# `subscribe_nse_equities = false` (zero code deleted; flip back to `true` when
+# NSE equities resume). DhanHQ Pro Traders CAS API remains wired on Socket 0.
+cas_feed_enabled = false
+# 2026-12-30 (Wave 53, Quote 73): pause non-NIFTY/BANKNIFTY cohorts via config
+# switches (zero code deleted) and expand NIFTY/BANKNIFTY index options to all
+# available expiries. Flip any switch back to restore its cohort on next boot.
+subscribe_nse_equities = false
+subscribe_other_index_futures = false
+subscribe_stock_futures = false
+subscribe_stock_options = false
+subscribe_sensex_options = false
+subscribe_mcx = false
+index_options_all_expiries = true

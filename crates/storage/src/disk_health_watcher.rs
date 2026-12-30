@@ -390,10 +390,13 @@ pub fn hours_until_session_end(unix_secs: u64) -> f64 {
     let end = i64::try_from(ist_secs)
         .ok()
         .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
-        .map_or(
-            tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS,
-            |dt| tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(dt.date_naive()),
+        .map_or_else(
+            tickvault_common::market_hours::effective_fallback_persist_end_secs_ist,
+            |dt| {
+                tickvault_common::market_hours::effective_session_persist_end_secs_ist(
+                    dt.date_naive(),
+                )
+            },
         );
     u64::from(end).saturating_sub(ist_secs_of_day) as f64 / 3_600.0
 }

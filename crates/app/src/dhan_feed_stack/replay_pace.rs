@@ -91,7 +91,8 @@ pub fn wal_replay_pace_until_on(
     muhurat: Option<(u32, u32)>,
 ) -> Option<Instant> {
     let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
-    let end = u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let end =
+        u64::from(tickvault_common::market_hours::effective_session_persist_end_secs_ist(date));
     let in_window = ist_secs_of_day >= start && ist_secs_of_day < end;
     let in_muhurat =
         muhurat.is_some_and(|(s, e)| (u64::from(s)..u64::from(e)).contains(&ist_secs_of_day));

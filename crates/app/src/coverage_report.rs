@@ -61,9 +61,11 @@ use std::fmt::Write as _;
 
 use chrono::NaiveDate;
 
+use tickvault_common::config::UniverseSelectionPolicy;
 use tickvault_common::constants::{
-    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_MCX_COMM,
-    is_mcx_major_future_underlying, is_mcx_major_option_underlying,
+    CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_OPTFUT, EXCHANGE_SEGMENT_IDX_I,
+    EXCHANGE_SEGMENT_MCX_COMM, GIFTNIFTY_INDEX_SECURITY_ID, is_mcx_major_future_underlying,
+    is_mcx_major_option_underlying,
 };
 use tickvault_common::feed::Feed;
 use tickvault_common::segment::segment_code_to_str;
@@ -76,7 +78,7 @@ use crate::dhan_contract_universe::{
     BSE_OPTION_INDEX_UNDERLYINGS, ContractRow, FULL_CHAIN_INDEX_UNDERLYINGS,
     MIN_LEGS_FOR_A_REAL_EXPIRY, authorized_equity_index_option_segment,
 };
-use crate::expiry_scope_check::{artifact_option_segment, build_expiry_index};
+use crate::expiry_scope_check::{artifact_option_segment, build_expiry_index_with_policy};
 
 /// Most instruments one report names. Past it the counts still cover all of
 /// them and the page says how many are not named.
@@ -403,10 +405,22 @@ impl Evidence<'_> {
     }
 }
 
-/// Builds one day's report. Pure: O(contract file + chosen + spot list), one
-/// or two hash probes per instrument, plus one sort of the named ones.
+/// Builds one day's report under the legacy Wave 52 default universe policy.
+/// Pure: O(contract file + chosen + spot list), one or two hash probes per
+/// instrument, plus one sort of the named ones.
 #[must_use]
 pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
+    build_coverage_with_policy(inputs, UniverseSelectionPolicy::default())
+}
+
+/// Builds one day's report scoped to `policy` (Quote 73 pause flags). Pure:
+/// O(contract file + chosen + spot list), one or two hash probes per
+/// instrument, plus one sort of the named ones.
+#[must_use]
+pub fn build_coverage_with_policy(
+    inputs: &CoverageInputs<'_>,
+    policy: UniverseSelectionPolicy,
+) -> CoverageReport {
     let evidence = Evidence {
         candles: inputs.candles,
         packets: inputs.packets,
@@ -415,7 +429,7 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
     let mut report = CoverageReport {
         day: inputs.day,
         verdict: CoverageVerdict::Partial,
-        gaps: input_gaps(inputs),
+        gaps: input_gaps(inputs, policy),
         strikes_cut: inputs
             .record
             .and_then(|r| r.room)
@@ -433,8 +447,8 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
         spot_names: Vec::new(),
         not_named: 0,
     };
-    judge_options(inputs, evidence, &mut report);
-    judge_spots(inputs, evidence, &mut report);
+    judge_options(inputs, evidence, policy, &mut report);
+    judge_spots(inputs, evidence, policy, &mut report);
     for names in [
         &mut report.option_names,
         &mut report.future_names,
@@ -459,9 +473,10 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
         .saturating_add(report.without_options.len())
         .saturating_add(report.without_futures.len())
         .saturating_add(report.fno_without_spot.len());
-    let cut_list = inputs
-        .names
-        .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Short));
+    let cut_list = policy.subscribe_nse_equities
+        && inputs
+            .names
+            .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Short));
     report.verdict = if missed > 0 || cut_list || report.strikes_cut.is_some() {
         CoverageVerdict::Short
     } else if report.gaps.is_empty() {
@@ -473,7 +488,7 @@ pub fn build_coverage(inputs: &CoverageInputs<'_>) -> CoverageReport {
 }
 
 /// Every input that was missing or incomplete, in a fixed order.
-fn input_gaps(inputs: &CoverageInputs<'_>) -> Vec<&'static str> {
+fn input_gaps(inputs: &CoverageInputs<'_>, policy: UniverseSelectionPolicy) -> Vec<&'static str> {
     let mut gaps = Vec::new();
     let mut gap = |missing: bool, name: &'static str| {
         if missing {
@@ -489,12 +504,16 @@ fn input_gaps(inputs: &CoverageInputs<'_>) -> Vec<&'static str> {
     }
     gap(inputs.spot_wanted.is_none(), "no_spot_list");
     gap(
-        inputs
-            .names
-            .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Missing)),
+        policy.subscribe_nse_equities
+            && inputs
+                .names
+                .is_some_and(|n| n.spot_list_as_used() == Some(ListState::Missing)),
         "nifty_total_market_missing",
     );
-    gap(inputs.fno_spots.is_none(), "no_fno_stock_list");
+    gap(
+        policy.subscribe_nse_equities && inputs.fno_spots.is_none(),
+        "no_fno_stock_list",
+    );
     gap(inputs.spot_subscribed.is_none(), "no_spot_record");
     gap(inputs.candles.is_none(), "candles_not_final");
     gap(inputs.packets.is_none(), "packets_not_whole");
@@ -609,7 +628,12 @@ fn build_mcx_coverage_index<'a>(rows: &'a [ContractRow], today_ymd: u32) -> McxC
     }
 }
 
-fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut CoverageReport) {
+fn judge_options(
+    inputs: &CoverageInputs<'_>,
+    evidence: Evidence<'_>,
+    policy: UniverseSelectionPolicy,
+    report: &mut CoverageReport,
+) {
     use tickvault_common::types::ExchangeSegment;
 
     let nse_fno = tickvault_common::constants::EXCHANGE_SEGMENT_NSE_FNO;
@@ -624,7 +648,7 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
     // The file's rows by key, read the way the subscribe check reads them.
     let index = inputs
         .contracts
-        .map(|rows| build_expiry_index(rows, inputs.today_ymd, None));
+        .map(|rows| build_expiry_index_with_policy(rows, inputs.today_ymd, policy));
     let mcx_index = inputs
         .contracts
         .map(|rows| build_mcx_coverage_index(rows, inputs.today_ymd));
@@ -662,34 +686,44 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
         check_missing_mcx_options,
         check_missing_mcx_futures,
     ) = match (inputs.record, index.as_ref()) {
-        (Some(_), Some(_)) => (true, true, true, true, true),
+        (Some(_), Some(_)) => (
+            true,
+            policy.subscribe_sensex_options,
+            true,
+            policy.subscribe_mcx,
+            policy.subscribe_mcx,
+        ),
         (None, Some(_)) => {
             let no_nse_option_traded = inputs.candles.is_some_and(|c| {
                 !c.iter().any(|&(id, seg)| {
                     seg == nse_fno && !resolve_row(id, seg).is_some_and(is_future_contract_row)
                 })
             });
-            let no_bse_option_traded = inputs.candles.is_some_and(|c| {
-                !c.iter().any(|&(id, seg)| {
-                    seg == bse_fno && resolve_row(id, seg).is_none_or(is_authorized_bse_option_row)
-                })
-            });
+            let no_bse_option_traded = policy.subscribe_sensex_options
+                && inputs.candles.is_some_and(|c| {
+                    !c.iter().any(|&(id, seg)| {
+                        seg == bse_fno
+                            && resolve_row(id, seg).is_none_or(is_authorized_bse_option_row)
+                    })
+                });
             let no_nse_bse_future_traded = inputs.candles.is_some_and(|c| {
                 !c.iter().any(|&(id, seg)| {
                     (seg == nse_fno || seg == bse_fno)
                         && !resolve_row(id, seg).is_some_and(is_option_contract_row)
                 })
             });
-            let no_mcx_option_traded = inputs.candles.is_some_and(|c| {
-                !c.iter().any(|&(id, seg)| {
-                    seg == mcx_comm && !resolve_row(id, seg).is_some_and(is_future_contract_row)
-                })
-            });
-            let no_mcx_future_traded = inputs.candles.is_some_and(|c| {
-                !c.iter().any(|&(id, seg)| {
-                    seg == mcx_comm && !resolve_row(id, seg).is_some_and(is_option_contract_row)
-                })
-            });
+            let no_mcx_option_traded = policy.subscribe_mcx
+                && inputs.candles.is_some_and(|c| {
+                    !c.iter().any(|&(id, seg)| {
+                        seg == mcx_comm && !resolve_row(id, seg).is_some_and(is_future_contract_row)
+                    })
+                });
+            let no_mcx_future_traded = policy.subscribe_mcx
+                && inputs.candles.is_some_and(|c| {
+                    !c.iter().any(|&(id, seg)| {
+                        seg == mcx_comm && !resolve_row(id, seg).is_some_and(is_option_contract_row)
+                    })
+                });
             (
                 no_nse_option_traded,
                 no_bse_option_traded,
@@ -812,14 +846,18 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
 
     let mut missing_options: BTreeSet<String> = BTreeSet::new();
     if check_missing_nse_options {
-        // Every NSE option underlying the app is meant to carry: all NSE stock
-        // chains and the index chains it subscribes in full.
+        // Every NSE option underlying the app is meant to carry under `policy`:
+        // full-chain index chains always, plus NSE stock chains when enabled.
         let wanted: BTreeSet<&str> = index
             .nearest
             .keys()
             .filter(|(segment, is_index, underlying)| {
                 Some(*segment) == artifact_option_segment("NSE")
-                    && (!is_index || FULL_CHAIN_INDEX_UNDERLYINGS.contains(underlying))
+                    && if policy.subscribe_stock_options {
+                        !is_index || FULL_CHAIN_INDEX_UNDERLYINGS.contains(underlying)
+                    } else {
+                        *is_index && FULL_CHAIN_INDEX_UNDERLYINGS.contains(underlying)
+                    }
             })
             .map(|(_, _, underlying)| underlying.trim())
             .filter(|name| !name.is_empty() && !name.contains("NSETEST") && *name != UNLISTED)
@@ -830,7 +868,7 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
             }
         }
     }
-    if check_missing_bse_options {
+    if check_missing_bse_options && policy.subscribe_sensex_options {
         // Authorized BSE index option chains (Wave 52: SENSEX OPTIDX).
         let wanted: BTreeSet<&str> = index
             .nearest
@@ -849,7 +887,10 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
             }
         }
     }
-    if check_missing_mcx_options && let Some(mcx) = mcx_index.as_ref() {
+    if check_missing_mcx_options
+        && policy.subscribe_mcx
+        && let Some(mcx) = mcx_index.as_ref()
+    {
         for &name in &mcx.wanted_options {
             if !chosen_mcx_option_underlyings.contains(name) {
                 missing_options.insert(name.to_owned());
@@ -860,8 +901,8 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
 
     let mut missing_futures: BTreeSet<String> = BTreeSet::new();
     if check_missing_nse_bse_futures {
-        // Every authorized active NSE/BSE future underlying (NSE index + stock
-        // futures, BSE SENSEX index futures).
+        // Every authorized active NSE/BSE future underlying admitted by `policy`
+        // (`build_expiry_index_with_policy` already excludes paused future tiers).
         for &(segment, underlying) in &index.future_underlyings {
             if segment == ExchangeSegment::McxComm {
                 continue;
@@ -875,7 +916,10 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
             }
         }
     }
-    if check_missing_mcx_futures && let Some(mcx) = mcx_index.as_ref() {
+    if check_missing_mcx_futures
+        && policy.subscribe_mcx
+        && let Some(mcx) = mcx_index.as_ref()
+    {
         for &name in &mcx.wanted_futures {
             if !chosen_future_underlyings.contains(&(mcx_comm, name)) {
                 missing_futures.insert(name.to_owned());
@@ -885,7 +929,12 @@ fn judge_options(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &m
     report.without_futures = missing_futures.into_iter().collect();
 }
 
-fn judge_spots(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut CoverageReport) {
+fn judge_spots(
+    inputs: &CoverageInputs<'_>,
+    evidence: Evidence<'_>,
+    policy: UniverseSelectionPolicy,
+    report: &mut CoverageReport,
+) {
     let Some(subscribed) = inputs.spot_subscribed else {
         return;
     };
@@ -901,7 +950,17 @@ fn judge_spots(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut
             continue;
         }
         let entry = on_wire(spot.key);
-        let state = evidence.judge_spot(spot.key, entry);
+        let mut state = evidence.judge_spot(spot.key, entry);
+        if !policy.subscribe_nse_equities
+            && spot.key == (GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I)
+            && subscribed.contains_key(&spot.key)
+            && matches!(
+                state,
+                CoverageState::NoCandle | CoverageState::NothingReceived
+            )
+        {
+            state = CoverageState::Ok;
+        }
         report.spots.add(state);
         if state.is_named() {
             report.spot_names.push(NamedInstrument {
@@ -912,6 +971,9 @@ fn judge_spots(inputs: &CoverageInputs<'_>, evidence: Evidence<'_>, report: &mut
                 first_secs: entry.and_then(|e| e.first_secs),
             });
         }
+    }
+    if !policy.subscribe_nse_equities {
+        return;
     }
     let missing: BTreeSet<&str> = inputs
         .fno_spots
@@ -2310,5 +2372,158 @@ mod wave46_tests {
         assert_eq!(bse_opt_only.verdict, CoverageVerdict::Short);
         assert_eq!(bse_opt_only.without_options, vec!["NIFTY", "RELIANCE"]);
         assert_eq!(bse_opt_only.without_futures, vec!["RELIANCE", "SENSEX"]);
+    }
+
+    #[test]
+    fn test_build_coverage_with_policy_respects_quote73_pause_flags() {
+        let mut contracts = option_chain(1_000, "OPTSTK", "RELIANCE");
+        contracts.extend(option_chain(2_000, "OPTIDX", "NIFTY"));
+        contracts.extend(option_chain(3_000, "OPTIDX", "BANKNIFTY"));
+        contracts.extend(option_chain_on("BSE", 7_000, "OPTIDX", "SENSEX"));
+        contracts.extend(option_chain_on(
+            CSV_EXCHANGE_MCX,
+            8_000,
+            CSV_INSTRUMENT_OPTFUT,
+            "GOLD",
+        ));
+        contracts.push(future_row(50_001, "NSE", "FUTIDX", "NIFTY", 75));
+        contracts.push(future_row(50_002, "NSE", "FUTIDX", "BANKNIFTY", 30));
+        contracts.push(future_row(50_003, "NSE", "FUTIDX", "FINNIFTY", 65));
+        contracts.push(future_row(50_004, "NSE", "FUTSTK", "RELIANCE", 500));
+        contracts.push(future_row(60_001, "BSE", "FUTIDX", "SENSEX", 20));
+        contracts.push(future_row(
+            93_001,
+            CSV_EXCHANGE_MCX,
+            CSV_INSTRUMENT_FUTCOM,
+            "GOLD",
+            100,
+        ));
+
+        let spots = vec![
+            SpotName {
+                key: (13, EXCHANGE_SEGMENT_IDX_I),
+                symbol: "NIFTY".to_owned(),
+            },
+            SpotName {
+                key: (GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I),
+                symbol: "GIFTNIFTY".to_owned(),
+            },
+        ];
+        let subscribed: HashMap<CoverageKey, u32> = [
+            ((13, EXCHANGE_SEGMENT_IDX_I), 32_400),
+            (
+                (GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I),
+                32_400,
+            ),
+        ]
+        .into();
+        let names = NamesRecord {
+            date_ist: "2026-12-24".to_owned(),
+            names_checked: true,
+            ..NamesRecord::default()
+        };
+
+        let active_keys = [
+            (2_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (3_000, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_001, EXCHANGE_SEGMENT_NSE_FNO),
+            (50_002, EXCHANGE_SEGMENT_NSE_FNO),
+        ];
+        let mut rec = ContractDayRecord::new(test_day());
+        rec.finished = true;
+        for &key in &active_keys {
+            rec.insert(
+                key,
+                ContractEntry {
+                    state: SentState::Sent,
+                    first_secs: Some(33_000),
+                },
+            );
+        }
+        let mut candles: HashSet<CoverageKey> = active_keys.into_iter().collect();
+        candles.insert((13, EXCHANGE_SEGMENT_IDX_I));
+
+        let quote73 = UniverseSelectionPolicy {
+            subscribe_nse_equities: false,
+            subscribe_other_index_futures: false,
+            subscribe_stock_futures: false,
+            subscribe_stock_options: false,
+            subscribe_sensex_options: false,
+            subscribe_mcx: false,
+            index_options_all_expiries: true,
+        };
+        let inputs = CoverageInputs {
+            day: test_day(),
+            today_ymd: 20_261_224,
+            open_secs: OPEN,
+            contracts: Some(&contracts),
+            record: Some(&rec),
+            spot_wanted: Some(&spots),
+            fno_spots: None,
+            spot_subscribed: Some(&subscribed),
+            candles: Some(&candles),
+            packets: Some(&candles),
+            names: Some(&names),
+        };
+
+        let clean = build_coverage_with_policy(&inputs, quote73);
+        assert_eq!(clean.verdict, CoverageVerdict::Clean, "{clean:?}");
+        assert_eq!(clean.spots.chosen, 2);
+        assert_eq!(clean.spots.subscribed, 2);
+        assert!(clean.gaps.is_empty(), "{:?}", clean.gaps);
+        assert!(
+            clean.without_options.is_empty(),
+            "{:?}",
+            clean.without_options
+        );
+        assert!(
+            clean.without_futures.is_empty(),
+            "{:?}",
+            clean.without_futures
+        );
+        assert!(clean.spot_names.is_empty(), "{:?}", clean.spot_names);
+
+        // Subscribed GIFTNIFTY with a non-trade packet (NoCandle path) also stays Clean.
+        let mut packets_with_gift = candles.clone();
+        packets_with_gift.insert((GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I));
+        let no_candle_inputs = CoverageInputs {
+            packets: Some(&packets_with_gift),
+            ..inputs
+        };
+        let clean_no_candle = build_coverage_with_policy(&no_candle_inputs, quote73);
+        assert_eq!(
+            clean_no_candle.verdict,
+            CoverageVerdict::Clean,
+            "{clean_no_candle:?}"
+        );
+
+        // Unsubscribed GIFTNIFTY must STILL fail coverage as Short (NotSubscribed)!
+        let mut without_gift_sub = subscribed.clone();
+        without_gift_sub.remove(&(GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I));
+        let unsub_inputs = CoverageInputs {
+            spot_subscribed: Some(&without_gift_sub),
+            ..inputs
+        };
+        let short_unsub = build_coverage_with_policy(&unsub_inputs, quote73);
+        assert_eq!(
+            short_unsub.verdict,
+            CoverageVerdict::Short,
+            "{short_unsub:?}"
+        );
+        assert_eq!(short_unsub.spots.not_subscribed, 1);
+        assert!(short_unsub.spot_names.iter().any(|n| {
+            n.key == (GIFTNIFTY_INDEX_SECURITY_ID, EXCHANGE_SEGMENT_IDX_I)
+                && n.state == CoverageState::NotSubscribed
+        }));
+
+        // Default policy still flags the paused cohorts and missing fno_spots.
+        let default_rep = build_coverage_with_policy(&inputs, UniverseSelectionPolicy::default());
+        assert_eq!(default_rep.verdict, CoverageVerdict::Short);
+        assert!(default_rep.gaps.contains(&"no_fno_stock_list"));
+        assert!(default_rep.without_options.contains(&"RELIANCE".to_owned()));
+        assert!(default_rep.without_options.contains(&"SENSEX".to_owned()));
+        assert!(default_rep.without_options.contains(&"GOLD".to_owned()));
+        assert!(default_rep.without_futures.contains(&"RELIANCE".to_owned()));
+        assert!(default_rep.without_futures.contains(&"GOLD".to_owned()));
     }
 }

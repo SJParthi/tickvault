@@ -141,7 +141,7 @@ pub fn other_day_fits_on(
     let own_session = calendar.own_session_secs(date);
 
     if trading && !tickvault_common::market_hours::is_weekend_date(date) && own_session.is_none() {
-        let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+        let mcx_end = tickvault_common::market_hours::effective_session_persist_end_secs_ist(date);
         let muhurat_end = if is_muhurat {
             calendar
                 .muhurat_session_secs(date)

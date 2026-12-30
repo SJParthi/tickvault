@@ -1187,15 +1187,15 @@ pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
     in_continuous_trading_with_muhurat(minute_start, own, extra)
 }
 
-/// Pure Muhurat-aware core of [`in_mcx_session`]. When `own_session` is `Some`
-/// (e.g., Sunday Diwali Muhurat replacement session) or `date` is a weekend
-/// (e.g., Union Budget Saturday `SpecialDayKind::FullDay`, when US COMEX/NYMEX
-/// is closed so MCX does not run past 15:45 IST), ordinary weekday MCX hours do
-/// not apply; otherwise returns `true` across
-/// `[CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))`
-/// (`09:15–23:30` US-DST summer / `09:15–23:55` winter IST).
-pub(crate) fn in_mcx_session_with_own(ist_secs: i64, own_session: Option<(u32, u32)>) -> bool {
-    if own_session.is_some() {
+/// Pure core of [`in_mcx_session_with_own`] taking `mcx_enabled` explicitly so
+/// unit tests exercise both MCX-enabled and MCX-paused paths without racing on
+/// the process-wide atomic.
+fn in_mcx_session_with_own_flag(
+    ist_secs: i64,
+    own_session: Option<(u32, u32)>,
+    mcx_enabled: bool,
+) -> bool {
+    if !mcx_enabled || own_session.is_some() {
         return false;
     }
     let Some(date) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive()) else {
@@ -1209,6 +1209,21 @@ pub(crate) fn in_mcx_session_with_own(ist_secs: i64, own_session: Option<(u32, u
     }
     let close = tickvault_common::session_window::mcx_close_secs_of_day_ist(date);
     in_ist_window(ist_secs, CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST, close)
+}
+
+/// Pure Muhurat-aware core of [`in_mcx_session`]. When `own_session` is `Some`
+/// (e.g., Sunday Diwali Muhurat replacement session) or `date` is a weekend
+/// (e.g., Union Budget Saturday `SpecialDayKind::FullDay`, when US COMEX/NYMEX
+/// is closed so MCX does not run past 15:45 IST), ordinary weekday MCX hours do
+/// not apply; otherwise returns `true` across
+/// `[CONTINUOUS_TRADING_OPEN_SECS_OF_DAY_IST, mcx_close_secs_of_day_ist(date))`
+/// (`09:15–23:30` US-DST summer / `09:15–23:55` winter IST).
+pub(crate) fn in_mcx_session_with_own(ist_secs: i64, own_session: Option<(u32, u32)>) -> bool {
+    in_mcx_session_with_own_flag(
+        ist_secs,
+        own_session,
+        tickvault_common::market_hours::mcx_subscription_enabled(),
+    )
 }
 
 /// True inside weekday MCX continuous commodity trading verdicts (`09:15`
@@ -5503,6 +5518,28 @@ garbage line without a number x
             assert!(!in_mcx_session_with_own(
                 weekend_day + 18 * 3_600 + 30 * 60,
                 None
+            ));
+        }
+    }
+
+    #[test]
+    fn test_in_mcx_session_with_own_flag_respects_mcx_enabled_switch() {
+        let summer_day = ist_day_at(IST_0930_25, 0);
+        let winter_day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp();
+
+        // At 19:00 IST on a regular weekday: false when MCX is paused, true when enabled.
+        for day in [summer_day, winter_day] {
+            assert!(!in_mcx_session_with_own_flag(day + 19 * 3_600, None, false));
+            assert!(in_mcx_session_with_own_flag(day + 19 * 3_600, None, true));
+            assert!(!in_mcx_session_with_own_flag(
+                day + 19 * 3_600,
+                Some((18 * 3_600, 19 * 3_600 + 15 * 60)),
+                true
             ));
         }
     }

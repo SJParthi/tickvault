@@ -369,7 +369,7 @@ fn key_of(instrument: &SubscribeInstrument) -> CoverageKey {
 /// recording may still finish later.) Pure, O(1).
 #[must_use]
 pub fn inside_session_day_at(date_ist: NaiveDate, secs_of_day: u32) -> bool {
-    secs_of_day < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist)
+    secs_of_day < tickvault_common::market_hours::effective_session_persist_end_secs_ist(date_ist)
 }
 
 /// Registers the counter at 0 for both reasons.

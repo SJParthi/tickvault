@@ -243,7 +243,8 @@ pub(super) fn wal_catchup_budget_secs_with_muhurat(
 ) -> u64 {
     use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
     let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
-    let end = u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let end =
+        u64::from(tickvault_common::market_hours::effective_session_persist_end_secs_ist(date));
     let in_regular = session_day && ist_secs_of_day >= start && ist_secs_of_day < end;
     let in_muhurat = resolve_muhurat_window(muhurat_day, muhurat_session)
         .is_some_and(|(m_start, m_end)| ist_secs_of_day >= m_start && ist_secs_of_day < m_end);
@@ -325,7 +326,8 @@ pub(super) fn replay_gate_wait_secs_with_muhurat(
 ) -> u64 {
     use tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
     let start = u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
-    let end = u64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date));
+    let end =
+        u64::from(tickvault_common::market_hours::effective_session_persist_end_secs_ist(date));
     let muhurat_window = resolve_muhurat_window(muhurat_day, muhurat_session);
     let in_regular = session_day && ist_secs_of_day >= start && ist_secs_of_day < end;
     let in_muhurat = muhurat_window

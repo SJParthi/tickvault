@@ -1983,6 +1983,9 @@ pub const SPOT_1M_REST_INDICES: [(SecurityId, &str); 4] = [
 /// (CAS cohort filter) so both crates enforce one canonical static BSE exclusion.
 pub const BSE_SENSEX_INDEX_SECURITY_ID: u64 = 51;
 
+/// Security ID of NSE-IX GIFT NIFTY on `IDX_I` (`5024`).
+pub const GIFTNIFTY_INDEX_SECURITY_ID: u64 = 5024;
+
 /// BSE-only `IDX_I` security IDs that MUST NEVER be sent in an NSE Closing
 /// Auction Session (`RequestCode 23`) subscribe payload: SENSEX (`51`, matching
 /// [`SPOT_1M_REST_INDICES`]).

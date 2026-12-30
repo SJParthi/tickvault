@@ -67,7 +67,9 @@ pub(super) fn quiet_secs(
 ///   MARKET_CLOSE_IST_NANOS)` (`09:15..15:45 IST`).
 /// Pure, O(1).
 fn regular_session_nanos(date: chrono::NaiveDate) -> (i64, i64) {
-    if matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
+    if !tickvault_common::market_hours::mcx_subscription_enabled()
+        || matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
+    {
         return (MARKET_OPEN_IST_NANOS, MARKET_CLOSE_IST_NANOS);
     }
     let close = i64::from(tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date))

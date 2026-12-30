@@ -700,10 +700,12 @@ pub const REGULAR_SESSION_GATE: (u32, u32) = (
 /// / `23:59` winter). Pure, O(1).
 #[must_use]
 pub fn regular_session_gate_on(date: chrono::NaiveDate) -> (u32, u32) {
-    (
-        PRESSURE_SESSION_GATE_START_SECS_IST,
-        tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date),
-    )
+    let end = if tickvault_common::market_hours::is_weekend_date(date) {
+        tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+    } else {
+        tickvault_common::market_hours::effective_session_persist_end_secs_ist(date)
+    };
+    (PRESSURE_SESSION_GATE_START_SECS_IST, end)
 }
 
 /// The limits on one pressure pass started at `now_unix_secs`. Pure, O(1).
@@ -878,10 +880,10 @@ pub fn rearm_window_key(now_unix_secs: i64, depth_hot_hours: u32) -> u64 {
                 .count() as u64,
             None => 0,
         };
-    let gate_end = chrono::DateTime::from_timestamp(ist_day.saturating_mul(86_400), 0)
-        .map_or(PRESSURE_SESSION_GATE_END_SECS_IST, |dt| {
-            regular_session_gate_on(dt.date_naive()).1
-        });
+    let gate_end = chrono::DateTime::from_timestamp(ist_day.saturating_mul(86_400), 0).map_or_else(
+        tickvault_common::market_hours::effective_fallback_persist_end_secs_ist,
+        |dt| regular_session_gate_on(dt.date_naive()).1,
+    );
     let after_close = u64::from(secs_of_day >= gate_end);
     day * 64 + after_close * 32 + eligible_hours
 }

@@ -10001,3 +10001,48 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 - Adding any new CloudWatch alarm, metric filter, EMF metric name, or phone page; raising the `$80/mo` budget ceiling; flipping `dry_run` or `[live_fill] enabled`; or touching frozen §28 `crates/trading/src/{indicator,strategy}/`.
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+---
+
+## 2026-12-30 — NON-DESTRUCTIVE TIER PAUSE FLAGS & ALL-EXPIRIES NIFTY/BANKNIFTY OPTIONS + ALL ~121 `IDX_I` SPOTS AUTHORIZED (Quote 73, Wave 53 PR 1)
+
+**Cross-reference:** `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` **Quote 73 (2026-12-30)**.
+
+**Owner authorization (2026-12-30, verbatim — preserve EXACTLY, typos included):**
+- **Quote 73A:** `"dude see as of now can ypou subscribe one and only enitrely nifty and banknift alone only now dude all other subscriptiosn and evryhtign put it on hild ro paused dude okay dotn dleete or remove the code dude okay?"`
+- **Quote 73B:** `"but still keep all other indices spots as it is dude okay?"`
+- **Quote 73C:** `"even includign indiz vix gift nifty as well also dude okay?"`
+- **Quote 73D:** `"but we need all teh ocntarcts and all the expirires also ddude okay?"`
+- **Quote 73E:** `"yes approve both PR 1 and PR 2"`
+
+**Scope of supersession (Wave 53 PR 1 — non-destructive pause only; ZERO code deleted).** Authorizes adding O(1) `[dhan_universe]` tier pause booleans and an all-expiries index-options toggle in `config/production.toml` so production temporarily pauses non-core tiers while keeping **100% of Wave 46–52 stock, SENSEX, and MCX code intact** (`config/base.toml` preserves all-on Wave 52 defaults for instant config-flip rollback) and widening `NIFTY` + `BANKNIFTY` options in production from nearest expiry to **ALL active expiries & EVERY strike**. PR 1 touches **zero** Terraform, EC2 instance type, EBS size, schedule, or AWS budget files (all infrastructure / budget changes belong strictly to **PR 2 / Wave 54**). Every other standing lock remains intact: `≤ 5` MainFeed sockets × `5,000` instruments = **`25,000` total MainFeed envelope** (`MAX_DAILY_UNIVERSE_SIZE = 25_000`, `0` extra sockets), `depth_sockets_enabled = false`, `dry_run = true`, `sandbox_only_until = "2099-12-31"`, `[live_fill] enabled = false`, zero new CloudWatch alarms/metric filters/EMF names/phone pages, and frozen §28 `crates/trading/src/{indicator,strategy}/` untouched.
+
+**Non-destructive `[dhan_universe]` pause flags (`config/base.toml` vs `config/production.toml`):**
+
+| Flag (`[dhan_universe]`) | `config/base.toml` (Wave 52 defaults) | `config/production.toml` (Quote 73 PR 1) | Effect when paused (`false`) / active (`true`) |
+|---|---|---|---|
+| `subscribe_nse_equities` | `true` | **`false`** | Pauses `NSE_EQ` cash equity subscriptions without deleting any equity/NTM code |
+| `subscribe_other_index_futures` | `true` | **`false`** | Pauses non-NIFTY/BANKNIFTY index futures (`FINNIFTY`, `MIDCPNIFTY`, `NIFTYNXT50`, `SENSEX`) |
+| `subscribe_stock_futures` | `true` | **`false`** | Pauses NSE `FUTSTK` stock futures without deleting Quote 70 code |
+| `subscribe_stock_options` | `true` | **`false`** | Pauses NSE `OPTSTK` stock options without deleting ATM-window code |
+| `subscribe_sensex_options` | `true` | **`false`** | Pauses BSE `SENSEX` `OPTIDX` (`BSE_FNO`) without deleting Quote 72 code |
+| `subscribe_mcx` | `true` | **`false`** | Pauses `MCX_COMM` 20 futures + 10 options without deleting Quote 71 code |
+| `index_options_all_expiries` | `false` | **`true`** | Widens `NIFTY` & `BANKNIFTY` `OPTIDX` from nearest expiry to ALL active expiries & EVERY strike |
+| `cas_feed_enabled` | `false` | **`false`** | Pauses Socket-0 NSE CAS `RequestCode 23/24` overlay while `NSE_EQ` equities are paused |
+
+**Active production universe under Quote 73 PR 1 (fits comfortably inside 3 MainFeed sockets, well under the 5-socket / 25,000 cap):**
+1. **ALL ~121 `IDX_I` index spots:** all 120 NSE `IDX_I` index spots — explicitly including `NIFTY` (13), `BANKNIFTY` (25), `INDIA VIX` (21), and `GIFT NIFTY` (`GIFTNIFTY_INDEX_SECURITY_ID = 5024`) — plus BSE `SENSEX` spot (51).
+2. **`NIFTY` & `BANKNIFTY` futures:** all active monthly expiries (`NSE_FNO`, `FUTIDX`, ~6 contracts).
+3. **ALL active expiries & EVERY strike of `NIFTY` & `BANKNIFTY` options:** `NSE_FNO` `OPTIDX` across all active expiries (`NIFTY` ~18 expiries + `BANKNIFTY` ~6 expiries, every listed CE & PE strike — `~5,461` normal / `~6,969` peak contracts across 3 MainFeed sockets inside the 5-socket / 25,000 envelope).
+
+**Honest limits.** Pausing `NSE_EQ`, non-core index futures, stock futures/options, SENSEX options, MCX, and CAS in `config/production.toml` stops live capture of those tiers until the flags are flipped back to `true`, while preserving 100% of their code and historical S3/QuestDB archives untouched. Infrastructure right-sizing and budget adjustments approved in Quote 73E (`PR 2`) are deliberately excluded from PR 1 and land separately in Wave 54 so PR 1 carries zero Terraform/AWS-budget diff.
+
+**REJECT:**
+- Deleting or removing any stock, SENSEX, or MCX code, or deleting any historical S3 or QuestDB market-data archive under Quote 73.
+- Dropping `INDIA VIX` (21), `GIFT NIFTY` (5024), `SENSEX` spot (51), or any NSE `IDX_I` index spot from the active production universe.
+- Opening a 6th MainFeed WebSocket or exceeding `5 × 5,000 = 25,000` (`MAX_DAILY_UNIVERSE_SIZE`), or enabling `depth_sockets_enabled = true`.
+- Flipping `[strategy] dry_run = false`, weakening `sandbox_only_until = "2099-12-31"`, flipping `[live_fill] enabled = true`, or touching frozen §28 `crates/trading/src/{indicator,strategy}/`.
+- Mutating Terraform, EC2 instance type, EBS size, schedule, or AWS budget ceilings in PR 1 (strictly deferred to PR 2 / Wave 54).
+- Adding any new CloudWatch alarm, metric filter, EMF metric name, or phone page under Quote 73 PR 1.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."

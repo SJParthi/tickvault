@@ -753,7 +753,7 @@ fn nse_index_mappings(
     let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for row in master {
-        if row.class != InstrumentClass::Index || row.exch_id != "NSE" {
+        if row.class != InstrumentClass::Index || row.exch_id != "NSE" || row.segment != "I" {
             continue;
         }
         // A zero id is the parser's "absent or unusable" answer. Subscribing
@@ -2290,6 +2290,7 @@ pub fn spawn_dhan_universe_rider(
     snapshot_bucket: String,
 ) -> tokio::task::JoinHandle<()> {
     crate::dhan_feed_stack::cas::set_cas_feed_enabled(config.cas_feed_enabled);
+    crate::dhan_feed_stack::cas::set_cas_include_nse_equities(config.subscribe_nse_equities);
     tickvault_storage::cas_persistence::set_cas_snapshot_enabled(config.cas_feed_enabled);
     tickvault_storage::cas_persistence::prewarm_cas_counters();
     tokio::spawn(async move {
@@ -2717,7 +2718,11 @@ mod tests {
             isin: String::new(),
             symbol_name: sym.to_owned(),
             exch_id: exch.to_owned(),
-            segment: String::new(),
+            segment: if class == tickvault_core::instrument::master_csv::InstrumentClass::Index {
+                "I".to_owned()
+            } else {
+                String::new()
+            },
             series: series.to_owned(),
             class,
             expiry_ymd: 0,
@@ -2771,6 +2776,20 @@ mod tests {
         assert_eq!(underlyings, vec![500], "and the F&O underlying half too");
 
         assert_eq!(out.len(), 3, "indices + underlyings, nothing else");
+    }
+
+    #[test]
+    fn nse_index_mappings_ignores_non_index_segment_rows() {
+        use tickvault_core::instrument::master_csv::InstrumentClass;
+        let mut wrong_seg = mrow(99, "FAKE INDEX", InstrumentClass::Index, "", "", "NSE");
+        wrong_seg.segment = "E".to_owned();
+        let master = vec![
+            mrow(13, "NIFTY 50", InstrumentClass::Index, "", "", "NSE"),
+            wrong_seg,
+        ];
+        let out = nse_index_mappings(&master);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].security_id, 13);
     }
 
     #[test]

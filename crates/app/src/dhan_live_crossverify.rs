@@ -2435,6 +2435,10 @@ pub struct RunReport {
     /// Per-reason tally of those failures. Added 2026-08-26: `rest_failures`
     /// alone said 815-of-865 without ever saying WHY.
     pub rest_failure_breakdown: RestFailureBreakdown,
+    /// Subset of `rest_failures` whose failure kind was `NoCandles` AND whose
+    /// exact `(security_id, segment)` had zero live bars on this day (e.g.
+    /// EOD-only indices with neither live nor vendor intraday tape).
+    pub rest_no_candles_without_live: usize,
     /// Targets whose fetch succeeded but whose tape stops part-way through the
     /// day ([`vendor_tape_is_short`]) or leaves out most of the day we hold
     /// ([`vendor_tape_misses_our_day`]). Never also counted in `rest_failures`.
@@ -2930,6 +2934,7 @@ pub async fn run_cross_verification(
         Vec::new();
     let mut rest_failures = 0usize;
     let mut rest_short_tapes = 0usize;
+    let mut rest_no_candles_without_live = 0usize;
     let mut rest_failure_breakdown = RestFailureBreakdown::default();
     // Bounded sample of the actual messages. A run can fail 815 times; logging
     // 815 lines would bury the verdict it exists to deliver, and logging none
@@ -3017,6 +3022,14 @@ pub async fn run_cross_verification(
                 // `XverifyFetchFailureKind` for what that cost.
                 rest_failures = rest_failures.saturating_add(1);
                 rest_failure_breakdown.record(failure.kind);
+                if failure.kind == XverifyFetchFailureKind::NoCandles
+                    && !our_minutes.contains_key(&(target.security_id, target.segment.as_str()))
+                    && !live
+                        .iter()
+                        .any(|b| b.security_id == target.security_id && b.segment == target.segment)
+                {
+                    rest_no_candles_without_live = rest_no_candles_without_live.saturating_add(1);
+                }
                 // A target that lost every row to bad cells still reports
                 // them (review of audit INP-12); zero for other failures.
                 vendor_faults.absorb(failure.faults);
@@ -3077,6 +3090,7 @@ pub async fn run_cross_verification(
         comparison,
         rest_failures,
         rest_failure_breakdown,
+        rest_no_candles_without_live,
         rest_short_tapes,
         live_truncated: truncated,
         degraded,
@@ -4780,6 +4794,7 @@ mod tests {
             rest_failures: 3,
             rest_short_tapes: 0,
             rest_failure_breakdown: RestFailureBreakdown::default(),
+            rest_no_candles_without_live: 0,
             degraded: true,
             malformed_rows: 0,
             rest_rows_skipped: 0,

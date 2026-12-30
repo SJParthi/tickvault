@@ -202,7 +202,8 @@ pub fn reconcile_midnight_date(
 /// session). O(1).
 #[must_use]
 pub fn uses_early_ssm_write_window(day: chrono::NaiveDate) -> bool {
-    tickvault_common::market_hours::installed_calendar_says_muhurat(day).unwrap_or(false)
+    !tickvault_common::market_hours::mcx_subscription_enabled()
+        || tickvault_common::market_hours::installed_calendar_says_muhurat(day).unwrap_or(false)
         || tickvault_common::market_hours::installed_is_weekend_full_day(day)
 }
 

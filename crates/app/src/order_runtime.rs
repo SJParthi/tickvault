@@ -811,14 +811,18 @@ fn ist_day_number(now_utc_secs: i64) -> i64 {
 #[must_use]
 pub fn mark_channel_close_is_mid_session(now_utc_secs: i64) -> bool {
     use tickvault_common::market_hours as mh;
-    use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
     let now_ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
     let secs_of_day =
         u32::try_from(now_ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
     let Some(dt) = chrono::DateTime::from_timestamp(now_ist_secs, 0) else {
-        return secs_of_day
-            < tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-                + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+        return secs_of_day < mh::effective_fallback_persist_end_secs_ist();
+    };
+    let persist_end = |d: chrono::NaiveDate| {
+        if mh::mcx_subscription_enabled() {
+            tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(d)
+        } else {
+            mh::effective_session_persist_end_secs_ist(d)
+        }
     };
     let date = dt.date_naive();
     let end_secs = match mh::installed_calendar_session_day(date) {
@@ -837,11 +841,11 @@ pub fn mark_channel_close_is_mid_session(now_utc_secs: i64) -> bool {
             if mh::is_weekend_date(date) {
                 TICK_PERSIST_END_SECS_OF_DAY_IST
             } else {
-                mcx_persist_end_secs_of_day_ist(date)
+                persist_end(date)
             }
         }
         None if mh::is_weekend_date(date) => return false,
-        None => mcx_persist_end_secs_of_day_ist(date),
+        None => persist_end(date),
     };
     secs_of_day < end_secs
 }
@@ -878,7 +882,9 @@ fn reconcile_window_ok_for_session(
     if calendar.own_session_secs(date).is_some() {
         return in_special;
     }
-    let regular_end = if tickvault_common::market_hours::is_weekend_date(date) {
+    let regular_end = if !tickvault_common::market_hours::mcx_subscription_enabled()
+        || tickvault_common::market_hours::is_weekend_date(date)
+    {
         RECONCILE_WINDOW_END_SECS_OF_DAY_IST
     } else {
         let mcx_end_with_tail = tickvault_common::session_window::mcx_close_secs_of_day_ist(date)
@@ -1045,7 +1051,9 @@ pub fn daily_reset_secs_for_date(calendar: &TradingCalendar, date: chrono::Naive
             .clamp(DAILY_RESET_SECS_OF_DAY_IST, SECONDS_PER_DAY);
     }
     if calendar.is_trading_day(date) {
-        let mcx_reset = if tickvault_common::market_hours::is_weekend_date(date) {
+        let mcx_reset = if !tickvault_common::market_hours::mcx_subscription_enabled()
+            || tickvault_common::market_hours::is_weekend_date(date)
+        {
             DAILY_RESET_SECS_OF_DAY_IST
         } else {
             tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)

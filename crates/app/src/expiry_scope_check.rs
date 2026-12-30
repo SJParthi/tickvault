@@ -111,13 +111,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
 use tracing::{debug, error, info, warn};
 
-use tickvault_common::config::QuestDbConfig;
+use tickvault_common::config::{QuestDbConfig, UniverseSelectionPolicy};
 use tickvault_common::constants::{
     CSV_EXCHANGE_MCX, IST_UTC_OFFSET_NANOS, SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
     TICK_PERSIST_END_SECS_OF_DAY_IST,
@@ -144,6 +144,83 @@ use crate::dhan_live_crossverify_boot::{Completeness, Durability, LiveReadiness}
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
+
+const POLICY_BIT_NSE_EQUITIES: u8 = 1 << 0;
+const POLICY_BIT_OTHER_INDEX_FUTURES: u8 = 1 << 1;
+const POLICY_BIT_STOCK_FUTURES: u8 = 1 << 2;
+const POLICY_BIT_STOCK_OPTIONS: u8 = 1 << 3;
+const POLICY_BIT_SENSEX_OPTIONS: u8 = 1 << 4;
+const POLICY_BIT_MCX: u8 = 1 << 5;
+const POLICY_BIT_INDEX_OPTIONS_ALL_EXPIRIES: u8 = 1 << 6;
+
+const fn encode_universe_policy(p: UniverseSelectionPolicy) -> u8 {
+    (if p.subscribe_nse_equities {
+        POLICY_BIT_NSE_EQUITIES
+    } else {
+        0
+    }) | (if p.subscribe_other_index_futures {
+        POLICY_BIT_OTHER_INDEX_FUTURES
+    } else {
+        0
+    }) | (if p.subscribe_stock_futures {
+        POLICY_BIT_STOCK_FUTURES
+    } else {
+        0
+    }) | (if p.subscribe_stock_options {
+        POLICY_BIT_STOCK_OPTIONS
+    } else {
+        0
+    }) | (if p.subscribe_sensex_options {
+        POLICY_BIT_SENSEX_OPTIONS
+    } else {
+        0
+    }) | (if p.subscribe_mcx { POLICY_BIT_MCX } else { 0 })
+        | (if p.index_options_all_expiries {
+            POLICY_BIT_INDEX_OPTIONS_ALL_EXPIRIES
+        } else {
+            0
+        })
+}
+
+const fn decode_universe_policy(bits: u8) -> UniverseSelectionPolicy {
+    UniverseSelectionPolicy {
+        subscribe_nse_equities: (bits & POLICY_BIT_NSE_EQUITIES) != 0,
+        subscribe_other_index_futures: (bits & POLICY_BIT_OTHER_INDEX_FUTURES) != 0,
+        subscribe_stock_futures: (bits & POLICY_BIT_STOCK_FUTURES) != 0,
+        subscribe_stock_options: (bits & POLICY_BIT_STOCK_OPTIONS) != 0,
+        subscribe_sensex_options: (bits & POLICY_BIT_SENSEX_OPTIONS) != 0,
+        subscribe_mcx: (bits & POLICY_BIT_MCX) != 0,
+        index_options_all_expiries: (bits & POLICY_BIT_INDEX_OPTIONS_ALL_EXPIRIES) != 0,
+    }
+}
+
+const DEFAULT_UNIVERSE_POLICY_BITS: u8 = encode_universe_policy(UniverseSelectionPolicy {
+    subscribe_nse_equities: true,
+    subscribe_other_index_futures: true,
+    subscribe_stock_futures: true,
+    subscribe_stock_options: true,
+    subscribe_sensex_options: true,
+    subscribe_mcx: true,
+    index_options_all_expiries: false,
+});
+
+static INSTALLED_UNIVERSE_POLICY: AtomicU8 = AtomicU8::new(DEFAULT_UNIVERSE_POLICY_BITS);
+
+/// Installs the process-wide [`UniverseSelectionPolicy`] consumed by the daily
+/// expiry-scope audit task (Wave 53 Quote 73). Defaults to all-on Wave 52 scope.
+pub fn set_installed_universe_policy(policy: UniverseSelectionPolicy) {
+    INSTALLED_UNIVERSE_POLICY.store(encode_universe_policy(policy), Ordering::Release);
+}
+
+/// Returns the currently installed [`UniverseSelectionPolicy`]. O(1).
+#[must_use]
+pub fn installed_universe_policy() -> UniverseSelectionPolicy {
+    #[cfg(test)]
+    if let Some(bits) = wave47_rt3_tests::TEST_UNIVERSE_POLICY_OVERRIDE.with(std::cell::Cell::get) {
+        return decode_universe_policy(bits);
+    }
+    decode_universe_policy(INSTALLED_UNIVERSE_POLICY.load(Ordering::Acquire))
+}
 
 /// IST seconds-of-day of the daily check: 15:55:00, ten minutes after the
 /// persist window closes, so the session's last 1-minute candles are sealed
@@ -497,6 +574,61 @@ fn authorized_future_segment(row: &ContractRow) -> Option<ExchangeSegment> {
     future_segment(class, &row.x, &row.u)
 }
 
+fn policy_admits_option(
+    row: &ContractRow,
+    segment: ExchangeSegment,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    match (option_class_of(row), segment) {
+        (Some(InstrumentClass::IndexOption), ExchangeSegment::NseFno) => {
+            FULL_CHAIN_INDEX_UNDERLYINGS.contains(&row.u.trim()) || policy.is_default()
+        }
+        (Some(InstrumentClass::IndexOption), ExchangeSegment::BseFno) => {
+            policy.subscribe_sensex_options
+        }
+        (Some(InstrumentClass::StockOption), ExchangeSegment::NseFno) => {
+            policy.subscribe_stock_options
+        }
+        (Some(InstrumentClass::CommodityOption), ExchangeSegment::McxComm) => policy.subscribe_mcx,
+        _ => false,
+    }
+}
+
+fn policy_admits_future(
+    row: &ContractRow,
+    segment: ExchangeSegment,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    match (future_class_of(row), segment) {
+        (Some(InstrumentClass::IndexFuture), ExchangeSegment::NseFno) => {
+            FULL_CHAIN_INDEX_UNDERLYINGS.contains(&row.u.trim())
+                || policy.subscribe_other_index_futures
+        }
+        (Some(InstrumentClass::IndexFuture), ExchangeSegment::BseFno) => {
+            policy.subscribe_other_index_futures
+        }
+        (Some(InstrumentClass::StockFuture), ExchangeSegment::NseFno) => {
+            policy.subscribe_stock_futures
+        }
+        (Some(InstrumentClass::CommodityFuture), ExchangeSegment::McxComm) => policy.subscribe_mcx,
+        _ => false,
+    }
+}
+
+fn authorized_option_segment_with_policy(
+    row: &ContractRow,
+    policy: UniverseSelectionPolicy,
+) -> Option<ExchangeSegment> {
+    authorized_option_segment(row).filter(|&seg| policy_admits_option(row, seg, policy))
+}
+
+fn authorized_future_segment_with_policy(
+    row: &ContractRow,
+    policy: UniverseSelectionPolicy,
+) -> Option<ExchangeSegment> {
+    authorized_future_segment(row).filter(|&seg| policy_admits_future(row, seg, policy))
+}
+
 /// One bucket of the selector: `(segment, index option?, trimmed underlying)`.
 /// Underlying symbols are trimmed consistently across bucket keys, lookups,
 /// contract comparisons, and selector-class checks so trailing whitespace from
@@ -555,6 +687,17 @@ pub struct ExpiryIndex<'a> {
     /// Colliding with a live authorized contract on the same key marks
     /// `futures_ambiguous` / `ambiguous`.
     pub(crate) live_unauthorized_futures: HashSet<ContractKey>,
+    /// All active real option expiries (`>= today_ymd`, `>= 4` legs) per bucket,
+    /// sorted ascending, populated only for `FULL_CHAIN_INDEX_UNDERLYINGS` on
+    /// `NSE_FNO` when `policy.index_options_all_expiries` is true (Wave 53).
+    pub(crate) admitted_option_expiries: HashMap<ExpiryBucket<'a>, Vec<u32>>,
+    /// `(segment, trimmed underlying)` → sorted admitted option expiries for
+    /// unlisted stored names under `index_options_all_expiries`; `None` when a
+    /// stock bucket shares the same name and disagrees.
+    pub(crate) admitted_option_expiries_by_name:
+        HashMap<(ExchangeSegment, &'a str), Option<Vec<u32>>>,
+    /// Selection policy used to build this index.
+    pub(crate) policy: UniverseSelectionPolicy,
 }
 
 impl<'a> ExpiryIndex<'a> {
@@ -577,6 +720,44 @@ impl<'a> ExpiryIndex<'a> {
             .get(&(segment, underlying.trim()))
             .copied()
             .flatten()
+    }
+
+    /// Whether `row.e` is admitted for `row`'s option bucket (`None` when the
+    /// bucket has no real chain or is paused; `Some(true)` when admitted under
+    /// nearest-expiry or `index_options_all_expiries`; `Some(false)` when off-expiry).
+    #[must_use]
+    pub fn is_admitted_option_expiry(
+        &self,
+        row: &ContractRow,
+        segment: ExchangeSegment,
+    ) -> Option<bool> {
+        let bucket = (segment, is_index_option_row(row), row.u.trim());
+        if let Some(dates) = self.admitted_option_expiries.get(&bucket) {
+            return Some(dates.binary_search(&row.e).is_ok());
+        }
+        self.nearest.get(&bucket).map(|&nearest| nearest == row.e)
+    }
+
+    /// Whether `expiry` is admitted for an unlisted stored option name on
+    /// `(segment, underlying)` (`None` when unknown or ambiguous across buckets).
+    #[must_use]
+    pub fn is_admitted_option_expiry_by_name(
+        &self,
+        segment: ExchangeSegment,
+        underlying: &str,
+        expiry: u32,
+    ) -> Option<bool> {
+        let trimmed = underlying.trim();
+        if let Some(entry) = self
+            .admitted_option_expiries_by_name
+            .get(&(segment, trimmed))
+        {
+            return entry
+                .as_ref()
+                .map(|dates| dates.binary_search(&expiry).is_ok());
+        }
+        self.current_expiry_by_name(segment, trimmed)
+            .map(|nearest| nearest == expiry)
     }
 
     /// Resolves `(security_id, segment)` to its unambiguous contract row
@@ -677,11 +858,30 @@ fn counts_as_a_future(row: &ContractRow, today_ymd: u32) -> bool {
     row.i != 0 && row.e != 0 && row.e >= today_ymd && authorized_future_segment(row).is_some()
 }
 
+fn counts_as_a_future_with_policy(
+    row: &ContractRow,
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    row.i != 0
+        && row.e != 0
+        && row.e >= today_ymd
+        && authorized_future_segment_with_policy(row, policy).is_some()
+}
+
 /// Whether `row` is an admissible live authorized option leg on `today_ymd`:
 /// passes [`counts_as_a_leg`] AND resolves to an authorized option segment
 /// (`NSE_FNO`, BSE `SENSEX` `OPTIDX` -> `BSE_FNO`, or MCX major 10 `OPTFUT`).
 fn counts_as_an_authorized_leg(row: &ContractRow, today_ymd: u32) -> bool {
     counts_as_a_leg(row, today_ymd) && authorized_option_segment(row).is_some()
+}
+
+fn counts_as_an_authorized_leg_with_policy(
+    row: &ContractRow,
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    counts_as_a_leg(row, today_ymd) && authorized_option_segment_with_policy(row, policy).is_some()
 }
 
 /// Whether `row` takes over from `held` as the one row kept for their shared
@@ -694,11 +894,32 @@ fn replaces_held_row(held: &ContractRow, row: &ContractRow, today_ymd: u32) -> b
     !counts_as_an_authorized_leg(held, today_ymd) && counts_as_an_authorized_leg(row, today_ymd)
 }
 
+fn replaces_held_row_with_policy(
+    held: &ContractRow,
+    row: &ContractRow,
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    !counts_as_an_authorized_leg_with_policy(held, today_ymd, policy)
+        && counts_as_an_authorized_leg_with_policy(row, today_ymd, policy)
+}
+
 /// Whether authorized future `row` replaces `held` for their shared composite
 /// key: an admissible live future strictly beats an expired/unusable twin, and
 /// a non-zero expiry beats `e == 0`; otherwise the first row stays. Pure, O(1).
 fn replaces_held_future(held: &ContractRow, row: &ContractRow, today_ymd: u32) -> bool {
     (!counts_as_a_future(held, today_ymd) && counts_as_a_future(row, today_ymd))
+        || (held.e == 0 && row.e != 0)
+}
+
+fn replaces_held_future_with_policy(
+    held: &ContractRow,
+    row: &ContractRow,
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> bool {
+    (!counts_as_a_future_with_policy(held, today_ymd, policy)
+        && counts_as_a_future_with_policy(row, today_ymd, policy))
         || (held.e == 0 && row.e != 0)
 }
 
@@ -884,9 +1105,40 @@ pub fn build_expiry_index<'a>(
     today_ymd: u32,
     only: Option<&HashSet<ContractKey>>,
 ) -> ExpiryIndex<'a> {
+    build_expiry_index_inner(
+        contracts,
+        today_ymd,
+        only,
+        UniverseSelectionPolicy::default(),
+    )
+}
+
+/// [`build_expiry_index`] parameterized by [`UniverseSelectionPolicy`]
+/// (Wave 53 Quote 73): refuses paused option/future tiers fail-closed and,
+/// when `policy.index_options_all_expiries` is true, admits every active real
+/// expiry (`>= today_ymd`, `>= 4` unique legs) for `FULL_CHAIN_INDEX_UNDERLYINGS`
+/// on `NSE_FNO`. Cold, O(rows).
+#[must_use]
+pub fn build_expiry_index_with_policy<'a>(
+    contracts: &'a [ContractRow],
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> ExpiryIndex<'a> {
+    build_expiry_index_inner(contracts, today_ymd, None, policy)
+}
+
+fn build_expiry_index_inner<'a>(
+    contracts: &'a [ContractRow],
+    today_ymd: u32,
+    only: Option<&HashSet<ContractKey>>,
+    policy: UniverseSelectionPolicy,
+) -> ExpiryIndex<'a> {
     let mut legs: HashMap<(ExpiryBucket<'a>, u32), usize> = HashMap::new();
     let mut seen_bucket_keys: HashSet<(ExpiryBucket<'a>, u64)> = HashSet::new();
-    let mut index = ExpiryIndex::default();
+    let mut index = ExpiryIndex {
+        policy,
+        ..ExpiryIndex::default()
+    };
     for row in contracts {
         if !is_option_row(row) {
             continue;
@@ -899,8 +1151,10 @@ pub fn build_expiry_index<'a>(
         // i.e. BSE SENSEX `OPTIDX`) may enter `nearest` / `nearest_by_name`,
         // so unauthorized commodities and unauthorized BSE options (`BANKEX`,
         // `SENSEX50`, BSE `OPTSTK`) fail closed in BOTH Layer 1 and Layer 2.
-        if matches!(segment, ExchangeSegment::McxComm | ExchangeSegment::BseFno)
-            && authorized_option_segment(row).is_none()
+        // Paused tiers (Quote 73) also fail closed here.
+        if (matches!(segment, ExchangeSegment::McxComm | ExchangeSegment::BseFno)
+            && authorized_option_segment(row).is_none())
+            || !policy_admits_option(row, segment, policy)
         {
             continue;
         }
@@ -924,16 +1178,32 @@ pub fn build_expiry_index<'a>(
                     }
                 })
                 .or_insert(expiry);
+            if policy.index_options_all_expiries
+                && bucket.0 == ExchangeSegment::NseFno
+                && bucket.1
+                && FULL_CHAIN_INDEX_UNDERLYINGS.contains(&bucket.2)
+            {
+                index
+                    .admitted_option_expiries
+                    .entry(bucket)
+                    .or_default()
+                    .push(expiry);
+            }
         }
+    }
+    for dates in index.admitted_option_expiries.values_mut() {
+        dates.sort_unstable();
+        dates.dedup();
     }
     index.thin_expiries_skipped = legs
         .iter()
         .filter(|&(&(bucket, expiry), &n)| {
             n < MIN_LEGS_FOR_A_REAL_EXPIRY
-                && index
-                    .nearest
-                    .get(&bucket)
-                    .is_some_and(|&nearest| expiry < nearest)
+                && (index.admitted_option_expiries.contains_key(&bucket)
+                    || index
+                        .nearest
+                        .get(&bucket)
+                        .is_some_and(|&nearest| expiry < nearest))
         })
         .count();
     for (&(segment, _, underlying), &expiry) in &index.nearest {
@@ -946,6 +1216,16 @@ pub fn build_expiry_index<'a>(
                 }
             })
             .or_insert(Some(expiry));
+    }
+    for (&(segment, _, underlying), dates) in &index.admitted_option_expiries {
+        let entry = if index.nearest.contains_key(&(segment, false, underlying)) {
+            None
+        } else {
+            Some(dates.clone())
+        };
+        index
+            .admitted_option_expiries_by_name
+            .insert((segment, underlying.trim()), entry);
     }
     for row in contracts {
         if !is_option_row(row) || row.i == 0 {
@@ -968,14 +1248,14 @@ pub fn build_expiry_index<'a>(
                 // unauthorized ones, and any ambiguity recorded among those
                 // goes with them. The same rule `preferred_option_rows` applies
                 // for every per-id table.
-                if replaces_held_row(held, row, today_ymd) {
+                if replaces_held_row_with_policy(held, row, today_ymd, policy) {
                     slot.insert(row);
                     index.ambiguous.remove(&key);
                     continue;
                 }
                 match (
-                    counts_as_an_authorized_leg(held, today_ymd),
-                    counts_as_an_authorized_leg(row, today_ymd),
+                    counts_as_an_authorized_leg_with_policy(held, today_ymd, policy),
+                    counts_as_an_authorized_leg_with_policy(row, today_ymd, policy),
                 ) {
                     // An unusable or unauthorized duplicate (expired, no leg,
                     // no strike, no underlying, or unauthorized BSE/MCX option)
@@ -998,22 +1278,23 @@ pub fn build_expiry_index<'a>(
             }
         }
     }
-    index_futures(contracts, today_ymd, only, &mut index);
-    reconcile_option_future_keys(today_ymd, &mut index);
+    index_futures(contracts, today_ymd, only, policy, &mut index);
+    reconcile_option_future_keys(today_ymd, policy, &mut index);
     index
 }
 
-/// Indexes authorized futures (`authorized_future_segment` returns `Some(seg)`,
+/// Indexes authorized futures (`authorized_future_segment_with_policy` returns `Some(seg)`,
 /// `i != 0`, including expired and `e == 0` rows) using a symmetric
 /// live > expired > zero-expiry rule, records every active future underlying
 /// `(seg, trimmed underlying)` and its earliest
 /// [`MAX_EXPIRIES_PER_FUTURE_UNDERLYING`] (6) distinct active expiries, and
-/// records unauthorized file-listed future keys in `unauthorized_futures` /
+/// records unauthorized/paused file-listed future keys in `unauthorized_futures` /
 /// `live_unauthorized_futures`.
 fn index_futures<'a>(
     contracts: &'a [ContractRow],
     today_ymd: u32,
     only: Option<&HashSet<ContractKey>>,
+    policy: UniverseSelectionPolicy,
     index: &mut ExpiryIndex<'a>,
 ) {
     for row in contracts {
@@ -1023,7 +1304,7 @@ fn index_futures<'a>(
         let Some(class) = future_class_of(row) else {
             continue;
         };
-        let Some(segment) = authorized_future_segment(row) else {
+        let Some(segment) = authorized_future_segment_with_policy(row, policy) else {
             if let Some(seg) = artifact_derivative_segment(&row.x, &row.c) {
                 let key = (row.i, seg);
                 if only.is_none_or(|keys| keys.contains(&key)) {
@@ -1054,10 +1335,10 @@ fn index_futures<'a>(
             }
             std::collections::hash_map::Entry::Occupied(mut slot) => {
                 let held = *slot.get();
-                if replaces_held_future(held, row, today_ymd) {
+                if replaces_held_future_with_policy(held, row, today_ymd, policy) {
                     slot.insert(row);
                     index.futures_ambiguous.remove(&key);
-                } else if !replaces_held_future(row, held, today_ymd)
+                } else if !replaces_held_future_with_policy(row, held, today_ymd, policy)
                     && differs_as_a_future(held, row)
                 {
                     index.futures_ambiguous.insert(key);
@@ -1078,7 +1359,11 @@ fn index_futures<'a>(
 /// when inserting into `futures_ambiguous` (mirroring `by_key` / `ambiguous`)
 /// so Layer 1 refusal logs retain the `-FUT` sample label while every reader
 /// checks `futures_ambiguous` first (fail-closed).
-fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
+fn reconcile_option_future_keys(
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+    index: &mut ExpiryIndex<'_>,
+) {
     let shared: Vec<ContractKey> = index
         .futures_by_key
         .keys()
@@ -1089,11 +1374,11 @@ fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
         let opt_live = index
             .by_key
             .get(&key)
-            .is_some_and(|r| counts_as_an_authorized_leg(r, today_ymd));
+            .is_some_and(|r| counts_as_an_authorized_leg_with_policy(r, today_ymd, policy));
         let fut_live = index
             .futures_by_key
             .get(&key)
-            .is_some_and(|r| counts_as_a_future(r, today_ymd));
+            .is_some_and(|r| counts_as_a_future_with_policy(r, today_ymd, policy));
         match (opt_live, fut_live) {
             // Live authorized option strictly beats expired/zero-expiry future.
             (true, false) => {
@@ -1116,14 +1401,14 @@ fn reconcile_option_future_keys(today_ymd: u32, index: &mut ExpiryIndex<'_>) {
         if index
             .futures_by_key
             .get(&key)
-            .is_some_and(|r| counts_as_a_future(r, today_ymd))
+            .is_some_and(|r| counts_as_a_future_with_policy(r, today_ymd, policy))
         {
             index.futures_ambiguous.insert(key);
         }
         if index
             .by_key
             .get(&key)
-            .is_some_and(|r| counts_as_an_authorized_leg(r, today_ymd))
+            .is_some_and(|r| counts_as_an_authorized_leg_with_policy(r, today_ymd, policy))
         {
             index.ambiguous.insert(key);
         }
@@ -1190,11 +1475,28 @@ pub fn check_selected_expiries(
     contracts: &[ContractRow],
     today_ymd: u32,
 ) -> SubscribeScopeReport {
+    check_selected_expiries_with_policy(
+        selected,
+        contracts,
+        today_ymd,
+        UniverseSelectionPolicy::default(),
+    )
+}
+
+/// [`check_selected_expiries`] parameterized by [`UniverseSelectionPolicy`]
+/// (Wave 53 Quote 73). Pure, O(rows + selected).
+#[must_use]
+pub fn check_selected_expiries_with_policy(
+    selected: &[SubscribeInstrument],
+    contracts: &[ContractRow],
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> SubscribeScopeReport {
     let keys: HashSet<ContractKey> = selected
         .iter()
         .map(|i| (i.security_id, i.segment))
         .collect();
-    let index = build_expiry_index(contracts, today_ymd, Some(&keys));
+    let index = build_expiry_index_inner(contracts, today_ymd, Some(&keys), policy);
     let mut report = SubscribeScopeReport::default();
     // A contract selected twice (same composite key, I-P1-11) is judged
     // once: counted once, refused once. The selector never repeats a key,
@@ -1212,7 +1514,7 @@ pub fn check_selected_expiries(
             report.unknown += 1;
             (true, option_row.or(future_row))
         } else if let Some(r) = option_row {
-            let refuse = if authorized_option_segment(r).is_none() {
+            let refuse = if authorized_option_segment_with_policy(r, policy).is_none() {
                 report.unknown += 1;
                 true
             } else if r.e < today_ymd {
@@ -1220,14 +1522,14 @@ pub fn check_selected_expiries(
                 report.expired += 1;
                 true
             } else {
-                match index.current_expiry_of(r, instrument.segment) {
+                match index.is_admitted_option_expiry(r, instrument.segment) {
                     None => {
                         report.unknown += 1;
                         true
                     }
-                    Some(nearest) => {
+                    Some(admitted) => {
                         report.checked += 1;
-                        let off = nearest != r.e;
+                        let off = !admitted;
                         if off {
                             report.off_expiry += 1;
                         }
@@ -1329,10 +1631,11 @@ fn admitted_future_expiries(
 /// Tier 4 MCX commodity options (`OPTFUT` MCX major 10). A key with no
 /// admissible derivative row is absent: the selector counted it under no class.
 /// Two passes, O(rows), cold.
-fn selector_classes(
+fn selector_classes_with_policy(
     keys: &HashSet<ContractKey>,
     contracts: &[ContractRow],
     today_ymd: u32,
+    policy: UniverseSelectionPolicy,
 ) -> HashMap<ContractKey, SelectorClass> {
     let index_underlying = |row: &ContractRow, segment: ExchangeSegment| {
         let trimmed = row.u.trim();
@@ -1359,6 +1662,7 @@ fn selector_classes(
         if admitted(row)
             && is_index_option_row(row)
             && let Some(segment) = authorized_option_segment(row)
+            && policy_admits_option(row, segment, policy)
             && let Some(at) = index_underlying(row, segment)
             && seen_index_keys.insert((at, row.i, segment))
         {
@@ -1374,11 +1678,16 @@ fn selector_classes(
             *slot = Some(slot.map_or(expiry, |held| held.min(expiry)));
         }
     }
-    // Highest rank wins, so the answer does not depend on the row order:
+    // Highest rank wins, so the answer does not depend on the row order.
+    // Policy-admitted rows outrank paused rows (+8) so a reused security_id
+    // shared with a paused tier decrements the active tier the selector chose,
+    // while a paused-only refused contract still decrements its own class:
     // 6 admissible index future (Tier 0), 5 admissible stock future (Tier 1),
-    // 4 admissible MCX commodity future (Tier 1), 3 index-option pass (Tier 2),
-    // 2 admissible stock option (Tier 3), 1 any other admissible index option,
-    // 0 admissible MCX commodity option (Tier 4).
+    // 4 admissible MCX commodity future (Tier 1), 3 index-option pass (Tier 2,
+    // including all active real expiries of FULL_CHAIN_INDEX_UNDERLYINGS when
+    // `policy.index_options_all_expiries`), 2 admissible stock option (Tier 3),
+    // 1 any other admissible index option, 0 admissible MCX commodity option (Tier 4).
+    const ADMITTED_RANK_OFFSET: u8 = 8;
     let mut ranks: HashMap<ContractKey, u8> = HashMap::with_capacity(keys.len());
     for row in contracts {
         if counts_as_a_future(row, today_ymd)
@@ -1390,7 +1699,7 @@ fn selector_classes(
                 .is_some_and(|dates| dates.binary_search(&row.e).is_ok());
             let key = (row.i, segment);
             if expiry_admitted && keys.contains(&key) {
-                let rank = match class {
+                let base_rank = match class {
                     InstrumentClass::IndexFuture => 6,
                     InstrumentClass::StockFuture => 5,
                     InstrumentClass::CommodityFuture => 4,
@@ -1400,6 +1709,11 @@ fn selector_classes(
                     | InstrumentClass::StockOption
                     | InstrumentClass::CommodityOption
                     | InstrumentClass::Other => continue,
+                };
+                let rank = if policy_admits_future(row, segment, policy) {
+                    base_rank + ADMITTED_RANK_OFFSET
+                } else {
+                    base_rank
                 };
                 let held = ranks.entry(key).or_insert(rank);
                 *held = (*held).max(rank);
@@ -1416,18 +1730,26 @@ fn selector_classes(
         if !keys.contains(&key) {
             continue;
         }
-        let rank = match option_class_of(row) {
+        let policy_ok = policy_admits_option(row, segment, policy);
+        let base_rank = match option_class_of(row) {
             Some(InstrumentClass::StockOption) => 2,
             Some(InstrumentClass::CommodityOption) => 0,
             Some(InstrumentClass::IndexOption) => {
-                if index_underlying(row, segment)
-                    .and_then(|at| nearest.get(at).copied().flatten())
-                    .is_some_and(|expiry| expiry == row.e)
-                {
-                    3
-                } else {
-                    1
-                }
+                let tier2 = index_underlying(row, segment).is_some_and(|at| {
+                    if policy.index_options_all_expiries && at < FULL_CHAIN_INDEX_UNDERLYINGS.len()
+                    {
+                        legs.get(&(at, row.e))
+                            .copied()
+                            .is_some_and(|n| n >= MIN_LEGS_FOR_A_REAL_EXPIRY)
+                    } else {
+                        nearest
+                            .get(at)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|expiry| expiry == row.e)
+                    }
+                });
+                if tier2 { 3 } else { 1 }
             }
             Some(
                 InstrumentClass::Index
@@ -1439,13 +1761,18 @@ fn selector_classes(
             )
             | None => continue,
         };
+        let rank = if policy_ok {
+            base_rank + ADMITTED_RANK_OFFSET
+        } else {
+            base_rank
+        };
         let held = ranks.entry(key).or_insert(rank);
         *held = (*held).max(rank);
     }
     ranks
         .into_iter()
         .map(|(key, rank)| {
-            let class = match rank {
+            let class = match rank % ADMITTED_RANK_OFFSET {
                 6 => SelectorClass::IndexFuture,
                 5 => SelectorClass::StockFuture,
                 4 => SelectorClass::CommodityFuture,
@@ -1468,7 +1795,25 @@ pub fn enforce_subscribe_expiry_scope(
     contracts: &[ContractRow],
     today_ymd: u32,
 ) -> SubscribeScopeReport {
-    let report = check_selected_expiries(&selection.instruments, contracts, today_ymd);
+    enforce_subscribe_expiry_scope_with_policy(
+        selection,
+        contracts,
+        today_ymd,
+        UniverseSelectionPolicy::default(),
+    )
+}
+
+/// [`enforce_subscribe_expiry_scope`] parameterized by [`UniverseSelectionPolicy`]
+/// (Wave 53 Quote 73). Pure apart from the mutation of `selection`.
+#[must_use]
+pub fn enforce_subscribe_expiry_scope_with_policy(
+    selection: &mut ContractSelection,
+    contracts: &[ContractRow],
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
+) -> SubscribeScopeReport {
+    let report =
+        check_selected_expiries_with_policy(&selection.instruments, contracts, today_ymd, policy);
     if report.refused.is_empty() {
         return report;
     }
@@ -1477,7 +1822,7 @@ pub fn enforce_subscribe_expiry_scope(
         .iter()
         .map(|i| (i.security_id, i.segment))
         .collect();
-    let classes = selector_classes(&refused, contracts, today_ymd);
+    let classes = selector_classes_with_policy(&refused, contracts, today_ymd, policy);
     for key in &refused {
         match classes.get(key) {
             Some(SelectorClass::IndexFuture) => {
@@ -1506,6 +1851,9 @@ pub fn enforce_subscribe_expiry_scope(
         .retain(|i| !refused.contains(&(i.security_id, i.segment)));
     selection
         .backup_rank
+        .retain(|i| !refused.contains(&(i.security_id, i.segment)));
+    selection
+        .far_expiry_option_keys
         .retain(|i| !refused.contains(&(i.security_id, i.segment)));
     selection.refused_off_expiry = selection
         .refused_off_expiry
@@ -1842,9 +2190,9 @@ fn name_severity(
             if expiry < today_ymd {
                 return 3;
             }
-            match index.current_expiry_by_name(segment, underlying) {
-                Some(nearest) if nearest != expiry => 2,
-                Some(_) => 0,
+            match index.is_admitted_option_expiry_by_name(segment, underlying, expiry) {
+                Some(false) => 2,
+                Some(true) => 0,
                 None => 1,
             }
         }
@@ -1862,9 +2210,9 @@ fn name_severity(
     }
 }
 
-fn judge_option_expiry(
+fn judge_option_admitted(
     expiry: u32,
-    nearest: Option<u32>,
+    admitted: Option<bool>,
     today_ymd: u32,
     counts: &mut ExpiryScopeCounts,
 ) -> bool {
@@ -1873,14 +2221,14 @@ fn judge_option_expiry(
         counts.expired += 1;
         true
     } else {
-        match nearest {
+        match admitted {
             None => {
                 counts.unknown_underlying += 1;
                 false
             }
-            Some(nearest) => {
+            Some(is_admitted) => {
                 counts.contracts_checked += 1;
-                let off = nearest != expiry;
+                let off = !is_admitted;
                 if off {
                     counts.off_expiry += 1;
                 }
@@ -1900,6 +2248,18 @@ pub fn classify_candle_contracts(
     rows: &[CandleContractRow],
     index: &ExpiryIndex<'_>,
     today_ymd: u32,
+) -> (ExpiryScopeCounts, Option<String>) {
+    classify_candle_contracts_with_policy(rows, index, today_ymd, index.policy)
+}
+
+/// [`classify_candle_contracts`] parameterized by [`UniverseSelectionPolicy`]
+/// (Wave 53 Quote 73). Pure, O(rows).
+#[must_use]
+pub fn classify_candle_contracts_with_policy(
+    rows: &[CandleContractRow],
+    index: &ExpiryIndex<'_>,
+    today_ymd: u32,
+    policy: UniverseSelectionPolicy,
 ) -> (ExpiryScopeCounts, Option<String>) {
     let mut counts = ExpiryScopeCounts {
         rows_read: rows.len(),
@@ -1968,16 +2328,18 @@ pub fn classify_candle_contracts(
             });
         // A file-listed unauthorized future (`BSE BANKEX`, `BSE FUTSTK`,
         // `*NSETEST*`, unauthorized MCX `CARDAMOM`/`GOLDMINI`, blank/control
-        // underlying) must fail closed unless the key resolved to an
-        // unambiguous live authorized contract; otherwise a forged/mismatched
+        // underlying, or paused tier) must fail closed unless the key resolved
+        // to an unambiguous live authorized contract; otherwise a forged/mismatched
         // `-FUT` label carrying an active underlying would fall through to the
         // unlisted-name path and read Clean.
         let resolved_live_authorized = match artifact {
             Some(ArtifactRow::Option(row)) => {
-                authorized_option_segment(row).is_some() && counts_as_a_leg(row, today_ymd)
+                authorized_option_segment_with_policy(row, policy).is_some()
+                    && counts_as_a_leg(row, today_ymd)
             }
             Some(ArtifactRow::Future(row)) => {
-                counts_as_a_future(row, today_ymd) && index.is_admitted_future_expiry(row, key.1)
+                counts_as_a_future_with_policy(row, today_ymd, policy)
+                    && index.is_admitted_future_expiry(row, key.1)
             }
             None => false,
         };
@@ -1997,12 +2359,9 @@ pub fn classify_candle_contracts(
                 if state.conflicting || parsed.is_some_and(|p| p != truth) {
                     counts.label_mismatch += 1;
                 }
-                judge_option_expiry(
-                    row.e,
-                    index.current_expiry_of(row, key.1),
-                    today_ymd,
-                    &mut counts,
-                )
+                let admitted = authorized_option_segment_with_policy(row, policy)
+                    .and_then(|seg| index.is_admitted_option_expiry(row, seg));
+                judge_option_admitted(row.e, admitted, today_ymd, &mut counts)
             }
             (Some(ArtifactRow::Future(row)), parsed) => {
                 let truth = ParsedStoredName::Future(row.u.trim(), row.e);
@@ -2025,9 +2384,9 @@ pub fn classify_candle_contracts(
                 if state.conflicting {
                     counts.label_mismatch += 1;
                 }
-                judge_option_expiry(
+                judge_option_admitted(
                     expiry,
-                    index.current_expiry_by_name(key.1, underlying),
+                    index.is_admitted_option_expiry_by_name(key.1, underlying, expiry),
                     today_ymd,
                     &mut counts,
                 )
@@ -2453,11 +2812,13 @@ async fn run_one_check_for_pass(
     let clock = crate::contract_clock_check::check_closing_times(questdb, day, contracts).await;
     let read_error = rows.as_ref().err().cloned();
     let artifact_error = artifact.as_ref().err().cloned();
+    let policy = installed_universe_policy();
     let (inputs, sample) = match (artifact, rows) {
         (Ok(contracts), Ok(rows)) => tokio::task::spawn_blocking(move || {
             let truncated = rows.len() > EXPIRY_SCOPE_MAX_ROWS;
-            let index = build_expiry_index(&contracts, today_ymd, None);
-            let (counts, sample) = classify_candle_contracts(&rows, &index, today_ymd);
+            let index = build_expiry_index_with_policy(&contracts, today_ymd, policy);
+            let (counts, sample) =
+                classify_candle_contracts_with_policy(&rows, &index, today_ymd, policy);
             (
                 ExpiryScopeInputs {
                     artifact_read: true,
@@ -2623,7 +2984,8 @@ async fn persist(questdb: &QuestDbConfig, row: &ExpiryScopeRow) {
 /// Pure, O(1).
 #[must_use]
 pub fn should_run_post_mcx_expiry_scope_check(calendar: &TradingCalendar, day: NaiveDate) -> bool {
-    calendar.is_trading_day(day)
+    tickvault_common::market_hours::mcx_subscription_enabled()
+        && calendar.is_trading_day(day)
         && !calendar.is_muhurat_trading_day(day)
         && !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
 }
@@ -2694,6 +3056,11 @@ mod tests;
 #[cfg(test)]
 mod wave47_rt3_tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static TEST_UNIVERSE_POLICY_OVERRIDE: std::cell::Cell<Option<u8>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn mcx_fut(id: u64, underlying: &str, expiry: u32) -> ContractRow {
         ContractRow {
@@ -2887,5 +3254,210 @@ mod wave47_rt3_tests {
         assert!(!should_run_post_mcx_expiry_scope_check(&cal, budget_sun));
         assert!(!should_run_post_mcx_expiry_scope_check(&cal, holiday_mon));
         assert!(!should_run_post_mcx_expiry_scope_check(&cal, muhurat_thu));
+    }
+
+    #[test]
+    fn test_wave53_policy_expiries_and_installed_universe_policy_roundtrip() {
+        struct RestoreOverride;
+        impl Drop for RestoreOverride {
+            fn drop(&mut self) {
+                TEST_UNIVERSE_POLICY_OVERRIDE.with(|c| c.set(None));
+            }
+        }
+        let _restore = RestoreOverride;
+        // Exercise global setter safely with default so parallel tests never observe Quote 73.
+        set_installed_universe_policy(UniverseSelectionPolicy::default());
+        assert_eq!(
+            installed_universe_policy(),
+            UniverseSelectionPolicy::default()
+        );
+        let quote73 = UniverseSelectionPolicy {
+            subscribe_nse_equities: false,
+            subscribe_other_index_futures: false,
+            subscribe_stock_futures: false,
+            subscribe_stock_options: false,
+            subscribe_sensex_options: false,
+            subscribe_mcx: false,
+            index_options_all_expiries: true,
+        };
+        TEST_UNIVERSE_POLICY_OVERRIDE.with(|c| c.set(Some(encode_universe_policy(quote73))));
+        assert_eq!(installed_universe_policy(), quote73);
+        TEST_UNIVERSE_POLICY_OVERRIDE.with(|c| c.set(None));
+        assert_eq!(
+            installed_universe_policy(),
+            UniverseSelectionPolicy::default()
+        );
+
+        let today = 20_261_230_u32;
+        let near = 20_270_107_u32;
+        let far = 20_270_624_u32;
+        let mk_opt = |id: u64, x: &str, c: &str, u: &str, e: u32, s: i64, l: &str| ContractRow {
+            i: id,
+            x: x.to_owned(),
+            c: c.to_owned(),
+            e,
+            s,
+            l: l.to_owned(),
+            u: u.to_owned(),
+            z: 25,
+        };
+        let mut contracts = Vec::new();
+        for (idx, exp) in [near, far].into_iter().enumerate() {
+            let base = 50_000 + (idx as u64) * 100;
+            for (k, (strike, leg)) in [
+                (2_400_000, "CE"),
+                (2_400_000, "PE"),
+                (2_410_000, "CE"),
+                (2_410_000, "PE"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                contracts.push(mk_opt(
+                    base + k as u64,
+                    "NSE",
+                    "OPTIDX",
+                    "NIFTY",
+                    exp,
+                    strike,
+                    leg,
+                ));
+            }
+        }
+        // Paused RELIANCE stock option (4 legs).
+        for (k, (strike, leg)) in [
+            (150_000, "CE"),
+            (150_000, "PE"),
+            (155_000, "CE"),
+            (155_000, "PE"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            contracts.push(mk_opt(
+                60_000 + k as u64,
+                "NSE",
+                "OPTSTK",
+                "RELIANCE",
+                near,
+                strike,
+                leg,
+            ));
+        }
+
+        let idx = build_expiry_index_with_policy(&contracts, today, quote73);
+        assert_eq!(
+            idx.is_admitted_option_expiry(&contracts[0], ExchangeSegment::NseFno),
+            Some(true)
+        );
+        assert_eq!(
+            idx.is_admitted_option_expiry(&contracts[4], ExchangeSegment::NseFno),
+            Some(true)
+        );
+        assert_eq!(
+            idx.is_admitted_option_expiry(&contracts[8], ExchangeSegment::NseFno),
+            None
+        );
+        assert_eq!(
+            idx.is_admitted_option_expiry_by_name(ExchangeSegment::NseFno, "NIFTY", far),
+            Some(true)
+        );
+        assert_eq!(
+            idx.is_admitted_option_expiry_by_name(ExchangeSegment::NseFno, "RELIANCE", near),
+            None
+        );
+
+        let near_inst = SubscribeInstrument {
+            security_id: 50_000,
+            segment: ExchangeSegment::NseFno,
+        };
+        let far_inst = SubscribeInstrument {
+            security_id: 50_100,
+            segment: ExchangeSegment::NseFno,
+        };
+        let paused_inst = SubscribeInstrument {
+            security_id: 60_000,
+            segment: ExchangeSegment::NseFno,
+        };
+        let rpt = check_selected_expiries_with_policy(
+            &[near_inst, far_inst, paused_inst],
+            &contracts,
+            today,
+            quote73,
+        );
+        assert_eq!(rpt.checked, 2);
+        assert_eq!(rpt.unknown, 1);
+        assert_eq!(rpt.refused, vec![paused_inst]);
+
+        let mut sel = ContractSelection {
+            instruments: vec![near_inst, far_inst, paused_inst],
+            index_options: 2,
+            stock_options: 1,
+            far_expiry_option_keys: vec![far_inst],
+            ..ContractSelection::default()
+        };
+        let enf = enforce_subscribe_expiry_scope_with_policy(&mut sel, &contracts, today, quote73);
+        assert_eq!(enf.refused, vec![paused_inst]);
+        assert_eq!(sel.instruments, vec![near_inst, far_inst]);
+        assert_eq!(sel.stock_options, 0);
+
+        // Non-core NSE OPTIDX (FINNIFTY) is refused under any partial pause policy.
+        let finnifty_opt = mk_opt(61_000, "NSE", "OPTIDX", "FINNIFTY", near, 2_400_000, "CE");
+        let partial_policy = UniverseSelectionPolicy {
+            subscribe_mcx: false,
+            ..UniverseSelectionPolicy::default()
+        };
+        assert!(policy_admits_option(
+            &finnifty_opt,
+            ExchangeSegment::NseFno,
+            UniverseSelectionPolicy::default()
+        ));
+        assert!(!policy_admits_option(
+            &finnifty_opt,
+            ExchangeSegment::NseFno,
+            partial_policy
+        ));
+
+        // Reused security_id shared between a paused FUTSTK and an active NIFTY far-expiry
+        // OPTIDX classifies as IndexOption (not StockFuture) under `selector_classes_with_policy`.
+        let mut reused_contracts = contracts.clone();
+        reused_contracts.push(ContractRow {
+            i: 50_100,
+            x: "NSE".to_owned(),
+            c: "FUTSTK".to_owned(),
+            e: near,
+            s: 0,
+            l: String::new(),
+            u: "RELIANCE".to_owned(),
+            z: 500,
+        });
+        let reused_keys: HashSet<ContractKey> = [(50_100, ExchangeSegment::NseFno)].into();
+        let classes = selector_classes_with_policy(&reused_keys, &reused_contracts, today, quote73);
+        assert_eq!(
+            classes.get(&(50_100, ExchangeSegment::NseFno)),
+            Some(&SelectorClass::IndexOption)
+        );
+
+        let candles = vec![
+            CandleContractRow {
+                security_id: 50_000,
+                segment: "NSE_FNO".to_owned(),
+                contract: Some("NIFTY-07Jan2027-24000-CE".to_owned()),
+            },
+            CandleContractRow {
+                security_id: 50_100,
+                segment: "NSE_FNO".to_owned(),
+                contract: Some("NIFTY-24Jun2027-24000-CE".to_owned()),
+            },
+            CandleContractRow {
+                security_id: 60_000,
+                segment: "NSE_FNO".to_owned(),
+                contract: Some("RELIANCE-07Jan2027-1500-CE".to_owned()),
+            },
+        ];
+        let (counts, _) = classify_candle_contracts_with_policy(&candles, &idx, today, quote73);
+        assert_eq!(counts.contracts_checked, 2);
+        assert_eq!(counts.off_expiry, 0);
+        assert_eq!(counts.unknown_underlying, 1);
     }
 }

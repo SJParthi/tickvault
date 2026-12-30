@@ -1143,6 +1143,13 @@ async fn async_main() -> Result<()> {
     if !tickvault_common::market_hours::set_market_calendar_for_session(trading_calendar.clone()) {
         tracing::warn!("session TradingCalendar already installed — skipping");
     }
+    let universe_policy =
+        tickvault_app::dhan_contract_universe::selection_policy_from_config(&config.dhan_universe);
+    tickvault_common::market_hours::set_mcx_subscription_enabled(universe_policy.subscribe_mcx);
+    tickvault_common::market_hours::set_nse_equities_subscription_enabled(
+        universe_policy.subscribe_nse_equities,
+    );
+    tickvault_app::expiry_scope_check::set_installed_universe_policy(universe_policy);
 
     // Deferred Telegram notifier slot — declared BEFORE the notifier is
     // built; filled with the live `NotificationService` once shared infra
@@ -3837,6 +3844,7 @@ async fn async_main() -> Result<()> {
             tick_storage: config.tick_storage, // ITEM DT: absent section = library encoder
             // Backup copy on another main-feed socket (scope lock 2026-10-02); 0 = off.
             main_feed_backup_top_n: config.dhan_universe.backup_top_n,
+            universe_policy,
             subscribe_reconcile_auto_resubscribe: config
                 .dhan_universe
                 .subscribe_reconcile_auto_resubscribe,

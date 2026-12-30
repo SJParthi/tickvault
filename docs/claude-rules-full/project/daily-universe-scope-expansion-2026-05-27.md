@@ -4312,3 +4312,31 @@ Owner wrote (2026-12-29), verbatim:
 - Shrinking NSE `± 25` stock options or dropping any Tier 0/1/MCX futures before shrinking Tier 4 MCX `OPTFUT` ATM windows via `fit_atm_window`, or failing to hold `unpriced_sensex_opt_reserve` ahead of Tier 4 MCX on cold boot.
 - Deploying during market hours (`08:40–15:52 IST`) or while the daily export runs (`00:01` onward).
 - Any AWS spend, budget ceiling (`>$80`), instance/disk/IOPS/throughput, CloudWatch alarm, metric filter, EMF name, phone page, `dry_run`, `[live_fill] enabled`, or frozen §28 `crates/trading/src/{indicator,strategy}/` change under Quote 72.
+
+#### Quote 73 (2026-12-30) — NON-DESTRUCTIVE TIER PAUSE FLAGS & ALL-EXPIRIES NIFTY/BANKNIFTY OPTIONS + ALL ~121 `IDX_I` SPOTS (Wave 53 PR 1 — preserve EXACTLY)
+
+Owner wrote (2026-12-30), verbatim, typos preserved:
+- **Quote 73A:** `"dude see as of now can ypou subscribe one and only enitrely nifty and banknift alone only now dude all other subscriptiosn and evryhtign put it on hild ro paused dude okay dotn dleete or remove the code dude okay?"`
+- **Quote 73B:** `"but still keep all other indices spots as it is dude okay?"`
+- **Quote 73C:** `"even includign indiz vix gift nifty as well also dude okay?"`
+- **Quote 73D:** `"but we need all teh ocntarcts and all the expirires also ddude okay?"`
+- **Quote 73E:** `"yes approve both PR 1 and PR 2"`
+
+**Scope & Supersession.** Companion to `docs/claude-rules-full/project/websocket-connection-scope-lock.md` §`2026-12-30`. Authorizes **PR 1 (Wave 53)** non-destructive O(1) `[dhan_universe]` tier pause booleans (`subscribe_nse_equities`, `subscribe_other_index_futures`, `subscribe_stock_futures`, `subscribe_stock_options`, `subscribe_sensex_options`, `subscribe_mcx`, `index_options_all_expiries`) so `config/production.toml` pauses non-core tiers (`subscribe_* = false`, `cas_feed_enabled = false`) and widens `NIFTY` + `BANKNIFTY` options to **ALL active expiries & EVERY strike** (`index_options_all_expiries = true`), while `config/base.toml` retains all-on Wave 52 defaults (`subscribe_* = true`, `index_options_all_expiries = false`) and **zero code is deleted**. Infrastructure, EC2 sizing, schedule, and AWS budget updates approved in Quote 73E (`PR 2`) are strictly deferred to **PR 2 (Wave 54)** — PR 1 leaves `aws-budget.md` and `deploy/aws/terraform/` 100% untouched.
+
+| Item | Authorized scope (Wave 53 / Quote 73 PR 1) |
+|---|---|
+| `[dhan_universe]` non-destructive pause flags | `subscribe_nse_equities`, `subscribe_other_index_futures`, `subscribe_stock_futures`, `subscribe_stock_options`, `subscribe_sensex_options`, `subscribe_mcx`, `index_options_all_expiries` (plus `cas_feed_enabled = false` in prod). `config/base.toml` preserves Wave 52 defaults (`subscribe_* = true`, `index_options_all_expiries = false`); `config/production.toml` pauses non-core tiers (`subscribe_* = false`) and enables `index_options_all_expiries = true`. |
+| Active index spots (ALL ~121 `IDX_I`) | Preserves ALL 120 NSE `IDX_I` index spots — explicitly including `NIFTY` (13), `BANKNIFTY` (25), `INDIA VIX` (21), and `GIFT NIFTY` (`GIFTNIFTY_INDEX_SECURITY_ID = 5024`) — plus BSE `SENSEX` spot (51). |
+| Active derivatives (`NIFTY` & `BANKNIFTY` full) | `NIFTY` & `BANKNIFTY` monthly futures (`NSE_FNO`, `FUTIDX`, ~6 contracts) + **ALL active expiries & EVERY strike** of `NIFTY` (18 exp) & `BANKNIFTY` (6 exp) `OPTIDX` (`~5,461` normal / `~6,969` peak contracts across 3 MainFeed sockets, inside the unchanged 5-socket / 25,000 cap). |
+| Zero code deleted & instant rollback | All stock (`NSE_EQ`, `FUTSTK`, `OPTSTK`), BSE `SENSEX` (`FUTIDX`, `OPTIDX`), and MCX (`FUTCOM`, `OPTFUT`, 20 futures + 10 options) code and historical S3/QuestDB data remain 100% intact; flipping flags back to `true` restores full Wave 52 capture cleanly. |
+| PR 1 / PR 2 strict separation | PR 1 (Wave 53) ships config pause flags & universe policy ONLY with zero Terraform, EC2, EBS, schedule, or AWS budget edits; PR 2 (Wave 54) carries the infrastructure/budget changes in its own lockstep PR. |
+| Sacred locks preserved | `MAX_DAILY_UNIVERSE_SIZE = 25_000` (`≤ 5` MainFeed sockets), `depth_sockets_enabled = false`, `[strategy] dry_run = true`, `sandbox_only_until = "2099-12-31"`, `[live_fill] enabled = false`, frozen §28 `crates/trading/src/{indicator,strategy}/`, and zero new CloudWatch alarms, metric filters, EMF metric names, or phone pages. |
+
+##### What violates Quote 73 (REJECT)
+- Deleting or removing any stock, SENSEX, or MCX code or deleting any historical S3 or QuestDB market-data archive under Quote 73.
+- Dropping `INDIA VIX` (21), `GIFT NIFTY` (5024), `SENSEX` spot (51), or any NSE `IDX_I` index spot from the active production universe.
+- Opening a 6th MainFeed WebSocket, exceeding `5 × 5,000 = 25,000` (`MAX_DAILY_UNIVERSE_SIZE`), or enabling `depth_sockets_enabled = true`.
+- Flipping `dry_run = false`, weakening `sandbox_only_until = "2099-12-31"`, flipping `[live_fill] enabled = true`, or touching frozen §28 `crates/trading/src/{indicator,strategy}/`.
+- Mutating Terraform, EC2 instance type, EBS size, schedule, or AWS budget ceilings in PR 1 (deferred strictly to PR 2 / Wave 54).
+- Adding any new CloudWatch alarm, metric filter, EMF metric name, or phone page under Quote 73 PR 1.
