@@ -882,7 +882,7 @@ jobs:
   wal-on-mac:
     name: "Frame log on macOS"
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -890,6 +890,11 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: wal-on-mac
 
       - name: Write, kill, read back, lock, measure free space
         run: cargo test -p tickvault-storage --lib --test chaos_wal_real_sigkill --test chaos_ws_frame_wal_replay -- chaos_ wal_replay_drops wal_director a_lock_file_that degrade_arm probe_disk_free

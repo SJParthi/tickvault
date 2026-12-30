@@ -168,12 +168,17 @@ mod tests {
     /// is already a non-trading day (and the calendar refuses weekend holidays).
     fn calendar(holiday_today: bool) -> TradingCalendar {
         let today = today_ist();
+        let tomorrow = today + chrono::Duration::days(1);
         let mut holidays = Vec::new();
-        if holiday_today && !matches!(today.weekday(), Weekday::Sat | Weekday::Sun) {
-            holidays.push(NseHolidayEntry {
-                date: today.format("%Y-%m-%d").to_string(),
-                name: "Test holiday".to_string(),
-            });
+        if holiday_today {
+            for day in [today, tomorrow] {
+                if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) {
+                    holidays.push(NseHolidayEntry {
+                        date: day.format("%Y-%m-%d").to_string(),
+                        name: "Test holiday".to_string(),
+                    });
+                }
+            }
         }
         let cfg = TradingConfig {
             market_open_time: "09:00:00".to_string(),
@@ -1054,26 +1059,32 @@ mod tests {
         let recorder = CountingRecorder::default();
         let cal = calendar(true);
 
-        let (rows, elapsed, expected) = run_paused(&recorder, || async move {
-            let (tx, mut rx) = mpsc::channel(8);
-            let notifier = NotificationService::disabled();
-            let expected = cal
-                .secs_until_next_market_open(Utc::now().timestamp())
-                .expect("next open within the lookahead");
-            let start = tokio::time::Instant::now();
-            order_update_post_close_sleep(&cal, 11, Some(&notifier), Some(&tx)).await;
-            let elapsed = start.elapsed();
-            let rows = recv_rows(&mut rx, 2).await;
-            assert!(rx.try_recv().is_err(), "exactly two rows");
-            (rows, elapsed, expected)
-        });
+        let (rows, elapsed, expected_before, expected_after) =
+            run_paused(&recorder, || async move {
+                let (tx, mut rx) = mpsc::channel(8);
+                let notifier = NotificationService::disabled();
+                let expected_before = cal
+                    .secs_until_next_market_open(Utc::now().timestamp())
+                    .expect("next open within the lookahead");
+                let start = tokio::time::Instant::now();
+                order_update_post_close_sleep(&cal, 11, Some(&notifier), Some(&tx)).await;
+                let elapsed = start.elapsed();
+                let expected_after = cal
+                    .secs_until_next_market_open(Utc::now().timestamp())
+                    .expect("next open within the lookahead");
+                let rows = recv_rows(&mut rx, 2).await;
+                assert!(rx.try_recv().is_err(), "exactly two rows");
+                (rows, elapsed, expected_before, expected_after)
+            });
 
         assert_eq!(rows[0].event_kind, WsEventKind::SleepEntered);
         assert_eq!(rows[1].event_kind, WsEventKind::SleepResumed);
         let slept = u64::try_from(rows[0].down_secs).expect("non-negative");
+        let lo = expected_after.saturating_sub(2);
+        let hi = expected_before.saturating_add(2);
         assert!(
-            slept.abs_diff(expected) <= 1,
-            "sleeps until the calendar's next open ({slept} vs {expected})"
+            (lo..=hi).contains(&slept),
+            "sleeps until the calendar's next open ({slept} not in [{lo}, {hi}]; before={expected_before}, after={expected_after})"
         );
         assert_eq!(rows[1].down_secs, rows[0].down_secs);
         assert_eq!(rows[0].attempts, 11);

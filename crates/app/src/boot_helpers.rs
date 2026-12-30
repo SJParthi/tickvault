@@ -171,10 +171,16 @@ pub fn should_emit_post_market_alert(calendar: &TradingCalendar, date: NaiveDate
     calendar.is_trading_day(date)
 }
 
-/// Computes the sleep duration until the given market close time (IST).
+/// Pure core of [`compute_market_close_sleep`] evaluated at an explicit IST
+/// wall time `now_ist`, so boundary and midnight-wrap behaviour can be tested
+/// deterministically without depending on the system clock.
 ///
-/// Returns `Duration::ZERO` on parse failure or if already past the close time.
-pub fn compute_market_close_sleep(market_close_time_str: &str) -> std::time::Duration {
+/// Returns `Duration::ZERO` on parse failure or when `now_ist >= close_time`.
+#[must_use]
+fn compute_market_close_sleep_at(
+    market_close_time_str: &str,
+    now_ist: chrono::NaiveTime,
+) -> std::time::Duration {
     let close_time = match chrono::NaiveTime::parse_from_str(market_close_time_str, "%H:%M:%S") {
         Ok(t) => t,
         Err(err) => {
@@ -187,16 +193,21 @@ pub fn compute_market_close_sleep(market_close_time_str: &str) -> std::time::Dur
         }
     };
 
-    let now_ist = chrono::Utc::now().with_timezone(&ist_offset());
-    let now_time = now_ist.time();
-
-    if now_time >= close_time {
+    if now_ist >= close_time {
         return std::time::Duration::ZERO;
     }
 
-    let now_secs = u64::from(now_time.num_seconds_from_midnight());
+    let now_secs = u64::from(now_ist.num_seconds_from_midnight());
     let close_secs = u64::from(close_time.num_seconds_from_midnight());
     std::time::Duration::from_secs(close_secs.saturating_sub(now_secs))
+}
+
+/// Computes the sleep duration until the given market close time (IST).
+///
+/// Returns `Duration::ZERO` on parse failure or if already past the close time.
+pub fn compute_market_close_sleep(market_close_time_str: &str) -> std::time::Duration {
+    let now_ist = chrono::Utc::now().with_timezone(&ist_offset()).time();
+    compute_market_close_sleep_at(market_close_time_str, now_ist)
 }
 
 /// Builds the EnvFilter directive string for the rolling app-log file.
@@ -769,25 +780,61 @@ mod tests {
 
     #[test]
     fn test_compute_market_close_sleep_returns_zero_for_past_time() {
-        let now_ist = chrono::Utc::now().with_timezone(&ist_offset());
-        let now_hour = now_ist.time().hour();
-        if now_hour >= 1 {
-            let d = compute_market_close_sleep("00:00:01");
+        let before_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        let d = compute_market_close_sleep("00:00:01");
+        let after_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        if before_ist.date_naive() == after_ist.date_naive()
+            && before_ist.time().hour() >= 1
+            && after_ist.time().hour() >= 1
+        {
             assert_eq!(d, std::time::Duration::ZERO);
+        } else {
+            assert!(d.as_secs() <= 1);
         }
+        let at_000000 = chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("valid time");
+        let at_000001 = chrono::NaiveTime::from_hms_opt(0, 0, 1).expect("valid time");
+        let at_010000 = chrono::NaiveTime::from_hms_opt(1, 0, 0).expect("valid time");
+        assert_eq!(
+            compute_market_close_sleep_at("00:00:01", at_000000),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("00:00:01", at_000001),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("00:00:01", at_010000),
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]
     fn test_compute_market_close_sleep_uses_ist_not_utc() {
-        let now_ist = chrono::Utc::now().with_timezone(&ist_offset());
-        let now_secs = u64::from(now_ist.time().num_seconds_from_midnight());
-        let close_secs: u64 = 23 * 3600 + 59 * 60 + 59;
+        let before_ist = chrono::Utc::now().with_timezone(&ist_offset());
         let d = compute_market_close_sleep("23:59:59");
-        if now_secs < close_secs {
+        let after_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        let close_secs: u64 = 23 * 3600 + 59 * 60 + 59;
+        let before_secs = u64::from(before_ist.time().num_seconds_from_midnight());
+        let after_secs = u64::from(after_ist.time().num_seconds_from_midnight());
+        if before_ist.date_naive() == after_ist.date_naive()
+            && before_secs < close_secs - 5
+            && after_secs < close_secs
+        {
             assert!(d.as_secs() > 0);
         } else {
-            assert_eq!(d, std::time::Duration::ZERO);
+            assert!(d.as_secs() <= close_secs);
         }
+        // Deterministically exercise 23:59:58 and 23:59:59 IST via the pure helper.
+        let at_235958 = chrono::NaiveTime::from_hms_opt(23, 59, 58).expect("valid time");
+        let at_235959 = chrono::NaiveTime::from_hms_opt(23, 59, 59).expect("valid time");
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", at_235958),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", at_235959),
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]
@@ -918,35 +965,99 @@ mod tests {
     fn test_compute_market_close_sleep_future_time_returns_positive() {
         // Use 23:59:59 which is always in the future during normal test runs
         // (IST is UTC+5:30, so 23:59:59 IST is ~18:29:59 UTC)
-        let now_ist = chrono::Utc::now().with_timezone(&ist_offset());
-        let now_secs = now_ist.time().num_seconds_from_midnight();
+        let before_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        let d = compute_market_close_sleep("23:59:59");
+        let after_ist = chrono::Utc::now().with_timezone(&ist_offset());
         let close_secs = 23 * 3600 + 59 * 60 + 59; // 23:59:59
-        if now_secs < close_secs {
-            let d = compute_market_close_sleep("23:59:59");
+        let before_secs = before_ist.time().num_seconds_from_midnight();
+        let after_secs = after_ist.time().num_seconds_from_midnight();
+        if before_ist.date_naive() == after_ist.date_naive()
+            && before_secs < close_secs - 5
+            && after_secs < close_secs
+        {
             assert!(d.as_secs() > 0, "future time must return positive duration");
-            let expected_secs = close_secs - now_secs;
-            // Allow 2 seconds tolerance for test execution time
+            let min_expected = u64::from(close_secs.saturating_sub(after_secs));
+            let max_expected = u64::from(close_secs.saturating_sub(before_secs));
             assert!(
-                (d.as_secs() as i64 - expected_secs as i64).unsigned_abs() <= 2,
-                "duration should match expected time until close"
+                (min_expected..=max_expected).contains(&d.as_secs()),
+                "duration {}s should lie within [{min_expected}s, {max_expected}s]",
+                d.as_secs()
             );
         }
+        // Deterministically exercise 23:59:58 and 23:59:59 IST via the pure helper.
+        let at_235958 = chrono::NaiveTime::from_hms_opt(23, 59, 58).expect("valid time");
+        let at_235959 = chrono::NaiveTime::from_hms_opt(23, 59, 59).expect("valid time");
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", at_235958),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", at_235959),
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]
     fn test_compute_market_close_sleep_consistency() {
-        // Two calls close together should return similar durations
+        // Two calls close together should return similar durations unless IST
+        // midnight (`23:59:59 -> 00:00:00`) wrapped between them.
+        let before_ist = chrono::Utc::now().with_timezone(&ist_offset());
         let d1 = compute_market_close_sleep("15:30:00");
         let d2 = compute_market_close_sleep("15:30:00");
-        // Within 1 second of each other
-        let diff = if d1 > d2 {
-            d1.as_secs() - d2.as_secs()
+        let after_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        if before_ist.date_naive() == after_ist.date_naive() {
+            let elapsed_secs = u64::try_from((after_ist - before_ist).num_seconds())
+                .unwrap_or(0)
+                .saturating_add(1);
+            assert!(
+                d1 >= d2 && d1.as_secs() - d2.as_secs() <= elapsed_secs,
+                "consecutive same-day calls should be monotonic within {elapsed_secs}s: d1={d1:?}, d2={d2:?}"
+            );
         } else {
-            d2.as_secs() - d1.as_secs()
-        };
-        assert!(
-            diff <= 1,
-            "consecutive calls should return similar durations"
+            let close_secs = 15 * 3600 + 30 * 60;
+            assert!(d1.as_secs() <= close_secs && d2.as_secs() <= close_secs);
+        }
+    }
+
+    #[test]
+    fn test_compute_market_close_sleep_at_deterministic_boundaries() {
+        let hms = |h, m, s| chrono::NaiveTime::from_hms_opt(h, m, s).expect("valid test time");
+
+        assert_eq!(
+            compute_market_close_sleep_at("15:30:00", hms(0, 0, 0)),
+            std::time::Duration::from_secs(15 * 3600 + 30 * 60)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("15:30:00", hms(15, 29, 59)),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("15:30:00", hms(15, 30, 0)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("15:30:00", hms(23, 59, 58)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("15:30:00", hms(23, 59, 59)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", hms(23, 59, 58)),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("23:59:59", hms(23, 59, 59)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("00:00:00", hms(0, 0, 0)),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            compute_market_close_sleep_at("invalid", hms(15, 29, 59)),
+            std::time::Duration::ZERO
         );
     }
 
@@ -978,11 +1089,15 @@ mod tests {
     #[test]
     fn test_compute_market_close_sleep_past_time_is_zero() {
         // Test with 00:00:01 — should be past at any reasonable test time.
-        let now_ist = chrono::Utc::now().with_timezone(&ist_offset());
-        let now_secs = now_ist.time().num_seconds_from_midnight();
-        if now_secs > 1 {
-            let d = compute_market_close_sleep("00:00:01");
+        let before_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        let d = compute_market_close_sleep("00:00:01");
+        let after_ist = chrono::Utc::now().with_timezone(&ist_offset());
+        let before_secs = before_ist.time().num_seconds_from_midnight();
+        let after_secs = after_ist.time().num_seconds_from_midnight();
+        if before_ist.date_naive() == after_ist.date_naive() && before_secs > 1 && after_secs > 1 {
             assert_eq!(d, std::time::Duration::ZERO);
+        } else {
+            assert!(d.as_secs() <= 1);
         }
     }
 

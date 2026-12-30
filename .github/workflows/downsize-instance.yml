@@ -189,7 +189,7 @@ jobs:
   downsize:
     name: Snapshot + downsize + QDB retune (one-shot, guarded)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     environment: prod
     steps:
       # Pre-credential SHAPE check only. The identity check ("is this the LIVE
@@ -481,16 +481,11 @@ jobs:
           EIP=$(aws ec2 describe-addresses --region "$REGION" --filters "Name=instance-id,Values=$IID" \
             --query 'Addresses[0].PublicIp' --output text)
           echo "type=$CUR_TYPE state=$STATE az=$AZ root=$ROOT_DEV vol=$VOL_ID size=${VOL_SIZE}GB eip=$EIP"
-          if [ "$CUR_TYPE" = "$FROM_TYPE" ]; then
-            MODE=full
-          elif [ "$CUR_TYPE" = "$TO_TYPE" ]; then
-            MODE=retune_only
-            echo "box is ALREADY $TO_TYPE — continuing in RETUNE-ONLY mode (start + QDB retune + verify; no snapshot/stop/modify)"
-          else
-            echo "::error::expected $FROM_TYPE or $TO_TYPE, found $CUR_TYPE — refusing (unknown state; investigate manually)"
-            exit 1
-          fi
+          if [ "$CUR_TYPE" = "$FROM_TYPE" ]; then MODE=full
+          elif [ "$CUR_TYPE" = "$TO_TYPE" ]; then MODE=retune_only; echo "box is ALREADY $TO_TYPE — continuing in RETUNE-ONLY mode (start + QDB retune + verify; no snapshot/stop/modify)"
+          else echo "::error::expected $FROM_TYPE or $TO_TYPE, found $CUR_TYPE — refusing (unknown state; investigate manually)"; exit 1; fi
           if [ -n "${EXPECTED_EIP:-}" ]; then [ "$EIP" = "$EXPECTED_EIP" ] || { echo "::error::EIP is $EIP, expected $EXPECTED_EIP — Dhan static-IP drift; refusing"; exit 1; }; fi
+          for _ in $(seq 1 12); do [ "$STATE" = stopping ] || [ "$STATE" = pending ] || break; echo "waiting for $STATE to settle (10s)..."; sleep 10; STATE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].State.Name' --output text); done
           case "$STATE" in
             running|stopped) echo "initial power state: $STATE (both tolerated)";;
             *) echo "::error::instance is mid-transition ($STATE) — re-dispatch once it settles"; exit 1;;
@@ -538,7 +533,7 @@ jobs:
           # Record the id IMMEDIATELY (before the wait) so a wait-timeout still
           # leaves the snapshot id in the run outputs + failure Telegram.
           echo "snap_id=$SNAP_ID" >> "$GITHUB_OUTPUT"
-          echo "snapshot: $SNAP_ID (delete-after $DELETE_AFTER, manual) — waiting for completed (can take many minutes on 50 GB)"
+          echo "snapshot: $SNAP_ID (delete-after $DELETE_AFTER, manual) — waiting for completed (can take many minutes on ${{ steps.rec.outputs.vol_size }} GB)"
           # aws ec2 wait snapshot-completed budget = 40 polls x 15s = 10 min; loop it up to 6x (~60 min).
           for i in 1 2 3 4 5 6; do
             if aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"; then echo done; break; fi
@@ -552,12 +547,12 @@ jobs:
           aws sns publish --region "$REGION" \
             --topic-arn "arn:aws:sns:$REGION:${{ steps.acct.outputs.id }}:tv-prod-alerts" \
             --subject "🔔 downsize step 4/9 done" \
-            --message "🔔 The box is stopped and the rollback snapshot ${{ steps.snap.outputs.snap_id }} of the 50 GB disk is COMPLETE at $(TZ='Asia/Kolkata' date +'%I:%M %p IST') — a clean image (no in-flight writes). It is NOT auto-deleted: delete it manually after the rollback week (it costs about ₹210 a month on 50 GB until deleted). Next: the size change. Run: ${{ github.run_id }}"
+            --message "🔔 The box is stopped and the rollback snapshot ${{ steps.snap.outputs.snap_id }} of the ${{ steps.rec.outputs.vol_size }} GB disk is COMPLETE at $(TZ='Asia/Kolkata' date +'%I:%M %p IST') — a clean image (no in-flight writes). It is NOT auto-deleted: delete it manually after the rollback week (billed monthly per stored GB until deleted). Next: the size change. Run: ${{ github.run_id }}"
 
       # ── STEP 5: modify type — full mode only. The type is READ BACK before
       # any start (review round 6 — closes the stop→modify race: a modify that
       # silently did not land must never reach the start step).
-      - name: Modify instance type -> t4g.medium (read-back verified)
+      - name: Modify instance type -> t4g.large (read-back verified)
         if: steps.rec.outputs.mode == 'full'
         run: |
           set -euo pipefail
@@ -586,7 +581,7 @@ jobs:
 
       # ── STEP 7: start + verify + EIP identity (BOTH modes — the SSM retune needs
       # the box up; start-instances on a running box is a harmless no-op) ──
-      - name: Start on t4g.medium, wait running + status-ok, verify EIP
+      - name: Start on t4g.large, wait running + status-ok, verify EIP
         env:
           MODE: ${{ steps.rec.outputs.mode }}
           ACCT_ID: ${{ steps.acct.outputs.id }}
@@ -710,23 +705,23 @@ jobs:
               "grep -q \"^QDB_MEM_LIMIT=\" repo/deploy/docker/.env && sed -i \"s/^QDB_MEM_LIMIT=.*/QDB_MEM_LIMIT=${QDB_G}g/\" repo/deploy/docker/.env || echo \"QDB_MEM_LIMIT=${QDB_G}g\" >> repo/deploy/docker/.env",
               "if [ -f deploy/docker/.env ]; then grep -q \"^QDB_MEM_LIMIT=\" deploy/docker/.env && sed -i \"s/^QDB_MEM_LIMIT=.*/QDB_MEM_LIMIT=${QDB_G}g/\" deploy/docker/.env || echo \"QDB_MEM_LIMIT=${QDB_G}g\" >> deploy/docker/.env; fi",
               "chown ec2-user:ec2-user repo/deploy/docker/.env",
-              "TV_QUESTDB_PG_USER=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value) || { echo FATAL: SSM fetch of /tickvault/prod/questdb/pg-user FAILED - refusing to recreate prod QuestDB on default creds; exit 1; }",
-              "TV_QUESTDB_PG_PASSWORD=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value) || { echo FATAL: SSM fetch of /tickvault/prod/questdb/pg-password FAILED - refusing to recreate prod QuestDB on default creds; exit 1; }",
-              "if [ -z \"$TV_QUESTDB_PG_USER\" ] || [ -z \"$TV_QUESTDB_PG_PASSWORD\" ]; then echo FATAL: SSM returned an EMPTY QuestDB credential - refusing to recreate prod QuestDB on default creds; exit 1; fi",
+              "TV_QUESTDB_PG_USER=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value) || { echo FATAL: SSM pg-user fetch failed; exit 1; }",
+              "TV_QUESTDB_PG_PASSWORD=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value) || { echo FATAL: SSM pg-password fetch failed - refusing default creds; exit 1; }",
+              "if [ -z \"$TV_QUESTDB_PG_USER\" ] || [ -z \"$TV_QUESTDB_PG_PASSWORD\" ]; then echo FATAL: SSM returned empty QuestDB credentials - refused; exit 1; fi",
               "export TV_QUESTDB_PG_USER TV_QUESTDB_PG_PASSWORD",
-              "(cd repo/deploy/docker && docker compose config -q) || { echo FATAL: compose interpolation preflight failed - QuestDB PG creds missing or compose file invalid; exit 1; }",
-              "(cd repo/deploy/docker && timeout 600 docker compose up -d --no-deps tv-questdb)",
+              "(cd repo/deploy/docker && docker compose config -q) || { echo FATAL: compose config preflight failed - check QuestDB creds/compose; exit 1; }",
+              "(cd repo/deploy/docker && { timeout 600 docker compose up -d --no-deps tv-questdb || { timeout 30 docker compose ps -aq tv-questdb | xargs -r timeout 90 docker rm -f || true; timeout 600 docker compose up -d --no-deps tv-questdb; }; })",
               "for i in $(seq 1 24); do if curl -fsS \"http://127.0.0.1:9000/exec?query=SELECT%201\" >/dev/null 2>&1; then echo QUESTDB-UP; break; fi; sleep 10; if [ $i -eq 24 ]; then echo FATAL: QuestDB not responding within 240s after retune; exit 1; fi; done",
               "QDB_LIMIT_BYTES=$(docker inspect tv-questdb --format \"{{.HostConfig.Memory}}\")",
               "echo MEMLIMIT=$QDB_LIMIT_BYTES",
               "QDB_WANT_BYTES=$(awk -v g=$QDB_G \"BEGIN{print g*1073741824}\")",
-              "if [ \"$QDB_LIMIT_BYTES\" != \"$QDB_WANT_BYTES\" ]; then echo FATAL: QuestDB container memory limit is $QDB_LIMIT_BYTES bytes but $QDB_WANT_BYTES = ${QDB_G}g was required. The .env upsert or compose recreate did NOT take effect; exit 1; fi",
+              "if [ \"$QDB_LIMIT_BYTES\" != \"$QDB_WANT_BYTES\" ]; then echo FATAL: QuestDB memory limit $QDB_LIMIT_BYTES != $QDB_WANT_BYTES = ${QDB_G}g; exit 1; fi",
               "echo MEMLIMIT_OK=$QDB_WANT_BYTES",
               "systemctl daemon-reload;systemctl reset-failed tickvault",
               "OLD_PID=$(systemctl show -p MainPID --value tickvault 2>/dev/null || echo 0)",
-              "systemctl restart tickvault --no-block",
-              "READY_OK=no; for i in $(seq 1 60); do NEW_PID=$(systemctl show -p MainPID --value tickvault 2>/dev/null || echo 0); if systemctl is-active --quiet tickvault && [ \"$NEW_PID\" != \"0\" ] && [ \"$NEW_PID\" != \"$OLD_PID\" ]; then READY_OK=yes; break; fi; sleep 5; done",
-              "if [ \"$READY_OK\" != yes ]; then echo FATAL: tickvault not a FRESH active process within 300s - needs is-active AND a changed MainPID; journalctl -u tickvault.service -n 120 --no-pager --output=cat || true; exit 1; fi",
+              "[ \"${OLD_PID:-0}\" != 0 ] && { date -u +%s > /opt/tickvault/data/planned-restart.marker && chown ec2-user:ec2-user /opt/tickvault/data/planned-restart.marker; } || true; systemctl restart tickvault --no-block",
+              "READY_OK=no; for i in $(seq 1 150); do NEW_PID=$(systemctl show -p MainPID --value tickvault 2>/dev/null || echo 0); if systemctl is-active --quiet tickvault && [ \"$NEW_PID\" != \"0\" ] && [ \"$NEW_PID\" != \"$OLD_PID\" ]; then READY_OK=yes; break; fi; sleep 5; done",
+              "if [ \"$READY_OK\" != yes ]; then echo FATAL: tickvault not fresh active within 750s - needs new MainPID; journalctl -u tickvault.service -n 120 --no-pager --output=cat || true; exit 1; fi",
               "echo APP-RESTARTED old_pid=$OLD_PID new_pid=$NEW_PID",
               "curl -fsS --max-time 5 http://127.0.0.1:3001/health || echo \"WARN: on-box health probe failed (API may be auth-gated or still warming)\"",
               "echo DOWNSIZE-BOX-OK"
@@ -734,16 +729,16 @@ jobs:
             --query 'Command.CommandId' --output text)
           echo "command_id=$CMD_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Wait for SSM completion (manual poll, ~25 min budget) # = deploy-aws.yml pattern
+      - name: Wait for SSM completion (manual poll, ~40 min budget) # = deploy-aws.yml pattern
         continue-on-error: true
         run: |
-          for i in $(seq 1 240); do
+          for i in $(seq 1 300); do
             STATUS=$(aws ssm get-command-invocation --region "$REGION" \
               --command-id "${{ steps.ssm.outputs.command_id }}" --instance-id "$IID" \
               --query Status --output text 2>/dev/null || echo Pending)
-            echo "poll $i/240: $STATUS"
+            echo "poll $i/300: $STATUS"
             case "$STATUS" in Success|Failed|Cancelled|TimedOut) exit 0;; esac
-            sleep 5
+            sleep 8
           done
 
       - name: Fetch SSM output + fail loudly on box-side error # = deploy-aws.yml pattern
@@ -875,7 +870,7 @@ jobs:
       # leaves the box on t4g.medium WITHOUT a rollback, and the message says so
       # plus how to finish (re-dispatch = retune-only mode).
       - name: Telegram — failure (reports ACTUAL end state)
-        if: failure()
+        if: failure() || cancelled()
         env:
           SNAP_ID: ${{ steps.snap.outputs.snap_id }}
         run: |
@@ -896,7 +891,7 @@ jobs:
             --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo unknown)
           SNAP="${SNAP_ID:-not created this run}"
           case "$LIVE_TYPE" in
-            "$TO_TYPE")   NEXT_LINE="The box IS on the new smaller size but the database retune may NOT have landed — re-run this workflow: it continues safely in retune-only mode. Do not leave it running long with the old 4 GB database cap." ;;
+            "$TO_TYPE")   NEXT_LINE="The box IS on the new smaller size but the database retune may NOT have landed — re-run this workflow: it continues safely in retune-only mode. Do not leave it running long with the old 6 GB database cap." ;;
             "$FROM_TYPE") NEXT_LINE="The box is still the ORIGINAL size — nothing irreversible happened; fix the named cause in the run log and re-dispatch." ;;
             *)            NEXT_LINE="The box size could not be read — check the AWS console before acting." ;;
           esac
