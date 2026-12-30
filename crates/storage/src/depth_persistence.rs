@@ -5157,6 +5157,13 @@ struct DepthSinkCounters {
     spilled: metrics::Counter,
     spill_error_cap: metrics::Counter,
     spill_error_write: metrics::Counter,
+    /// Transient transport flush retries on the offload sink
+    /// (`tv_depth_flush_retries_total`), resolved once at offload split so
+    /// QuestDB restart storms never hammer the global metrics registry.
+    flush_retries: metrics::Counter,
+    /// Retryable-but-slow offload flush failures skipped to protect the
+    /// hand-off queue (`tv_depth_flush_retries_skipped_total`).
+    flush_retries_skipped: metrics::Counter,
 }
 
 impl DepthSinkCounters {
@@ -5172,6 +5179,14 @@ impl DepthSinkCounters {
             spill_error_write: metrics::counter!(
                 "tv_depth_spill_write_errors_total",
                 "stage" => "write"
+            ),
+            flush_retries: metrics::counter!(
+                "tv_depth_flush_retries_total",
+                "feed" => feed
+            ),
+            flush_retries_skipped: metrics::counter!(
+                "tv_depth_flush_retries_skipped_total",
+                "feed" => feed
             ),
         }
     }
@@ -5392,22 +5407,16 @@ impl DepthWriterSink {
                 if flush_failure_is_retryable(&err)
                     && first_elapsed < DEPTH_FLUSH_RETRY_FAST_FAILURE_WINDOW =>
             {
-                metrics::counter!(
-                    "tv_depth_flush_retries_total",
-                    "feed" => self.feed.as_str(),
-                )
-                .increment(1);
+                // Pre-resolved `tv_depth_flush_retries_total` handle (`DepthSinkCounters`).
+                self.counters.flush_retries.increment(1);
                 sender.flush(&mut batch.buffer)
             }
             Err(err) => {
                 if flush_failure_is_retryable(&err) {
-                    // Retryable in class but SLOW: not retried, and counted so
+                    // Retryable in class but SLOW: not retried, and counted via
+                    // pre-resolved `tv_depth_flush_retries_skipped_total` so
                     // "the retry is not firing" is answerable without a guess.
-                    metrics::counter!(
-                        "tv_depth_flush_retries_skipped_total",
-                        "feed" => self.feed.as_str(),
-                    )
-                    .increment(1);
+                    self.counters.flush_retries_skipped.increment(1);
                 }
                 Err(err)
             }

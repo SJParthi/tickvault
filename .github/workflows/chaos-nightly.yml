@@ -68,6 +68,12 @@ jobs:
     timeout-minutes: 80
     env:
       CARGO_TERM_COLOR: always
+      # Match ci.yml / full-test-nightly.yml / mutation.yml: unstripped debuginfo
+      # inflates `smoke_test` past `deploy_restore::COPY_MAX_BYTES` (256 MiB),
+      # breaking `deploy_real_systemd` (`DEPLOY_RESTORE: restore tool unreadable`)
+      # and eating GiBs of runner disk needed by `chaos_questdb_pause_rows`.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
       # CI-only throwaway QuestDB PG credentials for the ephemeral runner
       # container. deploy/docker/docker-compose.yml fail-closes with
       # `${TV_QUESTDB_PG_USER:?...}` when these are unset (the root cause of
@@ -103,8 +109,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: chaos-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: chaos-${{ runner.os }}-
+          key: chaos-debug0-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: chaos-debug0-${{ runner.os }}-
 
       - name: Bring up Docker compose stack
         # The chaos tests shell out to `docker compose pause/unpause/stop/start`

@@ -52,11 +52,21 @@ fn offload_write_body(source: &str, rescue_sig: &str) -> String {
     rest[..end].to_string()
 }
 
-fn assert_carries_bounded_retry(body: &str, who: &str, counter: &str, flush: &str) {
+fn assert_carries_bounded_retry(
+    source: &str,
+    body: &str,
+    who: &str,
+    counter: &str,
+    skipped_counter: &str,
+    counters_ctor: &str,
+    flush: &str,
+) {
+    let body_code = tickvault_common::source_scan::strip_rust_comments(body);
+
     // Two flushes, not one — the retry itself. `flush` is the sink's send
     // call: the depth sink sends the batch's buffer; the tick sink, since
     // PF-4 (2026-11-06), the text it wrote from the staged rows.
-    let flushes = body.matches(flush).count();
+    let flushes = body_code.matches(flush).count();
     assert_eq!(
         flushes, 2,
         "{who}: the offload sink must flush TWICE — one first attempt and one \
@@ -69,7 +79,8 @@ fn assert_carries_bounded_retry(body: &str, who: &str, counter: &str, flush: &st
     // the shared classifier itself; that delegation is pinned by
     // `the_tick_ilp_error_retry_class_is_the_shared_classifier`.
     assert!(
-        body.contains("flush_failure_is_retryable") || body.contains("err.is_retryable()"),
+        body_code.contains("flush_failure_is_retryable")
+            || body_code.contains("err.is_retryable()"),
         "{who}: the retry must be gated on the transport failure class. \
          Retrying a rejected payload re-sends bytes the server already refused."
     );
@@ -78,22 +89,42 @@ fn assert_carries_bounded_retry(body: &str, who: &str, counter: &str, flush: &st
     // request_timeout from becoming a 10s stall on the writer thread, which
     // overflows the hand-off queue and rescues the rows the retry was for.
     assert!(
-        body.contains("DEPTH_FLUSH_RETRY_FAST_FAILURE_WINDOW"),
+        body_code.contains("DEPTH_FLUSH_RETRY_FAST_FAILURE_WINDOW"),
         "{who}: the retry must be gated on the first failure returning inside \
          the fast-failure window. Without it a timed-out flush is retried and \
          the worst case doubles to ten seconds."
     );
 
-    // A retryable-but-slow failure is COUNTED, so "the retry is not firing" is
-    // answerable without a guess.
+    // A retryable-but-slow failure is COUNTED via pre-resolved counter handles
+    // (Wave 56: zero per-failure global registry lookups). Check comment-stripped
+    // code so comments alone can never satisfy this guard.
     assert!(
-        body.contains(counter),
-        "{who}: the retry must increment {counter} so its rate is measurable."
+        body_code.contains("self.counters.flush_retries.increment(1)"),
+        "{who}: the retry must increment pre-resolved `self.counters.flush_retries` ({counter})."
     );
     assert!(
-        body.contains("_skipped_total"),
-        "{who}: a retryable-but-too-slow failure must be counted separately, or \
-         a quiet retry counter cannot be distinguished from a quiet failure rate."
+        body_code.contains("self.counters.flush_retries_skipped.increment(1)"),
+        "{who}: a retryable-but-too-slow failure must increment pre-resolved \
+         `self.counters.flush_retries_skipped` ({skipped_counter})."
+    );
+
+    // Pin the SinkCounters constructor itself to the exact metric names + feed label.
+    let production = source
+        .split_once("\n#[cfg(test)]")
+        .map_or(source, |(prod, _)| prod);
+    let ctor_start = production
+        .find(counters_ctor)
+        .unwrap_or_else(|| panic!("{who}: missing `{counters_ctor}`"));
+    let ctor_body = tickvault_common::source_scan::strip_rust_comments(
+        &production[ctor_start..(ctor_start + 2_000).min(production.len())],
+    );
+    assert!(
+        ctor_body.contains(counter) && ctor_body.contains(skipped_counter),
+        "{who}: `{counters_ctor}` must pre-resolve `{counter}` and `{skipped_counter}`."
+    );
+    assert!(
+        ctor_body.contains("\"feed\" => feed"),
+        "{who}: `{counters_ctor}` must preserve the `\"feed\" => feed` label."
     );
 }
 
@@ -102,9 +133,12 @@ fn the_tick_offload_sink_carries_the_bounded_retry() {
     let source = include_str!("../src/tick_persistence.rs");
     let body = offload_write_body(source, "fn rescue(&mut self, batch: &mut FlushBatch");
     assert_carries_bounded_retry(
+        source,
         &body,
         "TickWriterSink",
         "tv_tick_flush_retries_total",
+        "tv_tick_flush_retries_skipped_total",
+        "impl TickSinkCounters",
         "sender.flush(&mut self.encode_buf)",
     );
 }
@@ -114,9 +148,12 @@ fn the_depth_offload_sink_carries_the_bounded_retry() {
     let source = include_str!("../src/depth_persistence.rs");
     let body = offload_write_body(source, "fn rescue(&mut self, batch: &mut DepthFlushBatch");
     assert_carries_bounded_retry(
+        source,
         &body,
         "DepthWriterSink",
         "tv_depth_flush_retries_total",
+        "tv_depth_flush_retries_skipped_total",
+        "impl DepthSinkCounters",
         "sender.flush(&mut batch.buffer)",
     );
 }

@@ -31,19 +31,20 @@ use std::time::Duration;
 use tickvault_common::config::{ApplicationConfig, QuestDbConfig};
 use tickvault_common::constants::{
     EXCHANGE_SEGMENT_BSE_FNO, EXCHANGE_SEGMENT_MCX_COMM, EXCHANGE_SEGMENT_NSE_FNO,
-    MCX_OPEN_SECS_OF_DAY_IST,
+    MCX_OPEN_SECS_OF_DAY_IST, TICK_PERSIST_END_SECS_OF_DAY_IST,
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::market_hours::{
-    installed_calendar_session_day, installed_muhurat_session_secs,
+    installed_calendar_session_day, installed_muhurat_session_secs, is_weekend_date,
 };
 use tickvault_common::option_chain::{ChainGroup, ChainRow, ChainSnapshot};
 use tickvault_common::session_window::{mcx_close_secs_of_day_ist, row_is_in_an_open_window};
 use tickvault_common::types::ExchangeSegment;
 use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::option_greeks_persistence::{
-    OPTION_GREEKS_TABLE, OptionGreeksRow, ensure_option_greeks_table, write_option_greeks_rows,
+    OPTION_GREEKS_ROWS_PER_FLUSH, OPTION_GREEKS_TABLE, OptionGreeksRow, OptionGreeksWriter,
+    ensure_option_greeks_table,
 };
 use tracing::{error, info, warn};
 
@@ -105,7 +106,10 @@ fn session_has(trading: Option<bool>, special: Option<(u32, u32)>, secs_of_day: 
 /// Whether `segment` is inside its option-saving window at `minute_ist_secs`.
 /// `NSE_FNO` and `BSE_FNO` keep `09:15..15:45 IST` (or Muhurat); `MCX_COMM`
 /// runs `09:00` through `mcx_close_secs_of_day_ist(date)` (`23:30` summer /
-/// `23:55` winter IST); all other segments are refused. Pure, O(1).
+/// `23:55` winter IST) on weekdays and clamps to `15:45 IST`
+/// (`TICK_PERSIST_END_SECS_OF_DAY_IST`) on weekend `FullDay` sessions (e.g.
+/// Union Budget Saturday, when US COMEX/NYMEX is closed); all other segments
+/// are refused. Pure, O(1).
 fn group_window_open(segment: u8, minute_ist_secs: i64, from_ns: i64, day_ok: bool) -> bool {
     if !day_ok {
         return false;
@@ -120,8 +124,12 @@ fn group_window_open(segment: u8, minute_ist_secs: i64, from_ns: i64, day_ok: bo
             let Some(date) = tickvault_storage::ltt_correction::ist_day_date(day) else {
                 return false;
             };
-            sod >= i64::from(MCX_OPEN_SECS_OF_DAY_IST)
-                && sod < i64::from(mcx_close_secs_of_day_ist(date))
+            let close = if is_weekend_date(date) {
+                TICK_PERSIST_END_SECS_OF_DAY_IST
+            } else {
+                mcx_close_secs_of_day_ist(date)
+            };
+            sod >= i64::from(MCX_OPEN_SECS_OF_DAY_IST) && sod < i64::from(close)
         }
         _ => false,
     }
@@ -225,13 +233,35 @@ impl Waiting {
     }
 }
 
+/// Writes one minute of rows through a persistent [`OptionGreeksWriter`] in
+/// bounded requests of [`OPTION_GREEKS_ROWS_PER_FLUSH`] rows. O(rows).
+fn write_rows_with<'a>(
+    writer: &mut OptionGreeksWriter,
+    rows: impl IntoIterator<Item = OptionGreeksRow<'a>>,
+) -> anyhow::Result<usize> {
+    let mut written = 0usize;
+    for row in rows {
+        writer.append_row(&row)?;
+        written = written.saturating_add(1);
+        if writer.pending() >= OPTION_GREEKS_ROWS_PER_FLUSH {
+            writer.flush()?;
+        }
+    }
+    writer.flush()?;
+    Ok(written)
+}
+
 /// Makes the table before the first write, on a small runtime of its own, and
-/// never writes until QuestDB accepted it.
-fn write(
+/// never writes until QuestDB accepted it. Reuses `writer` across minutes on
+/// happy-path writes and drops it (`*writer = None`) on any write error so the
+/// next retry reconnects fresh.
+fn write_with_factory(
     ready: &mut bool,
+    writer: &mut Option<OptionGreeksWriter>,
     questdb: &QuestDbConfig,
     yearly_rate: f64,
     picture: &ChainSnapshot,
+    mut make_writer: impl FnMut(&QuestDbConfig) -> anyhow::Result<OptionGreeksWriter>,
 ) -> anyhow::Result<usize> {
     if !*ready {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -240,7 +270,41 @@ fn write(
         runtime.block_on(ensure_option_greeks_table(questdb))?;
         *ready = true;
     }
-    write_option_greeks_rows(questdb, rows_of(picture, yearly_rate))
+    let mut rows = rows_of(picture, yearly_rate).peekable();
+    if rows.peek().is_none() {
+        return Ok(0);
+    }
+    if writer.is_none() {
+        *writer = Some(make_writer(questdb)?);
+    }
+    let Some(active) = writer.as_mut() else {
+        anyhow::bail!("option_greeks_1m: writer missing after initialization");
+    };
+    let result = write_rows_with(active, rows);
+    if result.is_err() {
+        *writer = None;
+    }
+    result
+}
+
+/// Makes the table before the first write, on a small runtime of its own, and
+/// never writes until QuestDB accepted it. Reuses `writer` across minutes and
+/// resets it to `None` on write error.
+fn write(
+    ready: &mut bool,
+    writer: &mut Option<OptionGreeksWriter>,
+    questdb: &QuestDbConfig,
+    yearly_rate: f64,
+    picture: &ChainSnapshot,
+) -> anyhow::Result<usize> {
+    write_with_factory(
+        ready,
+        writer,
+        questdb,
+        yearly_rate,
+        picture,
+        OptionGreeksWriter::new,
+    )
 }
 
 /// Writes pictures as they come. While some wait for the database it also
@@ -281,8 +345,9 @@ pub fn spawn(config: &Arc<ApplicationConfig>) {
         .name("tv-chain-save".to_owned())
         .spawn(move || {
             let mut ready = false;
+            let mut writer = None;
             run(&rx, RETRY_EVERY, |p| {
-                write(&mut ready, &questdb, yearly_rate, p)
+                write(&mut ready, &mut writer, &questdb, yearly_rate, p)
             });
         });
     match started {
@@ -464,9 +529,12 @@ mod tests {
             ilp_port: 1,
         };
         let mut ready = false;
-        let err = write(&mut ready, &dead, 0.10, &picture(ten())).expect_err("no database");
+        let mut writer = None;
+        let err =
+            write(&mut ready, &mut writer, &dead, 0.10, &picture(ten())).expect_err("no database");
         assert!(format!("{err:#}").contains("CREATE TABLE"), "{err:#}");
         assert!(!ready);
+        assert!(writer.is_none());
     }
 
     #[test]
@@ -578,5 +646,346 @@ mod tests {
         let summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("summer");
         assert_eq!(segs_at(summer, 23, 29), vec!["MCX_COMM"]);
         assert!(segs_at(summer, 23, 30).is_empty());
+    }
+
+    #[test]
+    fn test_wave56_mcx_weekend_fullday_clamps_to_1545_ist_and_weekday_evening_stays_open() {
+        use chrono::NaiveDate;
+        use tickvault_storage::ltt_correction::date_ist_day;
+
+        let open_at = |day: NaiveDate, h: i64, m: i64, day_ok: bool| -> bool {
+            let minute = date_ist_day(day) * SECS_PER_DAY + h * 3_600 + m * 60;
+            group_window_open(EXCHANGE_SEGMENT_MCX_COMM, minute, minute * NS, day_ok)
+        };
+
+        // Weekend FullDay (e.g. Union Budget Saturday 2027-02-06 and Sunday 2027-02-07):
+        // MCX is open 09:00..15:45 IST and clamped closed at 15:45 / evening.
+        for weekend in [
+            NaiveDate::from_ymd_opt(2027, 2, 6).expect("Saturday"),
+            NaiveDate::from_ymd_opt(2027, 2, 7).expect("Sunday"),
+        ] {
+            assert!(!open_at(weekend, 8, 59, true), "{weekend} 08:59");
+            assert!(open_at(weekend, 9, 0, true), "{weekend} 09:00");
+            assert!(open_at(weekend, 15, 44, true), "{weekend} 15:44");
+            assert!(!open_at(weekend, 15, 45, true), "{weekend} 15:45 clamped");
+            assert!(!open_at(weekend, 20, 0, true), "{weekend} 20:00 clamped");
+            assert!(!open_at(weekend, 23, 54, true), "{weekend} 23:54 clamped");
+            assert!(!open_at(weekend, 10, 0, false), "{weekend} day_ok=false");
+        }
+
+        // Weekday MCX evening stays open until winter 23:55 / summer 23:30 IST.
+        let weekday_winter = NaiveDate::from_ymd_opt(2026, 12, 24).expect("Thursday");
+        assert!(open_at(weekday_winter, 15, 45, true));
+        assert!(open_at(weekday_winter, 20, 0, true));
+        assert!(open_at(weekday_winter, 23, 54, true));
+        assert!(!open_at(weekday_winter, 23, 55, true));
+
+        let weekday_summer = NaiveDate::from_ymd_opt(2026, 7, 15).expect("Wednesday");
+        assert!(open_at(weekday_summer, 20, 0, true));
+        assert!(open_at(weekday_summer, 23, 29, true));
+        assert!(!open_at(weekday_summer, 23, 30, true));
+    }
+
+    #[test]
+    fn test_wave56_persistent_option_greeks_writer_reused_across_minutes_and_reset_on_error() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let fail_writes = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let write_reqs = Arc::new(AtomicUsize::new(0));
+        let fail_srv = Arc::clone(&fail_writes);
+        let stop_srv = Arc::clone(&stop);
+        let reqs_srv = Arc::clone(&write_reqs);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut is_write = false;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                    is_write = head.starts_with("post ");
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|n| n.trim().parse().ok())
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if is_write {
+                    reqs_srv.fetch_add(1, Ordering::SeqCst);
+                }
+                let status = if is_write && fail_srv.load(Ordering::SeqCst) {
+                    "400 Bad Request"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                stream.write_all(resp.as_bytes()).ok();
+            }
+        });
+
+        let config = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: addr.port(),
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut ready = false;
+        let mut writer = None;
+        let mut builds = 0usize;
+
+        // Minute 1: ensures table, builds writer once, writes 1 row, keeps writer alive.
+        let m1 = write_with_factory(
+            &mut ready,
+            &mut writer,
+            &config,
+            0.10,
+            &picture(ten()),
+            |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            },
+        )
+        .expect("minute 1 written");
+        assert_eq!(m1, 1);
+        assert!(ready);
+        assert!(writer.is_some());
+        assert_eq!(builds, 1);
+
+        // Minute 2: reuses the SAME OptionGreeksWriter without rebuilding.
+        let m2 = write_with_factory(
+            &mut ready,
+            &mut writer,
+            &config,
+            0.10,
+            &picture(ten() + 60),
+            |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            },
+        )
+        .expect("minute 2 written");
+        assert_eq!(m2, 1);
+        assert!(writer.is_some());
+        assert_eq!(builds, 1, "happy-path minute 2 must reuse existing writer");
+
+        // Minute 3: write error drops the writer back to None so the next retry reconnects fresh.
+        fail_writes.store(true, Ordering::SeqCst);
+        let err = write_with_factory(
+            &mut ready,
+            &mut writer,
+            &config,
+            0.10,
+            &picture(ten() + 120),
+            |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            },
+        )
+        .expect_err("minute 3 refused");
+        assert!(format!("{err:#}").contains("1 rows not written"), "{err:#}");
+        assert!(writer.is_none(), "write error must reset writer to None");
+        assert_eq!(builds, 1);
+
+        // Minute 4: after error reset, rebuilds fresh writer and succeeds.
+        fail_writes.store(false, Ordering::SeqCst);
+        let m4 = write_with_factory(
+            &mut ready,
+            &mut writer,
+            &config,
+            0.10,
+            &picture(ten() + 180),
+            |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            },
+        )
+        .expect("minute 4 recovered");
+        assert_eq!(m4, 1);
+        assert!(writer.is_some());
+        assert_eq!(builds, 2, "retry after write error must build fresh writer");
+
+        // Minute 5: reuses the rebuilt writer across subsequent minutes.
+        let m5 = write_with_factory(
+            &mut ready,
+            &mut writer,
+            &config,
+            0.10,
+            &picture(ten() + 240),
+            |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            },
+        )
+        .expect("minute 5 reused rebuilt writer");
+        assert_eq!(m5, 1);
+        assert!(writer.is_some());
+        assert_eq!(builds, 2);
+
+        stop.store(true, Ordering::SeqCst);
+        TcpStream::connect(addr).ok();
+        server.join().expect("mock server joined");
+        assert_eq!(write_reqs.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn test_wave56_write_rows_with_flushes_on_chunk_boundary_and_skips_empty_minute() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let post_line_counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let stop_srv = Arc::clone(&stop);
+        let counts_srv = Arc::clone(&post_line_counts);
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { continue };
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 65_536];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                let mut is_write = false;
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                        is_write = head.starts_with("post ");
+                        content_len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        header_end = Some(end);
+                    }
+                    if let Some(end) = header_end
+                        && got.len() >= end + 4 + content_len
+                    {
+                        if is_write {
+                            let body = &got[end + 4..end + 4 + content_len];
+                            let lines = body.iter().filter(|&&b| b == b'\n').count();
+                            counts_srv.lock().expect("counts lock").push(lines);
+                        }
+                        break;
+                    }
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                stream.write_all(resp.as_bytes()).ok();
+            }
+        });
+
+        let config = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: addr.port(),
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut ready = true;
+        let mut writer = None;
+        let mut builds = 0usize;
+
+        // 1. 0-row off-hours minute must skip make_writer and perform zero HTTP POSTs.
+        let empty = picture(ten() + 9 * 3_600);
+        let written_empty =
+            write_with_factory(&mut ready, &mut writer, &config, 0.10, &empty, |cfg| {
+                builds += 1;
+                OptionGreeksWriter::new(cfg)
+            })
+            .expect("0-row minute succeeds without writer");
+        assert_eq!(written_empty, 0);
+        assert_eq!(
+            builds, 0,
+            "0-row minute must not construct OptionGreeksWriter"
+        );
+        assert!(writer.is_none());
+
+        // 2. OPTION_GREEKS_ROWS_PER_FLUSH + 1 rows must trigger 2 bounded POSTs: [8192, 1].
+        let total = OPTION_GREEKS_ROWS_PER_FLUSH + 1;
+        let minute = ten();
+        let rows: Vec<ChainRow> = (0..total)
+            .map(|i| ChainRow {
+                updated_ist_ns: Some(minute * NS),
+                spot_then_paise: Some(2_453_640),
+                steps_from_money: Some(0),
+                greeks: Err(Unknown::NoUsablePrice),
+                ..blank_row(100_000 + i as u64, 2_455_000, OptionLeg::Ce)
+            })
+            .collect();
+        let big = ChainSnapshot {
+            minute_ist_secs: minute,
+            built_ist_ns: (minute + 62) * NS,
+            since_ist_ns: None,
+            packets_missed: 0,
+            unplaced: 0,
+            old_after_secs: 5,
+            groups: vec![ChainGroup {
+                underlying: Arc::from("NIFTY"),
+                underlying_key: Some((13, 0)),
+                option_segment: EXCHANGE_SEGMENT_NSE_FNO,
+                kind: DerivativeKind::Index,
+                expiry_ymd: 20_261_229,
+                ends_ist_secs: Ok(minute + 1_000),
+                spot_paise: Some(2_453_640),
+                spot_trade_ist_secs: Some(minute + 58),
+                at_the_money_paise: Err(Unknown::NoSpot),
+                strikes_listed: total as u32,
+                contracts_listed: total as u32,
+                contracts_watched: total as u32,
+                pcr: Pcr::default(),
+                history: Arc::from([]),
+                rows: 0..total,
+            }],
+            rows,
+        };
+        let written_big = write_with_factory(&mut ready, &mut writer, &config, 0.10, &big, |cfg| {
+            builds += 1;
+            OptionGreeksWriter::new(cfg)
+        })
+        .expect("chunked minute written");
+        assert_eq!(written_big, total);
+        assert_eq!(builds, 1);
+        assert!(writer.is_some());
+
+        stop.store(true, Ordering::SeqCst);
+        TcpStream::connect(addr).ok();
+        server.join().expect("mock server joined");
+        assert_eq!(
+            *post_line_counts.lock().expect("counts lock"),
+            vec![OPTION_GREEKS_ROWS_PER_FLUSH, 1]
+        );
     }
 }

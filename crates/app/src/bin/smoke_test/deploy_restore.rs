@@ -486,7 +486,7 @@ pub(super) fn arm(root: &Path, snapshot: &Path, tool: &Path, host: &impl Host) -
         .and_then(|name| name.to_str())
         .ok_or_else(|| failure("snapshot name invalid"))?;
     let program = read_regular_nofollow_capped(tool, COPY_MAX_BYTES)
-        .map_err(|_| failure("restore tool unreadable"))?;
+        .map_err(|err| failure(&format!("restore tool unreadable: {err}")))?;
     replace(&backups.join(TOOL), &program, 0o700)?;
     replace(&backups.join(PREVIOUS), name.as_bytes(), 0o600)?;
     match load(root, PREVIOUS).and_then(|saved| proven(root, &saved, host)) {
@@ -1956,6 +1956,36 @@ mod tests {
         assert_eq!(
             tickvault_app::coverage_report_boot::SPOT_LIST_MAX_BYTES,
             32 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn test_wave56_arm_reports_restore_tool_io_cause_on_oversized_or_missing_tool() {
+        let host = TestBox::crash_looped(3_600);
+        let owner = fs::metadata(&host.root).unwrap().uid();
+        let snapshot = preserve_deployment(&host.root, owner, None).unwrap();
+
+        // 1. Missing tool path surfaces underlying IO error (not bare opaque text).
+        let missing = host.root.join("no-such-tool");
+        let err_missing =
+            arm(&host.root, &snapshot, &missing, &host).expect_err("missing tool must fail arm");
+        assert!(
+            err_missing.starts_with("DEPLOY_RESTORE: restore tool unreadable: "),
+            "{err_missing}"
+        );
+
+        // 2. Oversized tool (> COPY_MAX_BYTES sparse file) surfaces exact size-cap cause.
+        let oversized = host.root.join("oversized-tool");
+        fs::File::create(&oversized)
+            .unwrap()
+            .set_len(COPY_MAX_BYTES + 1)
+            .unwrap();
+        let err_big = arm(&host.root, &snapshot, &oversized, &host)
+            .expect_err("oversized tool must fail arm");
+        assert!(
+            err_big.contains("DEPLOY_RESTORE: restore tool unreadable:")
+                && err_big.contains("file exceeds size cap"),
+            "{err_big}"
         );
     }
 }

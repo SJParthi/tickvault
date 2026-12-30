@@ -588,41 +588,11 @@ fn monotonic_ms() -> i64 {
     i64::try_from(elapsed).unwrap_or(i64::MAX)
 }
 
-/// Lock-free set of subscribed active MCX `FUTCOM` security IDs whose live
-/// `MCX_COMM` ticks feed `SpotPriceStore` for Tier-4 MCX `OPTFUT` ATM ±25
-/// selection and option-chain Greeks. `OPTFUT` option legs are strictly
-/// excluded so option premiums never price a commodity underlying.
-static MCX_FUTCOM_SPOT_IDS: std::sync::LazyLock<
-    arc_swap::ArcSwap<std::collections::HashSet<u64, ahash::RandomState>>,
-> = std::sync::LazyLock::new(|| {
-    arc_swap::ArcSwap::from_pointee(std::collections::HashSet::with_hasher(
-        ahash::RandomState::default(),
-    ))
-});
-
-/// Publishes the active subscribed MCX `FUTCOM` security IDs into the
-/// lock-free hot-path spot-recording set. Filters out zero IDs. Cold path,
-/// O(ids).
-pub(crate) fn set_mcx_futcom_spot_ids(ids: &[u64]) {
-    let mut set = std::collections::HashSet::with_capacity_and_hasher(
-        ids.len(),
-        ahash::RandomState::default(),
-    );
-    for &id in ids {
-        if id != 0 {
-            set.insert(id);
-        }
-    }
-    MCX_FUTCOM_SPOT_IDS.store(Arc::new(set));
-}
-
-/// True iff `security_id` is a subscribed active MCX `FUTCOM` contract whose
-/// `MCX_COMM` LTP updates `SpotPriceStore`. Lock-free O(1) lookup, zero heap
-/// allocations on the hot tick drain path.
-#[inline]
-fn is_mcx_futcom_spot_id(security_id: u64) -> bool {
-    security_id != 0 && MCX_FUTCOM_SPOT_IDS.load().contains(&security_id)
-}
+// MCX `FUTCOM` spot-recording set lives in `topup_slots.rs` beside
+// `FAR_EXPIRY_OPTION_KEYS` so `dhan_feed_stack.rs` keeps zero test-only
+// attributes above its test module (required by inline production-half scans).
+use topup_slots::is_mcx_futcom_spot_id;
+pub(crate) use topup_slots::set_mcx_futcom_spot_ids;
 
 /// Splits selected contracts between the MainFeed contract pool (`pool_room`
 /// slots across Sockets 1..4) and the Socket-0 overflow channel.

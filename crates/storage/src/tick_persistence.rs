@@ -2561,9 +2561,30 @@ pub(crate) fn ticks_ilp_http_conf(config: &QuestDbConfig) -> String {
 /// decays logarithmically so a corruption storm cannot flood the sink, and the
 /// running total rides in the line so a throttled message still states the true
 /// magnitude rather than implying a single event.
+/// Pre-resolved handle for `tv_tick_optional_price_dropped_total`.
+/// Pre-warmed at boot by [`register_drop_baseline`] (after `init_metrics`), so
+/// even the first non-finite optional price on the `SCHED_FIFO` drain thread
+/// avoids a global registry lookup. In unit tests (`#[cfg(test)]`), resolves
+/// dynamically so scoped test recorders observe every increment (note: Cargo
+/// integration tests compile this crate with `#[cfg(not(test))]`).
+#[inline]
+fn increment_optional_price_dropped(delta: u64) {
+    #[cfg(not(test))]
+    {
+        static DROPPED_COUNTER: std::sync::OnceLock<metrics::Counter> = std::sync::OnceLock::new();
+        DROPPED_COUNTER
+            .get_or_init(|| metrics::counter!("tv_tick_optional_price_dropped_total"))
+            .increment(delta);
+    }
+    #[cfg(test)]
+    {
+        metrics::counter!("tv_tick_optional_price_dropped_total").increment(delta);
+    }
+}
+
 fn note_non_finite_optional_price(security_id: u64, segment: &'static str) {
     static SEEN: AtomicU64 = AtomicU64::new(0);
-    metrics::counter!("tv_tick_optional_price_dropped_total").increment(1);
+    increment_optional_price_dropped(1);
     let total = SEEN.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if total.is_power_of_two() {
         warn!(
@@ -3019,7 +3040,7 @@ fn register_drop_baseline(feed: Feed) {
     // the row — rare by construction, which is exactly what makes the
     // unseeded first occurrence invisible. Same delta-baseline rule as
     // every series above it.
-    metrics::counter!("tv_tick_optional_price_dropped_total").increment(0);
+    increment_optional_price_dropped(0);
 }
 
 impl TickWriter {
@@ -5373,6 +5394,13 @@ struct TickSinkCounters {
     /// Batches whose encoded text reached the 32 MiB ceiling and were
     /// spilled instead of POSTed (PF-4). Expected to stay at zero.
     encoded_over_ceiling: metrics::Counter,
+    /// Transient transport flush retries on the offload sink
+    /// (`tv_tick_flush_retries_total`), resolved once at offload split so
+    /// QuestDB restart storms never hammer the global metrics registry.
+    flush_retries: metrics::Counter,
+    /// Retryable-but-slow offload flush failures skipped to protect the
+    /// hand-off queue (`tv_tick_flush_retries_skipped_total`).
+    flush_retries_skipped: metrics::Counter,
 }
 
 impl TickSinkCounters {
@@ -5386,6 +5414,14 @@ impl TickSinkCounters {
                 c.increment(0);
                 c
             },
+            flush_retries: metrics::counter!(
+                "tv_tick_flush_retries_total",
+                "feed" => feed
+            ),
+            flush_retries_skipped: metrics::counter!(
+                "tv_tick_flush_retries_skipped_total",
+                "feed" => feed
+            ),
         }
     }
 }
@@ -5615,22 +5651,16 @@ impl TickWriterSink {
                     && first_elapsed
                         < crate::depth_persistence::DEPTH_FLUSH_RETRY_FAST_FAILURE_WINDOW =>
             {
-                metrics::counter!(
-                    "tv_tick_flush_retries_total",
-                    "feed" => self.feed.as_str(),
-                )
-                .increment(1);
+                // Pre-resolved `tv_tick_flush_retries_total` handle (`TickSinkCounters`).
+                self.counters.flush_retries.increment(1);
                 sender.flush(&mut self.encode_buf)
             }
             Err(err) => {
                 if err.is_retryable() {
-                    // Retryable in class but SLOW: not retried, and counted so
+                    // Retryable in class but SLOW: not retried, and counted via
+                    // pre-resolved `tv_tick_flush_retries_skipped_total` so
                     // "the retry is not firing" is answerable without a guess.
-                    metrics::counter!(
-                        "tv_tick_flush_retries_skipped_total",
-                        "feed" => self.feed.as_str(),
-                    )
-                    .increment(1);
+                    self.counters.flush_retries_skipped.increment(1);
                 }
                 Err(err)
             }
