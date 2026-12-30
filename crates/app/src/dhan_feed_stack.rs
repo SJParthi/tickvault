@@ -4831,7 +4831,10 @@ impl LiveIngest {
         for inst in batch.get(from..to).unwrap_or_default() {
             let key = (inst.security_id, inst.segment);
             if self.detector.seed(key, now_millis) {
-                if far_keys.contains(&(key.0, key.1.binary_code())) {
+                if far_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains(&(key.0, key.1.binary_code())))
+                {
                     self.detector.mark_far_expiry(key);
                 }
                 queue.added = queue.added.saturating_add(1);

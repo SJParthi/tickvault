@@ -546,29 +546,39 @@ pub const fn should_skip_nse_depth_after_close(now_ist: u32, is_special_clock: b
 
 /// Lock-free set of non-nearest NIFTY/BANKNIFTY option keys published by the
 /// latest contract selection (Wave 53 Quote 73) so `LiveIngest::seed` and
-/// `step_seed` mark them `far_expiry` in `TickGapDetector` with zero hot-path
-/// allocations.
-static FAR_EXPIRY_OPTION_KEYS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<(u64, u8)>>> =
-    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+/// `step_seed` mark them `far_expiry` in `TickGapDetector` with strictly zero
+/// hot-path allocations (DHAT `dhat_idle_seed_step` verified: empty reads only
+/// perform one `AtomicBool::load(Acquire)` and never touch `OnceLock`/`ArcSwap`).
+static FAR_EXPIRY_OPTION_KEYS_NON_EMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static FAR_EXPIRY_OPTION_KEYS: std::sync::OnceLock<arc_swap::ArcSwap<HashSet<(u64, u8)>>> =
+    std::sync::OnceLock::new();
 
 pub(crate) fn set_far_expiry_option_keys(keys: &[SubscribeInstrument]) {
-    let set = keys
-        .iter()
-        .map(|k| (k.security_id, k.segment.binary_code()))
-        .collect();
-    FAR_EXPIRY_OPTION_KEYS.store(Arc::new(set));
+    let non_empty = !keys.is_empty();
+    if non_empty || FAR_EXPIRY_OPTION_KEYS.get().is_some() {
+        let set = keys
+            .iter()
+            .map(|k| (k.security_id, k.segment.binary_code()))
+            .collect();
+        FAR_EXPIRY_OPTION_KEYS
+            .get_or_init(|| arc_swap::ArcSwap::from_pointee(HashSet::new()))
+            .store(Arc::new(set));
+    }
+    FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.store(non_empty, std::sync::atomic::Ordering::Release);
 }
 
 #[must_use]
-pub(crate) fn far_expiry_option_keys() -> arc_swap::Guard<Arc<HashSet<(u64, u8)>>> {
-    FAR_EXPIRY_OPTION_KEYS.load()
+pub(crate) fn far_expiry_option_keys() -> Option<arc_swap::Guard<Arc<HashSet<(u64, u8)>>>> {
+    if !FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    FAR_EXPIRY_OPTION_KEYS.get().map(arc_swap::ArcSwapAny::load)
 }
 
 #[must_use]
 pub(crate) fn is_far_expiry_option_key(security_id: u64, segment_code: u8) -> bool {
-    FAR_EXPIRY_OPTION_KEYS
-        .load()
-        .contains(&(security_id, segment_code))
+    far_expiry_option_keys().is_some_and(|keys| keys.contains(&(security_id, segment_code)))
 }
 
 /// How long the attach sleeps before its next attempt.
@@ -1759,10 +1769,11 @@ mod tests {
             far_key.security_id,
             ExchangeSegment::BseFno.binary_code()
         ));
-        let guard = far_expiry_option_keys();
+        let guard = far_expiry_option_keys().expect("non-empty far-expiry set must load guard");
         assert!(guard.contains(&(far_key.security_id, far_key.segment.binary_code())));
         assert!(!guard.contains(&(near_key.security_id, near_key.segment.binary_code())));
         set_far_expiry_option_keys(&[]);
+        assert!(far_expiry_option_keys().is_none());
         assert!(!is_far_expiry_option_key(
             far_key.security_id,
             far_key.segment.binary_code()
