@@ -216,50 +216,16 @@ fn every_phrase_names_an_alarm_that_still_exists() {
 }
 
 /// Messages that name neither the broker nor the host, each on purpose: the
-/// cloud account, the order book, or our own storage and helpers. Sorted.
+/// cloud account, storage, database, or helper schedules. Sorted.
 const NAMES_NO_BROKER_OR_HOST: &[&str] = &[
-    "api-auth-failed",
-    "audit-rows-lost",
-    "aws-waste-check-not-invoked",
-    "binary-sha-stale",
-    "boot-heartbeat-gate-errors",
-    "boot-heartbeat-gate-not-invoked",
-    "boot-heartbeat-missing",
-    "budget-killswitch-errors",
-    "cold-backup-failing",
-    "daily-budget-digest-errors",
-    "daily-budget-digest-not-invoked",
-    "daily-loss-breach",
-    "deploy-provenance-blind",
     "disk-used-high",
-    "durability-sync-failing",
-    "durable-floor-breach",
     "errcode-data-loss",
-    "errcode-spill-deferral",
-    "errcode-stream-silent",
-    "hard-stop-guard-errors",
     "hard-stop-guard-not-invoked",
     "instance-status-failed",
-    "log-lines-dropped",
-    "market-data-persistence-loss",
-    "market-hours-gate-errors",
-    "market-hours-gate-not-invoked",
-    "order-audit-chain-loss",
-    "orders-placed-storm",
     "questdb-disconnected",
     "questdb-wal-suspended",
-    "safety-bound-or-monitor-blind",
-    "seal-writer-dropped",
-    "spill-dir-free-low",
-    "start-watchdog-errors",
     "start-watchdog-not-invoked",
     "system-status-failed",
-    "telegram-drops",
-    "telegram-webhook-errors",
-    "tick-spill-quarantined",
-    "ticks-dropped",
-    "ticks-lost-spill",
-    "wal-suspension-probe-blind",
 ];
 
 /// Every message is one of three kinds, so a new one cannot arrive undecided:
@@ -293,7 +259,7 @@ fn every_phrase_names_the_broker_or_the_host_or_is_listed_as_general() {
             );
         }
     }
-    assert!(broker >= 17 && host >= 5, "{broker} broker, {host} host");
+    assert!(broker >= 1 && host >= 1, "{broker} broker, {host} host");
     for key in NAMES_NO_BROKER_OR_HOST {
         assert!(
             ALARM_PHRASES.iter().any(|(k, _)| k == key),
@@ -310,16 +276,23 @@ fn the_alarm_file_discovery_actually_finds_files() {
     // directory, a changed extension convention, a read failure swallowed
     // somewhere — which would make both directions of this guard pass while
     // comparing an empty set against an empty set. So the discovery is pinned
-    // to a floor and to two files that must always be in it.
+    // to the exact 6 alarm-bearing files under Quote 73's 10-alarm free tier.
     let files = alarm_bearing_files();
     assert!(
-        files.len() >= 15,
+        files.len() >= 6,
         "only {} terraform file(s) were found to declare an alarm — the discovery is \
          probably broken, and a broken discovery makes this whole guard pass vacuously",
         files.len()
     );
     let names: BTreeSet<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-    for required in ["error-code-alarms.tf", "live-lane-alarms.tf"] {
+    for required in [
+        "alarms.tf",
+        "app-alarms.tf",
+        "budget-guards.tf",
+        "error-code-alarms.tf",
+        "live-lane-alarms.tf",
+        "start-watchdog-lambda.tf",
+    ] {
         assert!(
             names.contains(required),
             "{required} declares alarms but was not discovered: {names:?}"
@@ -336,51 +309,45 @@ fn the_alarm_file_discovery_actually_finds_files() {
 #[test]
 fn the_scan_is_not_vacuous() {
     let live = live_alarm_slugs();
-    // ⚠ FLOOR LOWERED 90 -> 60 on 2026-11-11 (Quote 53) and held at 60 on
-    // 2026-12-14 (Quote 66 consolidated 21 errcode alarms -> 6 family alarms
-    // with all 21 filters kept). 65 slugs since 2026-12-25: 63 prod + 2
-    // count-gated depth.
-    assert!(
-        live.len() >= 60,
-        "expected 65 live alarm slugs, parsed {}. A parser that silently returns few \
-         or none makes both directions of this guard pass while proving nothing — which \
-         is the exact false-OK shape it exists to stop.",
+    // ⚠ FLOOR LOWERED 90 -> 60 on 2026-11-11 (Quote 53), held at 60 on
+    // 2026-12-14 (Quote 66), and pinned to EXACTLY 10 on 2026-12-30 (Quote 73
+    // sub-₹2,500/mo CloudWatch Free Tier 10-alarm cap).
+    assert_eq!(
+        live.len(),
+        10,
+        "expected exactly 10 live alarm slugs under Quote 73 free tier, parsed {}: {live:?}",
         live.len()
     );
-    for family in [
-        "errcode-recoverable",
-        "errcode-data-loss",
-        "errcode-spill-deferral",
-        "errcode-live-feed",
-        "errcode-boot-auth-oms",
-        "errcode-universe-xverify",
+    for expected in [
+        "instance-status-failed",
+        "system-status-failed",
+        "disk-used-high",
+        "questdb-disconnected",
+        "questdb-wal-suspended",
+        "dhan-no-ticks-flowing",
         "errcode-proc-01",
-        "errcode-clock-skew-01",
-        "errcode-dhan-feed-time-01",
+        "errcode-data-loss",
+        "hard-stop-guard-not-invoked",
+        "start-watchdog-not-invoked",
     ] {
         assert!(
-            live.contains(family),
-            "the errcode family for_each expansion is broken — missing `{family}`"
+            live.contains(expected),
+            "expected Quote 73 kept alarm `{expected}` missing from live parse: {live:?}"
         );
     }
-    assert!(
-        live.contains("questdb-disconnected"),
-        "a plainly-named alarm went missing from the parse"
-    );
 }
 
 #[test]
 fn guard_self_test_parser_bites() {
     // A parser that accepts anything proves nothing, so exercise its edges.
     let keys = error_code_keys();
-    // 2026-12-14 (Quote 66): 6 operator-triage family alarms in
-    // `error_code_alarm_groups`, backed by all 20 `error_code_alerts` filters +
-    // `hot_path_02` filter (zero error-code filters dropped). 2026-12-25 (noise
-    // lock §2.26 row 3): plus one alarm each for three once-only codes.
+    // 2026-12-30 (Quote 73, 10-alarm Free Tier): 2 alarms in
+    // `error_code_alarm_groups` (`proc-01` and unified `data-loss`), backed by
+    // all 20 `error_code_alerts` filters + `hot_path_02` filter (zero filters dropped).
     assert_eq!(
         keys.len(),
-        9,
-        "error_code_alarm_groups key extraction expected 9 alarms, found {}: {keys:?}",
+        2,
+        "error_code_alarm_groups key extraction expected 2 alarms (proc-01, data-loss), found {}: {keys:?}",
         keys.len()
     );
     assert!(keys.iter().all(|k| !k.contains(' ')), "keys must be slugs");
@@ -439,48 +406,40 @@ fn safe_log_dir_on_the_server() -> String {
 
 /// Until 2026-12-24 the help text of these alarms sent the reader to
 /// `data/spill`, a different folder, while the disk may be full.
+/// Under Quote 73 (2026-12-30), WS-SPILL-01/02 stay in `error-code-alarms.tf`
+/// feeding `errcode-data-loss` and must continue naming `/opt/tickvault/data/ws_wal`.
 #[test]
 fn test_regression_safe_log_alarms_name_the_folder_the_code_writes() {
     let dir = safe_log_dir_on_the_server();
     assert_eq!(dir, "/opt/tickvault/data/ws_wal");
-    let tf = |name: &str| repo_file(&format!("deploy/aws/terraform/{name}"));
+    let codes = repo_file("deploy/aws/terraform/error-code-alarms.tf");
     let line_with = |body: &str, needle: &str| -> String {
         body.lines()
             .find(|l| l.contains(needle))
             .unwrap_or_else(|| panic!("no alarm text contains {needle:?}"))
             .to_string()
     };
-    let retention = tf("loss-and-retention-alarms.tf");
-    let codes = tf("error-code-alarms.tf");
-    let groups = tf("loss-group-alarms.tf");
     for text in [
-        line_with(&retention, "\"THE WRITE-AHEAD LOG"),
         line_with(&codes, "\"WS-SPILL-01: "),
         line_with(&codes, "\"WS-SPILL-02: "),
-        // The one spill text CloudWatch shows: the two above are per-code notes.
-        line_with(&codes, "\"Coded WAL spill or replay deferral"),
-        line_with(&groups, "unknown WAL magic: STOP"),
     ] {
         assert!(text.contains(&dir), "must name {dir}: {text}");
     }
 }
 
-/// A frame the safe log refuses usually still reaches the database through the
-/// live queue, so neither message may say prices were lost.
+/// Kept database/data-loss phrases must point the operator at the server log
+/// line without leaking internal identifiers.
 #[test]
-fn test_regression_safe_log_messages_say_backup_copy_not_lost_prices() {
-    for key in ["durable-floor-breach", "dhan-wal-dropped"] {
+fn test_regression_kept_wal_and_data_loss_phrases_point_to_server_log() {
+    for key in ["questdb-wal-suspended", "errcode-data-loss"] {
         let phrase = ALARM_PHRASES
             .iter()
             .find(|(k, _)| *k == key)
             .unwrap_or_else(|| panic!("{key} has no phrase"))
             .1;
-        assert!(phrase.contains("backup copy"), "{key}: {phrase}");
         assert!(
-            phrase.contains("check the free disk space"),
-            "{key}: {phrase}"
+            phrase.contains("server log line"),
+            "{key}: must point to server log line: {phrase}"
         );
-        assert!(!phrase.contains("lost"), "{key}: {phrase}");
-        assert!(!phrase.contains("gone"), "{key}: {phrase}");
     }
 }

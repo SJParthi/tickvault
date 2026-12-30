@@ -1719,6 +1719,9 @@ pub const MCX_ARRIVAL_GRACE_SECS: u32 = 240;
 /// (`24 * 3_600 + 35 * 60 = 88_500 s`).
 pub const SCHEDULED_DAILY_STOP_SESSION_SECS_IST: u32 = 24 * 3_600 + 35 * 60;
 
+/// NSE-only scheduled daily EC2 stop (`16:30 IST` = `59_400` s, Quote 73).
+pub const SCHEDULED_DAILY_STOP_NSE_SECS_IST: u32 = 16 * 3_600 + 30 * 60;
+
 /// Phase 0 Item 20 — seconds-of-day (IST) at which the orphan-position
 /// watchdog fires: 15:40:00 = 15 × 3600 + 40 × 60 = 56_400. The 5-minute
 /// headroom before the 15:45 close lets the DETECT → AUDIT → Telegram
@@ -4856,6 +4859,7 @@ mod tests {
         );
         assert!(MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS < SECONDS_PER_DAY);
         assert_eq!(SCHEDULED_DAILY_STOP_SESSION_SECS_IST, 88_500);
+        assert_eq!(SCHEDULED_DAILY_STOP_NSE_SECS_IST, 59_400);
         // NSE/BSE persist window constants must stay completely unchanged.
         assert_eq!(TICK_PERSIST_START_SECS_OF_DAY_IST, 32_400);
         assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_700);

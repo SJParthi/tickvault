@@ -194,21 +194,7 @@ resource "aws_lambda_permission" "aws_waste_check" {
 # run" page. It needs no action: ok_actions is empty, the alarm settles once
 # two days have an invocation, and it pages again only if the schedule is
 # dropped. Shipping it with actions off would need a manual step to arm it.
-resource "aws_cloudwatch_metric_alarm" "aws_waste_check_not_invoked" {
-  alarm_name          = "tv-${var.environment}-aws-waste-check-not-invoked"
-  alarm_description   = "The daily AWS waste check did NOT RUN for 2 days - its EventBridge schedule was dropped or disabled (the 2026-07-02 scheduler-drop class). While it is not running, a disk or IP billing money while doing nothing goes unreported. Right after the alarm is first created it fires once by itself (no run yet); that page needs no action."
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 2
-  datapoints_to_alarm = 2
-  metric_name         = "Invocations"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "breaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.aws_waste_check.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = []
-}
+# alarm "aws_waste_check_not_invoked" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; daily waste-check Lambda & 18:07 IST schedule
+# remain active).
+

@@ -160,29 +160,24 @@ fn nothing_is_charted_that_can_never_publish() {
 fn the_lane_row_actually_exists_and_is_substantial() {
     // Non-vacuity: the first check passes trivially against an empty selector,
     // which would also silence every kept page that reads an EMF metric.
-    // Quote 66 (2026-12-14): EMF ships the 9 live gauges only; the 14 loss/drop
-    // counters moved onto sparse `> 0` `/metrics` log filters (zero paging lost).
+    // Quote 66 (2026-12-14): EMF shipped 9 live gauges; Quote 73 (2026-12-30,
+    // sub-₹2,500/mo stack): EMF ships the exact 3 Free-Tier live gauges read by
+    // the kept alarms (local /metrics keeps 100%).
     let selected = emf_selected_names(&read(AGENT_CONFIG));
     for required in [
         "tv_questdb_disconnected_seconds",
-        "tv_token_remaining_seconds",
-        "tv_boot_completed",
-        "tv_daily_pnl",
         "tv_questdb_wal_suspended_tables",
-        "tv_spill_dir_free_bytes",
-        "tv_dhan_feed_stack_up",
-        "tv_dhan_ws_alive_connections",
         "tv_dhan_feed_last_tick_age_secs",
     ] {
         assert!(
             selected.iter().any(|s| s == required),
-            "{required} must stay EMF-selected: a live gauge page Quote 53/66 keeps reads it"
+            "{required} must stay EMF-selected: a live gauge page Quote 73 keeps reads it"
         );
     }
     assert_eq!(
         selected.len(),
-        9,
-        "expected exactly the 9 live EMF gauges in {AGENT_CONFIG} (Quote 66), parsed {}: {selected:?}",
+        3,
+        "expected exactly the 3 Quote 73 live EMF gauges in {AGENT_CONFIG}, parsed {}: {selected:?}",
         selected.len()
     );
 }

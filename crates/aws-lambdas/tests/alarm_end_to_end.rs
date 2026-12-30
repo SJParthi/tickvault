@@ -321,18 +321,21 @@ fn alarms_tf() -> String {
 
 /// Per filter: the error that must trip it and the alarm it must raise,
 /// written by hand so the terraform is checked against something else.
+/// Quote 73 (2026-12-30, 10-alarm CloudWatch Free Tier): all 21 coded-error
+/// filters remain live; `proc-01` routes to `errcode-proc-01` and all other
+/// 20 coded-error filters route to the unified `errcode-data-loss` alarm.
 fn pages() -> Vec<(&'static str, Coded, &'static str)> {
     let with = |code, source| Coded {
         source: Some(source),
         ..coded(code)
     };
     vec![
-        ("dh-901", coded("DH-901"), "errcode-recoverable"),
-        ("auth-gap-04", coded("AUTH-GAP-04"), "errcode-recoverable"),
+        ("dh-901", coded("DH-901"), "errcode-data-loss"),
+        ("auth-gap-04", coded("AUTH-GAP-04"), "errcode-data-loss"),
         (
             "storage-gap-05",
             coded("STORAGE-GAP-05"),
-            "errcode-recoverable",
+            "errcode-data-loss",
         ),
         ("proc-01", coded("PROC-01"), "errcode-proc-01"),
         (
@@ -341,71 +344,59 @@ fn pages() -> Vec<(&'static str, Coded, &'static str)> {
             "errcode-data-loss",
         ),
         ("hot-path-02", coded("HOT-PATH-02"), "errcode-data-loss"),
-        (
-            "ws-spill-01",
-            coded("WS-SPILL-01"),
-            "errcode-spill-deferral",
-        ),
-        (
-            "ws-spill-02",
-            coded("WS-SPILL-02"),
-            "errcode-spill-deferral",
-        ),
+        ("ws-spill-01", coded("WS-SPILL-01"), "errcode-data-loss"),
+        ("ws-spill-02", coded("WS-SPILL-02"), "errcode-data-loss"),
         (
             "aggregator-stall-01",
             coded("AGGREGATOR-STALL-01"),
-            "errcode-live-feed",
+            "errcode-data-loss",
         ),
         (
             "hot-path-stall-01",
             coded("HOT-PATH-STALL-01"),
-            "errcode-live-feed",
+            "errcode-data-loss",
         ),
-        (
-            "clock-skew-01",
-            coded("CLOCK-SKEW-01"),
-            "errcode-clock-skew-01",
-        ),
+        ("clock-skew-01", coded("CLOCK-SKEW-01"), "errcode-data-loss"),
         (
             "dhan-feed-time-01",
             coded("DHAN-FEED-TIME-01"),
-            "errcode-dhan-feed-time-01",
+            "errcode-data-loss",
         ),
-        ("risk-gap-03", coded("RISK-GAP-03"), "errcode-live-feed"),
+        ("risk-gap-03", coded("RISK-GAP-03"), "errcode-data-loss"),
         (
             "auth-gap-05-remint-failed",
             Coded {
                 cooldown_skip: Some(false),
                 ..coded("AUTH-GAP-05")
             },
-            "errcode-boot-auth-oms",
+            "errcode-data-loss",
         ),
-        ("boot-02", coded("BOOT-02"), "errcode-boot-auth-oms"),
-        ("boot-03", coded("BOOT-03"), "errcode-boot-auth-oms"),
+        ("boot-02", coded("BOOT-02"), "errcode-data-loss"),
+        ("boot-03", coded("BOOT-03"), "errcode-data-loss"),
         (
             "oms-gap-06",
             with("OMS-GAP-06", "runtime_respawn"),
-            "errcode-boot-auth-oms",
+            "errcode-data-loss",
         ),
         (
             "ws-gap-03-universe-collapse",
             with("WS-GAP-03", "fell_back_to_indices"),
-            "errcode-universe-xverify",
+            "errcode-data-loss",
         ),
         (
             "ws-gap-03-xverify-vacuous",
             with("WS-GAP-03", "xverify_vacuous"),
-            "errcode-universe-xverify",
+            "errcode-data-loss",
         ),
         (
             "ws-gap-03-xverify-failed",
             with("WS-GAP-03", "xverify_failed"),
-            "errcode-universe-xverify",
+            "errcode-data-loss",
         ),
         (
             "ws-gap-03-xverify-diverged",
             with("WS-GAP-03", "xverify_diverged"),
-            "errcode-universe-xverify",
+            "errcode-data-loss",
         ),
     ]
 }

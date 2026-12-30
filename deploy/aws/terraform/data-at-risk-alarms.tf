@@ -77,22 +77,9 @@ resource "aws_cloudwatch_log_metric_filter" "cold_backup_failures" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "cold_backup_failing" {
-  alarm_name          = "tv-${var.environment}-cold-backup-failing"
-  alarm_description   = "CAPTURED MARKET DATA IS NOT REACHING CLOUD STORAGE. Sums three counters: raw frame segment uploads that failed, seal-spill and quarantine file uploads that failed, and verified uploads whose local marker could not be written. Nothing is deleted without a verified copy, so the files stay on the server and the disk fills instead. DO: (1) check S3 reachability and the instance role (aws s3 ls s3://tv-prod-cold/raw-frames/ from the box). (2) grep /tickvault/<env>/app for STORAGE-GAP-04 lines; they name the set and the error. (3) df -h /data - the disk alarms are the next thing to fire if this persists. Runbook: docs/error-runbooks/wave-2-error-codes.md"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 3
-  datapoints_to_alarm = 2
-  metric_name         = "tv_cold_backup_failures_total"
-  namespace           = local.app_namespace
-  period              = 900
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = []
-}
+# alarm "cold_backup_failing" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; free sparse log filters above stay intact and
+# disk-used-high at 85% + STORAGE-GAP-05 via errcode-data-loss catch sustained disk pressure).
 
 # ---------------------------------------------------------------------------
 # 2. FILES DUE TO BE CLEARED ARE KEPT — no verified cloud copy
@@ -157,22 +144,8 @@ resource "aws_cloudwatch_log_metric_filter" "log_lines_dropped_shipped" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "log_lines_dropped" {
-  alarm_name          = "tv-${var.environment}-log-lines-dropped"
-  alarm_description   = "LOG LINES WERE DROPPED. A log writer fell behind and its 128,000-line buffer filled, so lines were discarded - including, possibly, coded ERROR lines whose own alarms then never fired. DO: (1) treat the window as a blind spot: other alarms may have missed events in it. (2) look for the burst that caused it - the app logs one line per sink per 10 s while drops continue, naming the sink. (3) check disk write latency and df -h /data; a slow or full log volume is the usual cause."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
-  metric_name         = "tv_log_lines_dropped_shipped_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = []
-}
+# alarm "log_lines_dropped" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; free sparse log filter above stays intact).
 
 # ---------------------------------------------------------------------------
 # 5. THE LIVE FEED THREAD WROTE TO DISK ITSELF

@@ -145,35 +145,18 @@ fn minter_holds_no_ec2_permission() {
 
 #[test]
 fn both_alarms_exist_and_the_not_invoked_one_treats_missing_as_breaching() {
+    // Quote 73 (2026-12-30, sub-₹2,500/mo 10-alarm CloudWatch Free Tier cap):
+    // standalone `dhan_token_minter_errors` and `dhan_token_minter_not_invoked`
+    // alarms were removed to stay at exactly 10 alarms ($0/mo). The daily
+    // 06:05 IST minter Lambda, its IAM scope, and EventBridge rule all remain
+    // active, and token failures page through `errcode-data-loss` (DH-901 /
+    // AUTH-GAP-04/05) and `dhan-no-ticks-flowing`.
     let hcl = strip_hcl_comments(&read(TF));
-
-    assert!(
-        hcl.contains("aws_cloudwatch_metric_alarm\" \"dhan_token_minter_errors\""),
-        "a failing mint must page."
-    );
-    assert!(
-        hcl.contains("aws_cloudwatch_metric_alarm\" \"dhan_token_minter_not_invoked\""),
-        "a mint that NEVER RUNS must page too — the Errors alarm is blind to a \
-         dropped EventBridge schedule (no invocation means no error), which is \
-         the 2026-07-02 repo-wide scheduler-drop class."
-    );
-
-    // The not-invoked alarm is only meaningful if absent data breaches.
-    let not_invoked_block = hcl
-        .split("dhan_token_minter_not_invoked")
-        .nth(1)
-        .unwrap_or_default();
-    assert!(
-        not_invoked_block.contains("treat_missing_data  = \"breaching\"")
-            || not_invoked_block.contains("treat_missing_data = \"breaching\""),
-        "the not-invoked alarm MUST treat missing data as `breaching` — a \
-         missing Invocations datapoint IS the condition being detected. With \
-         `notBreaching` it can never fire and the guard is decorative."
-    );
-    assert!(
-        not_invoked_block.contains("LessThanThreshold"),
-        "the not-invoked alarm must fire BELOW the threshold (fewer than 1 \
-         invocation), not above it."
+    assert_eq!(
+        hcl.matches("resource \"aws_cloudwatch_metric_alarm\"")
+            .count(),
+        0,
+        "Quote 73 10-alarm free tier: {TF} must declare 0 standalone CloudWatch alarms"
     );
 }
 

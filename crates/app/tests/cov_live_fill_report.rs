@@ -268,12 +268,14 @@ proptest! {
 
     #[test]
     fn test_wake_after_stop_window_lands_exactly_at_window_end(sod in 0u32..86_400) {
+        let first_blocked = STOP_START - REPORT_ATTEMPT_TIMEOUT_SECS as u32 - 60;
         match wake_after_stop_window(sod, true) {
             Some(secs) => {
+                prop_assert!(sod >= first_blocked && sod < STOP_END);
                 prop_assert_eq!(u64::from(sod) + secs, u64::from(STOP_END));
                 prop_assert!(attempt_fits_outside_session(STOP_END));
             }
-            None => prop_assert!(attempt_fits_outside_session(sod) || sod >= STOP_END),
+            None => prop_assert!(sod < first_blocked || sod >= STOP_END),
         }
         prop_assert_eq!(wake_after_stop_window(sod, false), None);
     }

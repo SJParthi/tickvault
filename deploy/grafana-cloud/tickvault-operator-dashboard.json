@@ -36,31 +36,16 @@
         "y": 0
       },
       "id": 1,
-      "title": "Health at a Glance (CloudWatch Tickvault/Prod \u2014 60s EMF gauges + sparse >0 filters)",
+      "title": "Health at a Glance (CloudWatch 3 Free-Tier EMF + sparse >0 filters + $0 QuestDB PDC)",
       "type": "row"
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
-          "mappings": [
-            {
-              "options": {
-                "0": {
-                  "color": "red",
-                  "text": "DOWN"
-                },
-                "1": {
-                  "color": "green",
-                  "text": "UP"
-                }
-              },
-              "type": "value"
-            }
-          ],
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -74,7 +59,7 @@
               }
             ]
           },
-          "noValue": "NO DATA (STALE)"
+          "noValue": "0 (IDLE)"
         }
       },
       "gridPos": {
@@ -84,26 +69,20 @@
         "y": 1
       },
       "id": 2,
-      "title": "Dhan Live Feed Stack",
+      "title": "Ticks Accepted (Latest Min, $0 PDC)",
       "type": "stat",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_dhan_feed_stack_up",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ticks_accepted FROM host_capacity_minute WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 1;",
+          "refId": "A"
         }
       ],
-      "timeFrom": "10m",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false
@@ -112,25 +91,30 @@
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
+          "unit": "percent",
           "thresholds": {
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "green",
                 "value": null
               },
               {
-                "color": "green",
-                "value": 1
+                "color": "yellow",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 90
               }
             ]
           },
-          "noValue": "NO DATA (STALE)"
+          "noValue": "NO DATA"
         }
       },
       "gridPos": {
@@ -140,26 +124,20 @@
         "y": 1
       },
       "id": 3,
-      "title": "Alive Dhan WS Sockets",
+      "title": "Host CPU Busy % ($0 PDC)",
       "type": "stat",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_dhan_ws_alive_connections",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT host_cpu_busy_pct FROM host_capacity_minute WHERE ts >= date_trunc('day', dateadd('m', -120, now())) ORDER BY ts DESC LIMIT 1;",
+          "refId": "A"
         }
       ],
-      "timeFrom": "10m",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false
@@ -379,12 +357,11 @@
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -393,16 +370,12 @@
                 "value": null
               },
               {
-                "color": "yellow",
-                "value": 7200
-              },
-              {
                 "color": "green",
-                "value": 14400
+                "value": 1
               }
             ]
           },
-          "noValue": "NO DATA (STALE)"
+          "noValue": "NO DATA"
         }
       },
       "gridPos": {
@@ -412,26 +385,20 @@
         "y": 1
       },
       "id": 7,
-      "title": "Dhan Token Remaining",
+      "title": "Dhan Token Generation ($0 PDC)",
       "type": "stat",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_token_remaining_seconds",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT generation FROM token_event_audit WHERE ts >= date_trunc('day', dateadd('m', -120, now())) AND outcome IN ('adopted', 'adopted_unverified', 'renewed', 'logged_in') AND expires_at > dateadd('m', 330, now()) ORDER BY ts DESC LIMIT 1;",
+          "refId": "A"
         }
       ],
-      "timeFrom": "10m",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false
@@ -440,8 +407,8 @@
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
@@ -450,20 +417,20 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "green",
                 "value": null
               },
               {
                 "color": "yellow",
-                "value": 10737418240
+                "value": 21474836480
               },
               {
-                "color": "green",
-                "value": 21474836480
+                "color": "red",
+                "value": 32212254720
               }
             ]
           },
-          "noValue": "NO DATA (STALE)"
+          "noValue": "NO DATA"
         }
       },
       "gridPos": {
@@ -473,26 +440,20 @@
         "y": 5
       },
       "id": 8,
-      "title": "Spill Dir Free Space",
+      "title": "QuestDB Disk Footprint ($0 PDC)",
       "type": "stat",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_spill_dir_free_bytes",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT sum(disk_bytes) FROM (SELECT table_name, disk_bytes FROM table_storage_daily WHERE ts >= dateadd('d', -30, dateadd('m', 330, now())) AND measured = true LATEST ON ts PARTITION BY table_name);",
+          "refId": "A"
         }
       ],
-      "timeFrom": "10m",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false
@@ -501,12 +462,12 @@
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
-          "noValue": "NO DATA (STALE)",
+          "noValue": "0",
           "unit": "currencyINR",
           "thresholds": {
             "mode": "absolute",
@@ -530,26 +491,20 @@
         "y": 5
       },
       "id": 9,
-      "title": "Daily P&L Before Fees (INR)",
+      "title": "Daily P&L Before Fees (INR, $0 PDC)",
       "type": "stat",
-      "timeFrom": "10m",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_daily_pnl",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT realized_pnl + unrealized_pnl FROM pnl_audit WHERE ts >= date_trunc('day', dateadd('m', -120, now())) AND security_id = 0 ORDER BY ts DESC LIMIT 1;",
+          "refId": "A"
         }
       ],
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false
@@ -558,8 +513,8 @@
     },
     {
       "datasource": {
-        "type": "cloudwatch",
-        "uid": "${DS_CLOUDWATCH}"
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
       },
       "fieldConfig": {
         "defaults": {
@@ -576,7 +531,7 @@
               }
             ]
           },
-          "noValue": "NO DATA (STALE)"
+          "noValue": "0"
         }
       },
       "gridPos": {
@@ -586,26 +541,20 @@
         "y": 5
       },
       "id": 10,
-      "title": "Boot Completed",
+      "title": "Premarket Checks Logged ($0 PDC)",
       "type": "stat",
       "targets": [
         {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_boot_completed",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Minimum"
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count(check_name) FROM premarket_checks WHERE ts >= date_trunc('day', dateadd('m', -120, now()));",
+          "refId": "A"
         }
       ],
-      "timeFrom": "10m",
       "options": {
         "reduceOptions": {
           "calcs": [
-            "last"
+            "lastNotNull"
           ],
           "fields": "",
           "values": false

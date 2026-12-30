@@ -1,15 +1,15 @@
-//! Pure-Rust, zero-unsafe 3 GiB emergency disk ballast (`host-tuning apply`).
+//! Pure-Rust, zero-unsafe 1 GiB emergency disk ballast (`host-tuning apply`).
 //!
 //! Pre-allocates real filesystem extents (`fallocate(2)` via `rustix::fs`, never
 //! sparse `set_len`) at `/var/lib/tickvault/emergency-ballast.bin` (outside
 //! `/opt/tickvault/data`, `0600`, `root:root`) so that if QuestDB or logs ever
 //! fill the root volume to 100%, unlinking this single file instantly returns
-//! 3 GiB of real space for recovery (`emergency-fs-recover.yml` or
+//! 1 GiB of real space for recovery (`emergency-fs-recover.yml` or
 //! `tickvault-host host-tuning release-ballast`).
 //!
 //! Safety gates prevent the ballast from ever causing false disk-pressure alerts:
-//! - Only allocates when free space is at least [`BALLAST_MIN_FREE_BYTES`] (25 GiB,
-//!   keeping headroom above the 20 GiB CloudWatch alarm) AND projected post-alloc
+//! - Only allocates when free space is at least [`BALLAST_MIN_FREE_BYTES`] (10 GiB,
+//!   scaled for the 40 GB gp3 root volume under Quote 73) AND projected post-alloc
 //!   disk usage stays strictly below [`BALLAST_MAX_POST_ALLOC_USED_PCT`] (70%,
 //!   below `pressure_high_water_pct = 75%`).
 //! - Setting `TV_DISK_BALLAST=off` in `/etc/tickvault/host-tuning.env` removes any
@@ -27,11 +27,11 @@ pub(super) const DEFAULT_BALLAST_PATH: &str = "/var/lib/tickvault/emergency-ball
 pub(super) const BALLAST_PATH_ENV: &str = "TV_DISK_BALLAST_PATH";
 /// Rollback environment switch (`TV_DISK_BALLAST=off` deletes & disables ballast).
 pub(super) const BALLAST_SWITCH_ENV: &str = "TV_DISK_BALLAST";
-/// 3 GiB real allocated extents (2.0% of the 150 GB gp3 volume).
-pub(super) const BALLAST_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-/// Minimum free bytes required BEFORE allocating (25 GiB > 20 GiB alarm + 3 GiB ballast).
+/// 1 GiB real allocated extents (2.5% of the 40 GB gp3 root volume, Quote 73).
+pub(super) const BALLAST_BYTES: u64 = 1024 * 1024 * 1024;
+/// Minimum free bytes required BEFORE allocating (10 GiB on 40 GB gp3 root, Quote 73).
 #[cfg(any(target_os = "linux", test))]
-pub(super) const BALLAST_MIN_FREE_BYTES: u64 = 25 * 1024 * 1024 * 1024;
+pub(super) const BALLAST_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Maximum allowed projected disk-used percentage AFTER allocating (strictly below 75% pressure).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const BALLAST_MAX_POST_ALLOC_USED_PCT: u64 = 70;
@@ -442,16 +442,25 @@ mod tests {
     #[test]
     fn test_allocation_is_safe_enforces_free_floor_and_70pct_ceiling() {
         let gib = 1024 * 1024 * 1024_u64;
-        // Healthy 150 GiB volume with 90 GiB free (40% used -> 42% after 3 GiB): safe.
-        assert!(allocation_is_safe(90 * gib, 150 * gib, 3 * gib));
-        // Below 25 GiB free floor: refused.
-        assert!(!allocation_is_safe(24 * gib, 150 * gib, 3 * gib));
-        // 48 GiB free on 150 GiB -> 45 GiB free after 3 GiB = 70.0% used (not strictly < 70%): refused.
-        assert!(!allocation_is_safe(48 * gib, 150 * gib, 3 * gib));
-        // 49 GiB free on 150 GiB -> 46 GiB free after 3 GiB = 69.3% used (< 70%): safe.
-        assert!(allocation_is_safe(49 * gib, 150 * gib, 3 * gib));
+        assert_eq!(BALLAST_BYTES, gib);
+        assert_eq!(BALLAST_MIN_FREE_BYTES, 10 * gib);
+        assert_eq!(BALLAST_MAX_POST_ALLOC_USED_PCT, 70);
+        // Healthy 40 GiB gp3 volume with 24 GiB free (40% used -> 42.5% after 1 GiB): safe.
+        assert!(allocation_is_safe(24 * gib, 40 * gib, BALLAST_BYTES));
+        // Below 10 GiB free floor: refused.
+        assert!(!allocation_is_safe(9 * gib, 40 * gib, BALLAST_BYTES));
+        // 13 GiB free on 40 GiB -> 12 GiB free after 1 GiB = 70.0% used (not strictly < 70%): refused.
+        assert!(!allocation_is_safe(13 * gib, 40 * gib, BALLAST_BYTES));
+        // 14 GiB free on 40 GiB -> 13 GiB free after 1 GiB = 67.5% used (< 70%): safe.
+        assert!(allocation_is_safe(14 * gib, 40 * gib, BALLAST_BYTES));
+        // Healthy 150 GiB volume with 90 GiB free: safe.
+        assert!(allocation_is_safe(90 * gib, 150 * gib, BALLAST_BYTES));
+        // Small 20 GiB volume where post-alloc used is < 70% (60% / 55%), so
+        // `BALLAST_MIN_FREE_BYTES` (10 GiB) is the SOLE gate (kills `<` -> `<=` or removal).
+        assert!(!allocation_is_safe(9 * gib, 20 * gib, BALLAST_BYTES));
+        assert!(allocation_is_safe(10 * gib, 20 * gib, BALLAST_BYTES));
         // Zero total volume: refused.
-        assert!(!allocation_is_safe(100 * gib, 0, 3 * gib));
+        assert!(!allocation_is_safe(100 * gib, 0, BALLAST_BYTES));
     }
 
     #[cfg(target_os = "linux")]
@@ -489,7 +498,7 @@ mod tests {
         let logs = Mutex::new(Vec::<String>::new());
         let emit = |msg: &str| logs.lock().expect("log lock").push(msg.to_string());
 
-        // Only expect allocation if this test host's /tmp passes the 25 GiB / <70% safety gate.
+        // Only expect allocation if this test host's /tmp passes the 10 GiB / <70% safety gate.
         let safe = match probe_disk_free_bytes(&dir) {
             DiskHealthOutcome::Ok {
                 free_bytes,

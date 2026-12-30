@@ -129,16 +129,16 @@ ssm_run() {
     --query 'StandardOutputContent' --output text 2>/dev/null
 }
 
-# --- up-window (UTC trading day): 03:00-18:55 UTC = 08:30-00:25 IST ----------
-# Stops 10m before 00:35 IST daily_stop; stop tail is 18:55-19:25 UTC (00:25-00:55 IST).
+# --- up-window (UTC trading day): 03:00-10:50 UTC = 08:30-16:20 IST ----------
+# Stops 10m before 16:30 IST daily_stop; stop tail is 10:50-11:20 UTC (16:20-16:50 IST).
 is_box_up_window() {
   local h m dow t
   h=$(date -u +%H); m=$(date -u +%M)
   dow=$(date -u +%u)   # 1=Mon..7=Sun (UTC trading day; avoids Sat/Mon IST wrap)
   t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 300 ] && [ "$t" -lt 1855 ]
+  [ "$dow" -le 5 ] && [ "$t" -ge 300 ] && [ "$t" -lt 1050 ]
 }
-is_stop_tail() { local h m dow t; h=$(date -u +%H); m=$(date -u +%M); dow=$(date -u +%u); t=$((10#$h * 100 + 10#$m)); [ "$dow" -le 5 ] && [ "$t" -ge 1855 ] && [ "$t" -le 1925 ]; }
+is_stop_tail() { local h m dow t; h=$(date -u +%H); m=$(date -u +%M); dow=$(date -u +%u); t=$((10#$h * 100 + 10#$m)); [ "$dow" -le 5 ] && [ "$t" -ge 1050 ] && [ "$t" -le 1120 ]; }
 
 # --- did the owner stop the box himself? (Quote 69 row 10) Also run by deploy-aws.yml
 # The note names the operating day (from 08:30 IST = 03:00 UTC) of his stop. An
@@ -211,15 +211,15 @@ elif [ "$STATE" = "stopped" ]; then
       note_issue "EC2 instance stopped and the trading calendar ${CAL} is unreadable — not starting it after 09:00 IST (today could be a holiday)"
     else
       LAUNCHED=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].LaunchTime' --output text 2>/dev/null || echo "")
-      if [ -n "$LAUNCHED" ] && [ "$(date -u -d "$LAUNCHED - 3 hours" +%F 2>/dev/null)" = "$TODAY_IST" ]; then note_issue "EC2 instance started today at $(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%H:%M) IST and was stopped before 00:35 IST (a person or a guard; the 08:30 auto-start is not at fault). Autopilot is starting it again now"; else diagnose_eventbridge_start; fi
+      if [ -n "$LAUNCHED" ] && [ "$(date -u -d "$LAUNCHED - 3 hours" +%F 2>/dev/null)" = "$TODAY_IST" ]; then note_issue "EC2 instance started today at $(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%H:%M) IST and was stopped before 16:30 IST (a person or a guard; the 08:30 auto-start is not at fault). Autopilot is starting it again now"; else diagnose_eventbridge_start; fi
       if aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1; then
-        note_heal "started EC2 instance (was stopped during the 08:30-00:35 IST up-window)"
+        note_heal "started EC2 instance (was stopped during the 08:30-16:30 IST up-window)"
       else
         note_issue "EC2 instance stopped during up-window and start-instances failed"
       fi
     fi
   else
-    note_ok "EC2 instance stopped (expected — outside the 08:30-00:35 IST up-window)"
+    note_ok "EC2 instance stopped (expected — outside the 08:30-16:30 IST up-window)"
   fi
   STATE="stopped"
 elif [ "$STATE" = "None" ] || [ -z "$STATE" ]; then
@@ -266,7 +266,7 @@ elif [ "$STATE" = "stopping" ]; then
   if ! is_box_up_window || owner_keeps_it_off || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(date -u -d '-3 hours' +%F)\""; then
     note_ok "EC2 instance stopping (expected — schedule boundary or NSE holiday)"
   else
-    note_issue "EC2 instance state=stopping during the 08:30-00:35 IST up-window"
+    note_issue "EC2 instance state=stopping during the 08:30-16:30 IST up-window"
   fi
 else
   note_issue "EC2 instance state=$STATE (not running/stopped)"

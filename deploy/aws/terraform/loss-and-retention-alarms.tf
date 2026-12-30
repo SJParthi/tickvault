@@ -185,97 +185,9 @@ resource "aws_cloudwatch_log_metric_filter" "depth_rows_spilled_sparse" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
-  alarm_name        = "tv-${var.environment}-market-data-persistence-loss"
-  alarm_description = "TICK or DEPTH ROWS DID NOT REACH QUESTDB. Sums three counters: tick rows refused, depth rows dropped, ILP pending rows discarded. These are the PERSISTENCE result, not the rescue chain - the spill/replay tier has its own alarms and those rows are recoverable; these are not. Depth rows that reached the rescue tier are SUBTRACTED here, so this counts only rows that were dropped and NOT rescued: a rescued row is deferred and replays, it is not lost. DO: (1) check QuestDB first - ILP flush latency, tv_questdb_wal_suspended_tables, df -h /data. (2) grep /tickvault/<env>/app for HOT-PATH-02 lines; they name the feed, the stage and the row count. (3) the raw frames remain in the write-ahead log, so a bounded window may be replayable by hand. Runbook: docs/error-runbooks/wave-1-error-codes.md"
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  # M-of-N since 2026-08-28. Was evaluation_periods = 1, which re-entered
-  # ALARM on every window with a non-zero delta: a flapping condition paged the
-  # operator once per period all session (five alarms on a ~7-minute loop on
-  # 2026-08-28). With 1-of-3 the FIRST breach still pages immediately - so
-  # detection is not delayed by a single second - but the alarm stays in ALARM
-  # through interleaved zero windows instead of resolving and re-firing.
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  # notBreaching: the box is stopped outside 08:30-17:30 IST weekdays and these
-  # counters only move under live traffic, so no-data is the normal overnight
-  # state and `breaching` would page every night. This alarm reports LOST ROWS,
-  # never silence.
-  treat_missing_data = "notBreaching"
-  alarm_actions      = local.app_alarm_actions
-  # NO ok_actions. Cumulative loss counters: a delta returning to zero means no
-  # ADDITIONAL rows were lost, never that the lost ones came back (Rule 11).
-  ok_actions = []
-
-  # Metric math SUM, with each leg's own metric NOT returned so only the total
-  # drives the alarm state. FILL(m,0) on every leg is load-bearing: an
-  # expression over sparse series evaluates to no-data if ANY leg is missing,
-  # and a counter that legitimately did not increment in the window has no
-  # sample - without FILL, healthy legs would silence a failing leg.
-  #
-  # m_pers combines the 2 additive persistence-loss counters via sparse > 0
-  # /metrics log filters. m3 is depth rows dropped MINUS depth rows rescued to
-  # the spill tier (m3b).
-  #
-  # 2026-09-02: this leg read the raw drop counter, and on that day it
-  # fired on 126,655,860 rows while the rescue counter read 126,655,860 --
-  # identical to the row. Every row this alarm called LOST had been saved.
-  # Four of the five legs were zero, so the page was 100% false, and its
-  # own description above still claimed depth had no spill tier at all --
-  # true when this was written, false since the depth rescue path landed.
-  #
-  # Clamped at zero with IF (not MAX over an array -- element-wise MAX of
-  # two series is not a construct worth betting a LOSS alarm on) because
-  # the two counters are sampled independently: a drop counted just
-  # before its rescue would otherwise make this leg negative and MASK
-  # real loss on another leg. Clamping fails toward paging.
-  metric_query {
-    id          = "persistence_loss_total"
-    expression  = "FILL(m_pers,0)+IF(FILL(m3,0)-FILL(m3b,0)>0,FILL(m3,0)-FILL(m3b,0),0)"
-    label       = "tick/depth rows lost at persistence (all three mechanisms)"
-    return_data = true
-  }
-
-  metric_query {
-    id          = "m_pers"
-    return_data = false
-    metric {
-      metric_name = "tv_market_data_persistence_loss_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m3"
-    return_data = false
-    metric {
-      metric_name = "tv_depth_rows_dropped_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m3b"
-    return_data = false
-    metric {
-      # The RESCUE counterpart of m3. Subtracted, never summed: a dropped row
-      # that reached the spill tier is deferred, not lost, and replays later.
-      metric_name = "tv_depth_rows_spilled_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-}
+# alarm "market_data_persistence_loss" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap). Persistence loss continues paging via HOT-PATH-02
+# routed through errcode-data-loss; sparse log filters above remain intact.
 
 # ---------------------------------------------------------------------------
 # 3. THE DURABLE FLOOR WAS BREACHED — one composite over THREE counters
@@ -332,26 +244,9 @@ resource "aws_cloudwatch_log_metric_filter" "durable_floor_breach" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "durable_floor_breach" {
-  alarm_name          = "tv-${var.environment}-durable-floor-breach"
-  alarm_description   = "THE WRITE-AHEAD LOG (the backup copy of incoming frames) FAILED. Sums three counters: WAL write errors, raw frames the WAL refused, and WAL segments unreadable at boot replay. READ THE LOG BEFORE ASSUMING LOSS: a refused frame usually still reached QuestDB through the live ring, so what is missing is its backup copy; only a frame the ring refused too (field lost_on_this_socket) is gone. DO: (1) NOW: df -h /opt/tickvault/data and ls -la /opt/tickvault/data/ws_wal - a full or unwritable volume is the usual cause. (2) grep /tickvault/<env>/app for WS-SPILL-01 / WS-SPILL-02. (3) unreadable segments at boot mean a prior session died mid-append; record the window, those frames cannot be replayed. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
-  metric_name         = "tv_durable_floor_breach_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  # notBreaching for the same reason as #2: the box is off outside the trading
-  # window, so no-data is normal. This alarm reports a BREACH, never silence.
-  treat_missing_data = "notBreaching"
-  alarm_actions      = local.app_alarm_actions
-  # NO ok_actions - the frames are gone; nothing about a zero delta restores
-  # them (Rule 11).
-  ok_actions = []
-}
+# alarm "durable_floor_breach" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap). WAL failures continue paging via WS-SPILL-01/02
+# routed through errcode-data-loss; sparse log filters above remain intact.
 
 # =============================================================================
 # THE TWO COUNTERS DELIBERATELY *NOT* ALARMED HERE (2026-08-25)
@@ -415,18 +310,7 @@ resource "aws_cloudwatch_metric_alarm" "durable_floor_breach" {
 # "recovered" page for a monitor that was briefly blind is noise. The recovery
 # signal is the info! line the watcher emits on its first good poll.
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "wal_suspension_probe_blind" {
-  alarm_name          = "tv-${var.environment}-wal-suspension-probe-blind"
-  alarm_description   = "WAL-SUSPENSION MONITORING IS BLIND. The per-table wal_tables() probe has failed for several consecutive polls, so the suspended-tables gauge is reporting UNKNOWN (-1) rather than a stale reading. Tables may be WAL-suspended right now with nothing able to say so - ILP keeps ACKing rows while they stop becoming visible. DO: (1) df -h /data first, a full volume causes both this and real suspensions; (2) check QuestDB answers http://127.0.0.1:9000/exec; (3) once it answers, the gauge returns to a live count on the next poll and tv-${var.environment}-questdb-wal-suspended resumes paging on real suspensions. This is the only page for a blind probe since the 2026-11-11 Quote 53 review removed questdb-wal-probe-failed and the WAL-SUSPEND-01 filter. Runbook: docs/error-runbooks/wal-suspension-error-codes.md"
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 1
-  metric_name         = "tv_questdb_wal_suspended_tables"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Minimum"
-  threshold           = 0
-  treat_missing_data  = "notBreaching"
-  dimensions          = local.app_dimensions
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = []
-}
+# alarm "wal_suspension_probe_blind" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; questdb_wal_suspended and questdb_disconnected
+# in app-alarms.tf remain kept in the 10 free-tier alarm slots).
+

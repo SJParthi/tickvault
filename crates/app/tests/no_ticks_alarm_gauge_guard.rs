@@ -53,19 +53,33 @@ fn no_ticks_alarm_block() -> &'static str {
     &rest[..end]
 }
 
+/// Whether a non-comment line inside `block` assigns `key = expected_rhs`,
+/// ignoring HCL `terraform fmt` alignment whitespace around `=`.
+fn has_hcl_attr(block: &str, key: &str, expected_rhs: &str) -> bool {
+    block.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            return false;
+        }
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            return false;
+        };
+        lhs.trim() == key && rhs.trim() == expected_rhs
+    })
+}
+
 #[test]
 fn the_no_ticks_alarm_reads_the_gauge_and_never_the_tick_counter() {
     let block = no_ticks_alarm_block();
 
     assert!(
-        block.contains(&format!("metric_name        = \"{LAST_TICK_AGE_GAUGE}\""))
-            || block.contains(&format!("metric_name = \"{LAST_TICK_AGE_GAUGE}\"")),
+        has_hcl_attr(block, "metric_name", &format!("\"{LAST_TICK_AGE_GAUGE}\"")),
         "the no-ticks-flowing alarm must read the gauge `{LAST_TICK_AGE_GAUGE}`. \
          Its block reads:\n{block}"
     );
 
     assert!(
-        !block.contains("metric_name        = \"tv_dhan_feed_ingest_ticks_total\""),
+        !has_hcl_attr(block, "metric_name", "\"tv_dhan_feed_ingest_ticks_total\""),
         "the no-ticks-flowing alarm has been repointed at the tick COUNTER. \
          That is the defect this guard exists for: if the agent publishes \
          cumulative counter values rather than per-scrape deltas, `Sum` over \
@@ -80,14 +94,18 @@ fn the_no_ticks_alarm_reads_the_gauge_and_never_the_tick_counter() {
 fn the_no_ticks_alarm_uses_maximum_so_one_late_tick_cannot_erase_a_silent_window() {
     let block = no_ticks_alarm_block();
     assert!(
-        block.contains("statistic = \"Maximum\""),
+        has_hcl_attr(block, "statistic", "\"Maximum\""),
         "the alarm must read `Maximum`. On an AGE gauge, `Average` lets a \
          single fresh scrape at the end of a window cancel four minutes of \
          silence, and `Minimum` reports the freshest moment in the window — \
          which is the opposite of what is being asked."
     );
     assert!(
-        block.contains("comparison_operator = \"GreaterThanOrEqualToThreshold\""),
+        has_hcl_attr(
+            block,
+            "comparison_operator",
+            "\"GreaterThanOrEqualToThreshold\""
+        ),
         "an AGE gauge breaches when it grows. A `LessThanThreshold` comparison \
          is the counter-era shape and would fire whenever the feed is HEALTHY."
     );
@@ -97,15 +115,19 @@ fn the_no_ticks_alarm_uses_maximum_so_one_late_tick_cannot_erase_a_silent_window
 fn the_no_ticks_alarm_keeps_its_name_so_the_market_hours_gate_still_arms_it() {
     let block = no_ticks_alarm_block();
     assert!(
-        block.contains(r#"alarm_name        = "tv-${var.environment}-dhan-no-ticks-flowing""#),
+        has_hcl_attr(
+            block,
+            "alarm_name",
+            "\"tv-${var.environment}-dhan-no-ticks-flowing\""
+        ),
         "the alarm NAME is what the market-hours gate Lambda's ALARM_NAMES list \
          matches on. It carries `treat_missing_data = breaching` and \
          `actions_enabled = false`, so a rename silently un-arms it: the gate \
          flips a name that no longer exists and the alarm never pages at all."
     );
     assert!(
-        block.contains(r#"treat_missing_data = "breaching""#)
-            && block.contains("actions_enabled = false"),
+        has_hcl_attr(block, "treat_missing_data", "\"breaching\"")
+            && has_hcl_attr(block, "actions_enabled", "false"),
         "both halves must stay: `breaching` is what makes process death visible \
          here, and `actions_enabled = false` is what stops it paging every \
          evening at 17:30 and all weekend."

@@ -94,25 +94,6 @@ resource "aws_cloudwatch_log_metric_filter" "telegram_drops_fallback" {
 # (first-sample baseline, 2+1 straddle, Telegram-down floor, no-OK rationale)
 # lives in this file's header block; the description below is the
 # operator-facing summary (813 chars, inside the cap).
-resource "aws_cloudwatch_metric_alarm" "telegram_drops" {
-  alarm_name          = "tv-${var.environment}-telegram-drops"
-  alarm_description   = "Telegram typed-event pages are being DROPPED: >=3 drops of tv_telegram_dropped_total within one 15-min window (Sum of CW-agent per-scrape deltas; reasons send_failed / noop_mode / coalesced_sample_capped aggregated - read the reason split on the app /metrics exporter). A broken bot token or Telegram-API failure silently kills EVERY typed-event page (REST-leg escalations, AUTH-GAP-05, scorecards) - this alarm is the SNS->Lambda backstop leg, which delivers while the app-side dispatcher is broken. NO recovered/OK page: the sparse metric's auto-OK only means no typed event fired lately, never bot recovery - verify by sending a test page. Triage: bot token in SSM, api.telegram.org reachability. Full residuals: telegram-drop-alarm.tf header. Runbook: .claude/rules/project/wave-3-error-codes.md (TELEGRAM-01)"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 3
-  evaluation_periods  = 1
-  metric_name         = "tv_telegram_dropped_total"
-  namespace           = local.app_namespace
-  # 900s aligned window: Sum of per-scrape deltas = drops in the window
-  # (see COUNTER SHAPE + TUNING header blocks).
-  period             = 900
-  statistic          = "Sum"
-  dimensions         = local.app_dimensions # { host = "tickvault-prod" }
-  treat_missing_data = "notBreaching"
-  # Always-armed: typed events (and therefore drops) can fire at any hour;
-  # a drop is page-worthy whenever it happens.
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions (Rule-11 — see the header rationale): the sparse metric's
-  # auto-OK ~15 min after drops age out would be a false "recovered" while
-  # the bot may still be broken.
-  ok_actions = []
-}
+# alarm "telegram_drops" REMOVED 2026-12-30 (operator Quote 73 — Wave 54 sub-₹2,500/mo
+# 10-alarm free-tier cap; sparse log filter above stays intact).
+

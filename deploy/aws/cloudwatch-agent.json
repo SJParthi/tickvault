@@ -19,7 +19,7 @@
               "source_labels": ["host"],
               "label_matcher": "^tickvault-prod$",
               "dimensions": [["host"]],
-              "metric_selectors": ["^(tv_questdb_disconnected_seconds|tv_token_remaining_seconds|tv_boot_completed|tv_daily_pnl|tv_questdb_wal_suspended_tables|tv_spill_dir_free_bytes|tv_dhan_feed_stack_up|tv_dhan_ws_alive_connections|tv_dhan_feed_last_tick_age_secs)$"]
+              "metric_selectors": ["^(tv_questdb_disconnected_seconds|tv_questdb_wal_suspended_tables|tv_dhan_feed_last_tick_age_secs)$"]
             }
           ]
         }

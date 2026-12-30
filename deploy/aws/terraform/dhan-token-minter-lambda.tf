@@ -177,57 +177,8 @@ resource "aws_lambda_permission" "dhan_token_minter" {
 # Watch the watchman — a silently-failing minter recreates the exact incident
 # ---------------------------------------------------------------------------
 
-resource "aws_cloudwatch_metric_alarm" "dhan_token_minter_errors" {
-  alarm_name        = "tv-${var.environment}-dhan-token-minter-errors"
-  alarm_description = "The daily Dhan token mint FAILED. Every consumer of /tickvault/<env>/dhan/access-token is now serving a STALE token and will get DH-901 until the next successful mint. The handler deliberately returns Err on every failure path so a broken mint lands here instead of dying silently (Rule 11 - no false-OK)."
-  # The Lambda runs once a day, so a 24h period is the correct window: a
-  # shorter one is empty on 287 of every 288 five-minute windows and the alarm
-  # would spend its life in INSUFFICIENT_DATA.
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "notBreaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.dhan_token_minter.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # NO ok_actions — the same reasoning as market-open-readiness: this Lambda
-  # runs once a day, so a post-ALARM auto-OK only means the Errors datapoint
-  # aged out of the lookback, never that anything was fixed. The
-  # telegram-webhook Lambda forwards every OK as a green "recovered" page, so
-  # symmetric ok_actions would emit a recurring false-recovery per failure.
-  # Recovery signal = the next scheduled run succeeding.
-  ok_actions = []
-}
+# alarms "dhan_token_minter_errors" and "dhan_token_minter_not_invoked" REMOVED 2026-12-30
+# (operator Quote 73 — Wave 54 sub-₹2,500/mo 10-alarm free-tier cap). The daily 06:05 IST
+# minter Lambda and schedule remain active; token failures page via DH-901 / AUTH-GAP-04/05
+# routed through errcode-data-loss and dhan-no-ticks-flowing.
 
-# ---------------------------------------------------------------------------
-# The mint NOT RUNNING AT ALL is a distinct failure from the mint FAILING.
-#
-# If EventBridge drops the schedule (the 2026-07-02 repo-wide scheduler-drop
-# class) the Errors alarm above stays quiet forever — zero invocations means
-# zero errors. This alarm keys on Invocations instead: fewer than 1 per day
-# means nobody minted, which within 24h is a stale token.
-# ---------------------------------------------------------------------------
-
-resource "aws_cloudwatch_metric_alarm" "dhan_token_minter_not_invoked" {
-  alarm_name          = "tv-${var.environment}-dhan-token-minter-not-invoked"
-  alarm_description   = "The daily Dhan token mint did NOT RUN in the last 24h - the EventBridge schedule was dropped or disabled (the 2026-07-02 repo-wide scheduler-drop class). A mint that never runs is indistinguishable from a stale parameter to every consumer, and the Errors alarm cannot see it (no invocation = no error)."
-  comparison_operator = "LessThanThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Invocations"
-  namespace           = "AWS/Lambda"
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 1
-  # breaching: a missing Invocations datapoint IS the condition being detected.
-  treat_missing_data = "breaching"
-  dimensions = {
-    FunctionName = aws_lambda_function.dhan_token_minter.function_name
-  }
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = []
-}

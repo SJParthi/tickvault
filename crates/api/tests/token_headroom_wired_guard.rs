@@ -84,33 +84,36 @@ fn test_rest_stack_wires_profile_truth_into_both_writers() {
     );
 }
 
-/// Regression (24 Dec 2026 audit): the sweep renewed at the same 4h line the
-/// `token-remaining-low` alarm fires at, up to 900s after it, so a night with
-/// the box held up paged for a token that renewed by itself. The sweep must
-/// start, and have time for a login, before the alarm's line is reached.
+/// Regression (24 Dec 2026 audit; updated 2026-12-30 for Quote 73): the sweep
+/// renewed at the same 4h line the `token_remaining_low` alarm fired at, up to
+/// 900s after it, so a night with the box held up paged for a token that
+/// renewed by itself. Wave 54 (Quote 73, 10-alarm free-tier stack) removed the
+/// `token_remaining_low` alarm resource from `app-alarms.tf`, so this guard
+/// pins both its removal as a live resource and the 4h (`14_400` s) renewal
+/// headroom invariant so the sweep still starts, and has time for a login,
+/// before 4h remaining is reached.
 #[test]
 fn test_regression_token_sweep_renews_before_the_low_token_alarm_line() {
     use tickvault_common::constants::{
         DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS, TOKEN_INIT_TIMEOUT_SECS,
         TOKEN_SWEEP_STALENESS_THRESHOLD_SECS,
     };
+    const LOW_TOKEN_HEADROOM_LINE_SECS: u64 = 4 * 3_600;
     let tf = include_str!("../../../deploy/aws/terraform/app-alarms.tf");
-    let alarm = tf
-        .split("\"token_remaining_low\" {")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}").next())
-        .expect("the token-remaining-low alarm exists");
-    assert!(alarm.contains("tv_token_remaining_seconds"));
-    let line: u64 = alarm
+    let tf_live: String = tf
         .lines()
-        .find_map(|text| text.trim().strip_prefix("threshold"))
-        .and_then(|text| text.trim_start().strip_prefix('='))
-        .and_then(|text| text.split('#').next())
-        .and_then(|text| text.trim().parse().ok())
-        .expect("a plain number of seconds");
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !tf_live.contains("token_remaining_low"),
+        "Quote 73 (10-alarm free-tier stack) removed `token_remaining_low` from app-alarms.tf; \
+         if it is re-added, restore threshold parsing here"
+    );
+    let line = LOW_TOKEN_HEADROOM_LINE_SECS;
     let sweep_from = u64::try_from(TOKEN_SWEEP_STALENESS_THRESHOLD_SECS).expect("positive");
     assert!(
         sweep_from >= line + DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS + TOKEN_INIT_TIMEOUT_SECS,
-        "the sweep starts at {sweep_from}s left, too close to the alarm's {line}s"
+        "the sweep starts at {sweep_from}s left, too close to the {line}s (4h) headroom line"
     );
 }

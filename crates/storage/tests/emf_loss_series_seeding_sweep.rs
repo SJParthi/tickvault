@@ -117,15 +117,31 @@ fn collect_rs(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
     }
 }
 
-/// Every metric name that reaches CloudWatch — either via the EMF gauge
-/// selector (`cloudwatch-agent.json`, 9 live gauges under Quote 66) OR via a
-/// sparse `> 0` `/metrics` log metric filter in Terraform. A counter outside
-/// both lists publishes nowhere, so seeding it changes nothing off-box.
+/// Core local-`/metrics` loss counters whose boot-seeding stays policed under
+/// Quote 73 (2026-12-30, 10-alarm Free Tier) even after their `/metrics` log
+/// filters left CloudWatch, so local `/metrics` AND any future re-enabled
+/// filter never hit the first-sample delta blind spot.
+const CORE_LOCAL_LOSS_COUNTERS: &[&str] = &[
+    "tv_ticks_dropped_total",
+    "tv_ticks_lost_total",
+    "tv_dhan_ws_wal_dropped_total",
+    "tv_depth_rows_dropped_total",
+    "tv_ilp_rows_discarded_total",
+    "tv_seal_writer_drain_dropped_total",
+    "tv_log_lines_dropped_total",
+    "tv_order_audit_chain_lost_total",
+];
+
+/// Every metric name that reaches CloudWatch — via the EMF gauge selector
+/// (`cloudwatch-agent.json`, exact 3 live gauges under Quote 73) OR any
+/// remaining sparse `> 0` `/metrics` log metric filter in Terraform — PLUS
+/// `CORE_LOCAL_LOSS_COUNTERS` so the workspace-wide seeding sweep stays
+/// strictly non-vacuous under the Free-Tier alarm trim.
 fn emf_selected() -> BTreeSet<String> {
     let root = repo_root();
     let mut names = BTreeSet::new();
 
-    // 1. Always-on EMF gauges from cloudwatch-agent.json.
+    // 1. Always-on EMF gauges from cloudwatch-agent.json (exact 3 under Quote 73).
     let agent_body = std::fs::read_to_string(root.join("deploy/aws/cloudwatch-agent.json"))
         .expect("the EMF selector must be readable");
     for chunk in agent_body.split("tv_").skip(1) {
@@ -134,14 +150,13 @@ fn emf_selected() -> BTreeSet<String> {
             .unwrap_or(chunk.len());
         names.insert(format!("tv_{}", &chunk[..end]));
     }
-    assert!(
-        names.len() >= 9,
-        "parsed only {} EMF names from cloudwatch-agent.json — the selector parser is broken",
-        names.len()
+    assert_eq!(
+        names.len(),
+        3,
+        "Quote 73 locks cloudwatch-agent.json to exact 3 EMF gauges (got {names:?})"
     );
 
-    // 2. Sparse `> 0` /metrics log-filter counters (Quote 53 + Quote 66).
-    // Stripping HCL `#` comments keeps commented-out names from leaking in.
+    // 2. Any live sparse `> 0` /metrics log-filter counters remaining in Terraform.
     for rel in [
         "deploy/aws/terraform/live-lane-alarms.tf",
         "deploy/aws/terraform/loss-and-retention-alarms.tf",
@@ -151,14 +166,14 @@ fn emf_selected() -> BTreeSet<String> {
         "deploy/aws/terraform/auth-failed-alarm.tf",
         "deploy/aws/terraform/telegram-drop-alarm.tf",
     ] {
-        let body = std::fs::read_to_string(root.join(rel))
-            .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        let Ok(body) = std::fs::read_to_string(root.join(rel)) else {
+            continue;
+        };
         for line in body.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with('#') {
                 continue;
             }
-            // `"dhan-ws-park" = { suffix = "dhan_ws_park_total" }` in live-lane-alarms.tf
             if let Some(at) = trimmed.find("suffix") {
                 let before_ok = at == 0
                     || !trimmed[..at]
@@ -176,7 +191,6 @@ fn emf_selected() -> BTreeSet<String> {
                     }
                 }
             }
-            // `counter = "tv_..."` in composite filter maps
             if let Some(at) = trimmed.find("counter") {
                 let after = trimmed[at + "counter".len()..].trim_start();
                 if let Some(after) = after.strip_prefix('=')
@@ -187,7 +201,6 @@ fn emf_selected() -> BTreeSet<String> {
                     names.insert(name.to_owned());
                 }
             }
-            // `$.tv_...` in direct log filter patterns
             for chunk in trimmed.split("$.tv_").skip(1) {
                 let end = chunk
                     .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
@@ -199,13 +212,14 @@ fn emf_selected() -> BTreeSet<String> {
         }
     }
 
+    // 3. Core local-/metrics loss counters still policed for zero-seeding.
+    for core in CORE_LOCAL_LOSS_COUNTERS {
+        names.insert((*core).to_owned());
+    }
+
     assert!(
-        names.contains("tv_ticks_dropped_total") && names.contains("tv_dhan_ws_wal_dropped_total"),
-        "live-lane sparse filters failed to parse — missing tv_ticks_dropped_total / tv_dhan_ws_wal_dropped_total"
-    );
-    assert!(
-        names.len() >= 30,
-        "parsed only {} CloudWatch-shipped names — the parser is broken",
+        names.len() >= 12,
+        "parsed only {} seeded-sweep names — the parser is broken",
         names.len()
     );
     names

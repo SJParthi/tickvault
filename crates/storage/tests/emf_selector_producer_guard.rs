@@ -72,9 +72,12 @@ fn selector_names(body: &str, what: &str) -> Vec<String> {
     // counters moved onto free /metrics log filters (zero paging lost).
     // 2026-12-14 (Quote 66): 23 -> 9 live EMF gauges; all 14 remaining event
     // counters moved onto sparse `> 0` /metrics log filters (zero paging lost).
-    assert!(
-        names.len() >= 9,
-        "{what}: parsed only {} selector names -- the parser is wrong, not the file",
+    // 2026-12-30 (Quote 73): 9 -> 3 Free-Tier EMF gauges (questdb_disconnected,
+    // questdb_wal_suspended, dhan_no_ticks_flowing); local /metrics keeps 100%.
+    assert_eq!(
+        names.len(),
+        3,
+        "{what}: expected exactly 3 Quote 73 EMF selector names, parsed {}: {names:?}",
         names.len()
     );
     names

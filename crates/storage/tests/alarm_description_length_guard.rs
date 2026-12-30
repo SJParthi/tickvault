@@ -105,10 +105,12 @@ fn every_alarm_description_fits_the_aws_cap() {
     }
 
     // Non-vacuity: a guard that finds no descriptions would pass forever while
-    // enforcing nothing. This repo has many alarms; if the count collapses,
-    // the extractor has drifted from the file format.
+    // enforcing nothing. Under Quote 73 (10-alarm Free-Tier stack: 8 singleton
+    // alarms with literal descriptions + 1 for_each `error_code` block of 2),
+    // exactly 8 literal `alarm_description` lines exist; if the count collapses
+    // below 8, the extractor has drifted from the file format.
     assert!(
-        scanned >= 20,
+        scanned >= 8,
         "only {scanned} alarm_description literals found — the extractor has \
          probably drifted from the file format and this guard is now vacuous"
     );

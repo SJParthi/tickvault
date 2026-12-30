@@ -100,47 +100,32 @@ fn test_terraform_instance_type_pinned() {
     let content =
         std::fs::read_to_string(workspace_root().join("deploy/aws/terraform/variables.tf"))
             .expect("variables.tf must be readable"); // APPROVED: test
-    // 2026-10-21 (Quotes 32/33): the lock is r8g.large, 2 vCPU / 16 GiB, multi-AZ
-    // kept; the text below is the 2026-08-08 record it replaced.
-    // Operator-lock 2026-08-08 (daily-universe-scope-expansion-2026-05-27.md §7
-    // Quote 13): r8g.xlarge ONLY (Graviton4 memory-optimised, 4 vCPU / 32 GiB).
-    // Sized for the 13-timeframe current-day workload WITH raw-tick retention at
-    // ~25,000 instruments. SUPERSEDES the 2026-08-07 t4g.large + 2026-07-15
-    // t4g.medium + 2026-06-30 r8g.large + 2026-05-29 m8g.large locks.
+    // 2026-12-30 (operator Quote 73, sub-₹2,500/mo stack): the lock is
+    // t4g.large, 2 vCPU / 8 GiB, multi-AZ kept (supersedes 2026-10-21
+    // Quotes 32/33 r8g.large, 2026-08-08 Quote 13 r8g.xlarge, 2026-07-15
+    // t4g.medium, 2026-06-30 r8g.large, 2026-05-29 m8g.large).
     //
-    // Why the 2026-08-07 t4g.large lock this row replaces did NOT fix anything:
-    // it changed the TYPE while main.tf still pinned the box to a single AZ, and
-    // AWS refused the new type in that same zone with the same
-    // InsufficientInstanceCapacity (workflow run 31148235540, rolled back). The
-    // constraint was the ZONE. The AZ pin is removed in the same change as this
-    // row — see instance_type_lock_guard::instance_lock_az_stays_unpinned.
-    //
-    // Any reintroduction of t4g.large / t4g.medium / r8g.large / m8g.large /
-    // c7i.xlarge / c8g.xlarge as the PINNED type fails this test. Retired types
-    // may still appear in SUPERSEDES prose — only the validation condition is
-    // forbidden.
+    // Retired types may still appear in HISTORY / SUPERSEDES prose — only the
+    // validation condition is forbidden.
     assert!(
-        content.contains("\"r8g.large\""),
-        "variables.tf must pin instance_type to r8g.large (operator Quotes 32/33, 2026-10-21, see daily-universe-scope-expansion-2026-05-27.md §7)"
+        content.contains("\"t4g.large\""),
+        "variables.tf must pin instance_type to t4g.large (operator Quote 73, 2026-12-30)"
     );
     assert!(
-        content.contains("var.instance_type == \"r8g.large\""),
-        "variables.tf must VALIDATE instance_type pinning"
+        content.contains("var.instance_type == \"t4g.large\""),
+        "variables.tf must VALIDATE instance_type pinning to t4g.large"
     );
     assert!(
-        !content.contains("var.instance_type == \"t4g.large\""),
-        "t4g.large retired as the pinned type (operator lock 2026-08-08 Quote 13 — it never escaped the capacity outage because the AZ pin, not the type, was the blocker)"
+        !content.contains("var.instance_type == \"r8g.large\""),
+        "r8g.large retired as the pinned type (operator Quote 73, 2026-12-30: sub-₹2,500/mo t4g.large)"
     );
     assert!(
         !content.contains("var.instance_type == \"t4g.medium\""),
-        "t4g.medium retired as the pinned type (operator capacity-escape lock 2026-08-07)"
+        "t4g.medium retired as the pinned type"
     );
-    // Negative asserts — block the retired stacks from ever returning as the
-    // validated default (r8g.large/m8g.large/t4g.large may still appear in
-    // SUPERSEDES comments, so we only forbid them as the validation condition).
     assert!(
         !content.contains("var.instance_type == \"r8g.xlarge\""),
-        "r8g.xlarge retired as the pinned type (operator Quotes 32/33, 2026-10-21: the half-size server)"
+        "r8g.xlarge retired as the pinned type"
     );
     assert!(
         !content.contains("var.instance_type == \"m8g.large\""),
@@ -289,27 +274,27 @@ fn test_terraform_eventbridge_schedules_match_budget() {
         .map(|l| l.split('#').next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n");
-    // Weekday start: 08:30 IST = 03:00 UTC Mon-Fri (unchanged across Quote 71).
+    // Weekday start: 08:30 IST = 03:00 UTC Mon-Fri (unchanged across Quote 73).
     assert!(
         live.contains("cron(0 3 ? * MON-FRI *)"),
         "main.tf missing weekday start schedule (03:00 UTC Mon-Fri = 08:30 IST)"
     );
-    // Weekday stop: 00:35 IST Tue-Sat = 19:05 UTC Mon-Fri (operator Quote 71,
-    // 2026-12-27, Choice B full MCX session; supersedes Quote 37 16:30 IST
-    // and Quote 14 17:30 IST).
+    // Weekday stop: 16:30 IST = 11:00 UTC Mon-Fri (operator Quote 73,
+    // 2026-12-30, sub-₹2,500/mo NSE-only stack; supersedes Quote 71 00:35 IST
+    // Choice B MCX stop and Quote 14 17:30 IST).
     assert!(
-        live.contains("cron(5 19 ? * MON-FRI *)"),
-        "main.tf missing weekday stop schedule (19:05 UTC Mon-Fri = 00:35 IST Tue-Sat, Quote 71)"
+        live.contains("cron(0 11 ? * MON-FRI *)"),
+        "main.tf missing weekday stop schedule (11:00 UTC Mon-Fri = 16:30 IST, Quote 73)"
     );
-    // Inverted pins: the retired 16:30 IST and 17:30 IST stops must NOT return
-    // on live lines — they would kill the Choice B MCX evening session early.
+    // Inverted pins: the retired 00:35 IST (Quote 71) and 17:30 IST (Quote 14)
+    // stops must NOT return on live lines — running past 16:30 blows the Quote 73 budget.
     assert!(
-        !live.contains("cron(0 11 ? * MON-FRI *)"),
-        "the 16:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, 2026-12-27 Quote 71)"
+        !live.contains("cron(5 19 ? * MON-FRI *)"),
+        "the 00:35 IST stop cron is retired (operator moved the stop back to 16:30 IST, 2026-12-30 Quote 73)"
     );
     assert!(
         !live.contains("cron(0 12 ? * MON-FRI *)"),
-        "the 17:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, 2026-12-27 Quote 71)"
+        "the 17:30 IST stop cron is retired (operator locked the stop at 16:30 IST, 2026-12-30 Quote 73)"
     );
     // Negative asserts — the prior 7-day daily crons (every day, no MON-FRI
     // restriction) must NOT return. The weekday-only `? * MON-FRI` form is
@@ -479,37 +464,38 @@ fn test_terraform_tv_cold_lifecycle_never_expires_and_tiers_down() {
     );
     assert!(
         lifecycle.contains("GLACIER_IR"),
-        "the tv_cold lifecycle must transition to Glacier IR"
+        "the tv_cold lifecycle must transition questdb-partitions/ to Glacier IR"
     );
-    // Operator Quote 53 (2026-11-11): raw-frames/ moves to Glacier Instant
-    // Retrieval after 30 days (was Deep Archive under ITEM 45f), current and
-    // noncurrent versions; since Quote 68 on to Deep Archive at 120 days.
+    // Operator Quote 73 (2026-12-30, sub-₹2,500/mo stack): raw-frames/ moves
+    // directly Standard -> DEEP_ARCHIVE at 30 days (current and noncurrent
+    // versions; zero GLACIER_IR on raw-frames/ because AWS rejects < 90d
+    // Glacier IR -> Deep Archive; zero expiration).
     assert!(
         lifecycle.contains("prefix = \"raw-frames/\"")
-            && lifecycle.contains("id     = \"raw-frames-glacier-ir\"")
+            && lifecycle.contains("id     = \"raw-frames-deep-archive\"")
             && lifecycle.contains("noncurrent_version_transition"),
-        "the tv_cold lifecycle must move raw-frames/ to Glacier IR, current and \
-         noncurrent (Quote 53). Found:\n{lifecycle}"
+        "the tv_cold lifecycle must move raw-frames/ directly to Deep Archive at 30d, \
+         current and noncurrent (Quote 73). Found:\n{lifecycle}"
     );
-    // Operator Quote 68 (2026-12-24): Deep Archive only for raw-frames/ and
-    // only after 120 days; the saved tables go to Glacier IR after 1 day and
-    // never deeper.
     let rules: Vec<&str> = lifecycle.split("\n  rule {").skip(1).collect();
     assert_eq!(rules.len(), 3, "tv_cold carries three rules:\n{lifecycle}");
     for rule in &rules {
         if rule.contains("prefix = \"raw-frames/\"") {
             assert_eq!(rule.matches("\"DEEP_ARCHIVE\"").count(), 2, "{rule}");
             assert!(
-                rule.contains("days          = 120\n      storage_class = \"DEEP_ARCHIVE\"")
-                    && rule.contains(
-                        "noncurrent_days = 120\n      storage_class   = \"DEEP_ARCHIVE\""
-                    ),
-                "raw frames reach Deep Archive at 120 days, never sooner (Quote 68):\n{rule}"
+                !rule.contains("GLACIER_IR"),
+                "raw-frames/ must NOT transition through GLACIER_IR under Quote 73:\n{rule}"
+            );
+            assert!(
+                rule.contains("days          = 30\n      storage_class = \"DEEP_ARCHIVE\"")
+                    && rule
+                        .contains("noncurrent_days = 30\n      storage_class   = \"DEEP_ARCHIVE\""),
+                "raw frames reach Deep Archive directly at 30 days (Quote 73):\n{rule}"
             );
         } else {
             assert!(
                 !rule.contains("DEEP_ARCHIVE"),
-                "only raw-frames/ may reach Deep Archive (Quote 68):\n{rule}"
+                "only raw-frames/ may reach Deep Archive:\n{rule}"
             );
         }
         if rule.contains("prefix = \"questdb-partitions/\"") {
@@ -594,8 +580,8 @@ fn test_terraform_cold_bucket_keeps_everything() {
         );
     }
     assert!(
-        lifecycle.contains("prefix = \"raw-frames/\"") && lifecycle.contains("\"GLACIER_IR\""),
-        "raw frames must move to Glacier IR (Quote 53), not be deleted"
+        lifecycle.contains("prefix = \"raw-frames/\"") && lifecycle.contains("\"DEEP_ARCHIVE\""),
+        "raw frames must move to Deep Archive at 30 days (Quote 73), not be deleted"
     );
     let versioning = terraform_block(
         &content,
@@ -894,18 +880,18 @@ fn test_aws_autopilot_selfheal_workflow_exists() {
         sh.contains("describe-instance-information"),
         "autopilot must verify the box is an SSM managed node"
     );
-    // 2026-12-27 (Quote 71) + Wave 48: self-start window runs 08:30-00:25 IST
-    // Tue-Sat (03:00-18:55 UTC Mon-Fri), stopping 10 minutes before the 00:35
-    // daily_stop so autopilot never fights a scheduled shutdown at 00:30-00:34.
+    // 2026-12-30 (Quote 73): self-start window runs 08:30-16:20 IST Mon-Fri
+    // (03:00-10:50 UTC Mon-Fri), stopping 10 minutes before the 16:30 daily_stop
+    // so autopilot never fights a scheduled shutdown at 16:25-16:30.
     assert!(
         sh.contains("is_box_up_window"),
-        "autopilot must self-start a stopped box across the 08:30-00:25 IST \
+        "autopilot must self-start a stopped box across the 08:30-16:20 IST \
          up-window (is_box_up_window), not only market hours — otherwise a failed \
          08:30 EventBridge start is not rescued until 09:00 (2026-06-02 incident)"
     );
     assert!(
-        sh.contains("300") && sh.contains("1855"),
-        "is_box_up_window must encode the 03:00-18:55 UTC (= 08:30-00:25 IST) bounds (300/1855)"
+        sh.contains("300") && sh.contains("1050"),
+        "is_box_up_window must encode the 03:00-10:50 UTC (= 08:30-16:20 IST) bounds (300/1050)"
     );
     // 2026-06-02 diagnostic (the 'A' fix): when the box is stopped during the
     // up-window, autopilot must report WHY the EventBridge auto-start failed

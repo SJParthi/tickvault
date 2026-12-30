@@ -286,61 +286,54 @@ fn the_bound_discards_loudly_rather_than_silently() {
 
 #[test]
 fn the_loss_counters_reach_cloudwatch_via_both_selector_copies() {
-    // `tv_depth_rows_dropped_total` and `tv_depth_persist_errors_total` were
-    // emitted for months and shipped by nothing, while the rows-WRITTEN
-    // counter beside them was shipped — so depth read healthy off-box while
-    // its losses were unobservable. That asymmetry is the false-OK shape.
-    //
-    // Quote 66 (2026-12-14): all three loss counters moved from always-on EMF
-    // (`cloudwatch-agent.json`) to sparse `> 0` `/metrics` log metric filters
-    // in `loss-and-retention-alarms.tf` so idle zero-loss months incur $0
-    // custom-metric spend while any non-zero delta pages identically.
-    //
-    // 2026-12-25 (noise lock §2.26 row 4): `tv_depth_persist_errors_total` and
-    // its tick twin left the page. They count a failed client build or table
-    // setup, never a row; both log a coded HOT-PATH-02 beside the count.
+    // Quote 73 (2026-12-30, sub-₹2,500/mo 10-alarm Free Tier):
+    // `market_data_persistence_loss` and its `/metrics` log filters in
+    // `loss-and-retention-alarms.tf` are retired; all loss counters remain
+    // emitted and zero-seeded on local `/metrics` (policed by the other tests
+    // in this file), stay OFF `cloudwatch-agent.json` EMF (zero EMF charge),
+    // and coded `HOT-PATH-02` failures continue paging via `errcode-data-loss`
+    // in `error-code-alarms.tf`.
     let tf_live: String = LOSS_RETENTION_TF
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    let filter_region = tf_live
-        .split("resource \"aws_cloudwatch_metric_alarm\" \"market_data_persistence_loss\"")
-        .next()
-        .expect("loss-and-retention-alarms.tf must define filter blocks before the alarm");
-    for (metric, expected_fragment) in [
-        (
-            "tv_ilp_rows_discarded_total",
-            "counter = \"tv_ilp_rows_discarded_total\"",
-        ),
-        (
-            "tv_depth_rows_dropped_total",
-            "pattern        = \"{ $.tv_depth_rows_dropped_total > 0 }\"",
-        ),
-    ] {
-        assert!(
-            filter_region.contains(expected_fragment),
-            "`{metric}` is missing its sparse `> 0` log metric filter (`{expected_fragment}`) in \
-             deploy/aws/terraform/loss-and-retention-alarms.tf. It is emitted by production code \
-             and would be invisible off-box — a loss nobody can see is indistinguishable from no loss at all."
-        );
+    for metric in ["tv_ilp_rows_discarded_total", "tv_depth_rows_dropped_total"] {
         assert!(
             !AGENT_JSON.contains(metric),
-            "`{metric}` is still in deploy/aws/cloudwatch-agent.json — under Quote 66 it \
-             must be routed ONLY via the sparse `> 0` /metrics log filter to avoid \
-             double-counting Sum and always-on $0.30/mo EMF billing."
+            "`{metric}` must NOT be in deploy/aws/cloudwatch-agent.json under Quote 73 \
+             (Free-Tier 3-gauge EMF cap)."
         );
     }
+    assert!(
+        !tf_live
+            .contains("resource \"aws_cloudwatch_metric_alarm\" \"market_data_persistence_loss\""),
+        "market_data_persistence_loss must stay retired under Quote 73 (10-alarm Free Tier)"
+    );
     for setup in [
         "tv_tick_persist_errors_total",
         "tv_depth_persist_errors_total",
     ] {
         assert!(
             !tf_live.contains(setup),
-            "`{setup}` counts a setup error, not a lost row, so it must not feed the \
+            "`{setup}` counts a setup error, not a lost row, so it must not feed any \
              rows-lost page (noise lock §2.26 row 4)"
         );
     }
+    let errcode_tf = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/aws/terraform/error-code-alarms.tf"),
+    )
+    .expect("error-code-alarms.tf must be readable");
+    let errcode_live: String = errcode_tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        errcode_live.contains("HOT-PATH-02"),
+        "HOT-PATH-02 must stay covered by error-code-alarms.tf (`errcode-data-loss`) under Quote 73"
+    );
 }
 
 /// 2026-12-25 (noise lock §2.26 row 4): the two counters may stay off the

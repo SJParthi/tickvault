@@ -314,40 +314,13 @@ resource "aws_lambda_permission" "deploy_watchdog_instance_start" {
 # an exact wall-clock measurement). treat_missing_data = notBreaching:
 # box off / weekends / unknown-sha skips never page.
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "binary_sha_stale" {
-  alarm_name          = "tv-${var.environment}-binary-sha-stale"
-  alarm_description   = "Running binary git SHA has differed from main HEAD for a full 24h window — deploy pipeline is stuck or bypassed; runbook: check deploy-aws.yml runs + SSM /tickvault/prod/deploy/binary-git-sha (see .claude/rules/project/deploy-provenance.md)"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  metric_name         = "tv_binary_main_sha_mismatch"
-  namespace           = "Tickvault/Prod"
-  period              = 86400
-  statistic           = "Minimum"
-  threshold           = 1
-  dimensions          = { host = "tickvault-prod" }
-  # 2026-11-07: "ignore", was "notBreaching". The watchdog publishes nothing on
-  # a weekend or NSE holiday (non_trading_day_skip), so a Friday ALARM read the
-  # empty Saturday window as OK and sent a false "recovered". With "ignore" a
-  # missing day keeps the current state: it still never pages, and the OK
-  # (with its recovery message) comes only from a real 0 sample.
-  treat_missing_data = "ignore"
-  alarm_actions      = [aws_sns_topic.tv_alerts.arn]
-  ok_actions         = [aws_sns_topic.tv_alerts.arn]
-
-  tags = {
-    Project = "tickvault"
-    Layer   = "L2-VERIFY"
-  }
-}
+# alarm "binary_sha_stale" and output "binary_sha_stale_alarm_name" REMOVED 2026-12-30
+# (operator Quote 73 — Wave 54 sub-₹2,500/mo 10-alarm free-tier cap; deploy-watchdog
+# Lambda + schedules + SNS stale dispatch alert remain intact).
 
 output "deploy_watchdog_function_name" {
   description = "Deploy-watchdog Lambda name (covers GitHub-cron auto-deploy misses)"
   value       = aws_lambda_function.deploy_watchdog.function_name
-}
-
-output "binary_sha_stale_alarm_name" {
-  description = "B9 deploy provenance: CloudWatch alarm firing when the deployed binary's git SHA lags main HEAD across a full 24h of watchdog samples"
-  value       = aws_cloudwatch_metric_alarm.binary_sha_stale.alarm_name
 }
 
 # ---------------------------------------------------------------------------
@@ -440,23 +413,6 @@ resource "aws_cloudwatch_log_metric_filter" "deploy_provenance_blind" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "deploy_provenance_blind" {
-  alarm_name          = "tv-${var.environment}-deploy-provenance-blind"
-  alarm_description   = "The deploy watchdog skipped at least three binary/target mismatch samples in 24 hours. Check binary_sha_known and desired_sha_known in its logs. For an unknown binary, check the deployed SHA in SSM. For an unknown target, check GitHub main and the deploy-relevant SSM mirror. Public GitHub reads work without a dispatch credential. See .claude/rules/project/deploy-provenance.md"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
-  metric_name         = "tv_deploy_provenance_blind_total"
-  namespace           = local.app_namespace
-  period              = 86400
-  statistic           = "Sum"
-  threshold           = 3
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = [aws_sns_topic.tv_alerts.arn]
-  ok_actions          = []
+# alarm "deploy_provenance_blind" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; free sparse log filter above stays intact).
 
-  tags = {
-    Project = "tickvault"
-    Layer   = "L2-VERIFY"
-  }
-}

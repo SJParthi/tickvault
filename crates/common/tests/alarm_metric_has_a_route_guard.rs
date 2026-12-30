@@ -324,14 +324,13 @@ fn every_alarm_metric_can_actually_arrive() {
     );
 
     let selector = emf_selected(&root);
-    // Floor 50 -> 30 on 2026-11-11 (Quote 53); 30 -> 20 on 2026-12-03 (Quote-53
-    // Tier-1+2 consolidation); 20 -> 9 on 2026-12-14 (Quote 66 moved the 14
-    // remaining event counters onto sparse `> 0` /metrics log filters, leaving
-    // the 9 live EMF gauges).
-    assert!(
-        selector.len() >= 9,
-        "EMF selector parsed to only {} names — parser drift, not a real \
-         shrink; refusing to judge alarms against a broken read",
+    // Quote 73 (2026-12-30, sub-₹2,500/mo 10-alarm Free Tier): exact 3 live
+    // EMF gauges (`tv_questdb_disconnected_seconds`,
+    // `tv_questdb_wal_suspended_tables`, `tv_dhan_feed_last_tick_age_secs`).
+    assert_eq!(
+        selector.len(),
+        3,
+        "EMF selector parsed to {} names ({selector:?}); Quote 73 locks exact 3 EMF gauges",
         selector.len()
     );
 
@@ -400,9 +399,9 @@ fn every_alarm_metric_can_actually_arrive() {
     }
 
     assert!(
-        alarm_metrics.len() > 20,
-        "only {} alarm metrics found — the block scanner is broken, and a \
-         broken scanner passes this test for the wrong reason",
+        alarm_metrics.len() >= 4,
+        "only {} tv_* alarm metrics found ({alarm_metrics:?}) — Quote 73 keeps 3 EMF \
+         alarms + 2 error_code alarm groups; the block scanner is broken",
         alarm_metrics.len()
     );
 
@@ -512,5 +511,5 @@ fn the_guard_reports_its_own_coverage() {
         filters.len(),
         DORMANT_BY_DESIGN.len()
     );
-    assert!(alarms.len() >= 20, "coverage collapsed to {}", alarms.len());
+    assert!(alarms.len() >= 4, "coverage collapsed to {}", alarms.len());
 }

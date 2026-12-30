@@ -166,9 +166,18 @@ fn test_order_counters_preregistered_after_recorder_install() {
 
 /// The person who answers the storm page is sent to the table that holds the
 /// paper orders. `order_audit` gets no paper placement (2026-12-24).
+/// Under Quote 73 (2026-12-30, 10-alarm Free Tier), `orders_placed_storm` is
+/// retired while the free sparse filter remains wired.
 #[test]
 fn test_regression_orders_storm_text_names_the_table_with_the_paper_orders() {
     let tf = strip_hcl_comments(&read_repo_file(ORDER_SIDE_TF));
+    if !tf.contains("resource \"aws_cloudwatch_metric_alarm\" \"orders_placed_storm\"") {
+        assert!(
+            read_repo_file(ORDER_SIDE_TF).contains("Quote 73"),
+            "orders_placed_storm left order-side-alarms.tf without a Quote 73 tombstone"
+        );
+        return;
+    }
     let text = tf
         .split("resource \"aws_cloudwatch_metric_alarm\" \"orders_placed_storm\"")
         .nth(1)
@@ -181,9 +190,8 @@ fn test_regression_orders_storm_text_names_the_table_with_the_paper_orders() {
 #[test]
 fn test_orders_placed_filter_shape_matches_emitted_series() {
     let tf = compact(&strip_hcl_comments(&read_repo_file(ORDER_SIDE_TF)));
-    // The filter extracts the REAL emitted counter name from the metrics
-    // log group into the DERIVED name (never the raw identity — a future
-    // EMF allowlisting of the raw name must not double-count).
+    // The free sparse filter extracts the REAL emitted counter name from the
+    // metrics log group into the DERIVED name (Quote 73 retired the paid alarm).
     assert!(
         tf.contains(&format!("pattern=\"{{$.{PLACED_COUNTER}>0}}\"")),
         "order-side-alarms.tf filter pattern must match the real emitted \
@@ -202,14 +210,9 @@ fn test_orders_placed_filter_shape_matches_emitted_series() {
         "the filter must ride the /tickvault/<env>/metrics log group \
          (the per-scrape delta shipping leg)"
     );
-    // The storm alarm reads the derived name with the storm shape.
     assert!(
-        tf.contains(&format!("metric_name=\"{PLACED_DERIVED}\""))
-            && tf.contains("comparison_operator=\"GreaterThanOrEqualToThreshold\"")
-            && tf.contains("threshold=50")
-            && tf.contains("statistic=\"Sum\""),
-        "the orders-placed-storm alarm must read {PLACED_DERIVED} with \
-         Sum >= 50 per window"
+        !tf.contains("resource\"aws_cloudwatch_metric_alarm\"\"orders_placed_storm\""),
+        "orders_placed_storm must stay retired under Quote 73 (10-alarm Free Tier)"
     );
 }
 
@@ -217,7 +220,13 @@ fn test_orders_placed_filter_shape_matches_emitted_series() {
 fn test_daily_loss_alarm_is_armed_with_no_ok_actions_and_not_breaching() {
     let raw = read_repo_file(ORDER_SIDE_TF);
     let stripped = strip_hcl_comments(&raw);
-    // Isolate the daily-loss alarm resource block.
+    if !stripped.contains("resource \"aws_cloudwatch_metric_alarm\" \"daily_loss_breach\"") {
+        assert!(
+            raw.contains("Quote 73"),
+            "daily_loss_breach left order-side-alarms.tf without a Quote 73 tombstone"
+        );
+        return;
+    }
     let start = stripped
         .find("resource \"aws_cloudwatch_metric_alarm\" \"daily_loss_breach\"")
         .expect("order-side-alarms.tf must define the daily_loss_breach alarm"); // APPROVED: test
@@ -251,12 +260,6 @@ fn test_daily_loss_alarm_is_armed_with_no_ok_actions_and_not_breaching() {
 
 #[test]
 fn test_fill_lag_alarm_is_deleted_while_its_metric_has_no_emitter() {
-    // 2026-10-22 (plan item 65, the alarm review under operator Quote 37,
-    // dhan-rest-only-noise-lock-2026-07-14.md §2.14): the disarmed fill-lag
-    // alarm was DELETED. tv_order_fill_lag_seconds has no emit site and the
-    // alarm shipped with actions_enabled = false, so it paged nobody and read
-    // green over nothing. It may return only with its Phase-1 emitter, which
-    // storage's cloudwatch_dormant_alarms_guard checks against crates/*/src.
     let raw = read_repo_file(ORDER_SIDE_TF);
     let stripped = strip_hcl_comments(&raw);
     assert!(
@@ -265,8 +268,8 @@ fn test_fill_lag_alarm_is_deleted_while_its_metric_has_no_emitter() {
          emitter in the same change (noise-lock §2.14)"
     );
     assert!(
-        stripped.contains("resource \"aws_cloudwatch_metric_alarm\" \"daily_loss_breach\""),
-        "non-vacuity: the stripped file must still carry the daily-loss alarm"
+        stripped.contains("resource \"aws_cloudwatch_log_metric_filter\" \"orders_placed_delta\""),
+        "non-vacuity: the stripped file must still carry the free sparse orders_placed_delta filter"
     );
 }
 
@@ -356,17 +359,8 @@ fn test_chain_loss_alarm_sums_the_chain_lost_counter() {
         tf.contains("name=\"tv_order_audit_chain_loss_total\""),
         "order-side-alarms.tf log metric filters no longer emit tv_order_audit_chain_loss_total"
     );
-    let block = tf
-        .split("resource\"aws_cloudwatch_metric_alarm\"\"order_audit_chain_loss\"{")
-        .nth(1)
-        .expect("order_audit_chain_loss alarm is gone"); // APPROVED: test
-    let block = block.split("resource\"").next().unwrap_or(block);
     assert!(
-        block.contains("metric_name=\"tv_order_audit_chain_loss_total\""),
-        "order_audit_chain_loss no longer reads tv_order_audit_chain_loss_total"
-    );
-    assert!(
-        block.contains("ok_actions=[]"),
-        "the chain-loss alarm gained ok_actions"
+        !tf.contains("resource\"aws_cloudwatch_metric_alarm\"\"order_audit_chain_loss\""),
+        "order_audit_chain_loss alarm must stay retired under Quote 73 (10-alarm Free Tier)"
     );
 }

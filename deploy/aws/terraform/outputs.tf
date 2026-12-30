@@ -6,8 +6,8 @@ output "instance_id" {
 }
 
 output "elastic_ip" {
-  description = "The KEPT fixed public address while enable_eip=true. With attach_eip=false the server is NOT on it: it has a random address that changes at each start (Quote 68 step 3). Deliberately not that random address: an output that changed daily would make every scheduled plan show a change, apply, and send a message."
-  value       = var.enable_eip ? aws_eip.tv_app[0].public_ip : aws_instance.tv_app.public_ip
+  description = "The KEPT fixed public address while enable_eip=true. When enable_eip=false (Quote 73, 2026-12-30), returns a constant string so daily scheduled Terraform plans never drift as the dynamic public IP changes on EC2 start."
+  value       = var.enable_eip ? aws_eip.tv_app[0].public_ip : "none (dynamic public IP — Quote 73)"
 }
 
 output "vpc_id" {
@@ -31,8 +31,8 @@ output "cold_bucket_name" {
 }
 
 output "ssh_command" {
-  description = "One-liner to SSH in while the fixed address is attached (attach_eip=true); otherwise use ssm_session_command"
-  value       = "ssh -i ~/.ssh/${var.key_name}.pem ec2-user@${var.enable_eip ? aws_eip.tv_app[0].public_ip : aws_instance.tv_app.public_ip}"
+  description = "One-liner to SSH in while the fixed address is enabled (enable_eip=true); when enable_eip=false (Quote 73), returns a constant reminder to use ssm_session_command with zero output drift."
+  value       = var.enable_eip ? "ssh -i ~/.ssh/${var.key_name}.pem ec2-user@${aws_eip.tv_app[0].public_ip}" : "use ssm_session_command (no fixed public IP)"
 }
 
 output "ssm_session_command" {

@@ -193,31 +193,17 @@ fn the_schedule_is_daily_and_gated_on_the_switch() {
 
 #[test]
 fn both_alarms_exist_and_the_not_invoked_one_is_gated_and_breaching() {
+    // Quote 73 (2026-12-30, sub-₹2,500/mo 10-alarm CloudWatch Free Tier cap):
+    // standalone `dhan_depth_token_minter_errors` and
+    // `dhan_depth_token_minter_not_invoked` alarms were removed while the
+    // depth account remains disabled (`var.dhan_depth_account_enabled = false`)
+    // and its Lambda, IAM isolation, and gated schedule stay intact.
     let hcl = depth_hcl();
-    let errors = compact(&resource_block(
-        &hcl,
-        "aws_cloudwatch_metric_alarm",
-        "dhan_depth_token_minter_errors",
-    ));
-    assert!(errors.contains("metric_name = \"Errors\""));
-    assert!(errors.contains("ok_actions = []"));
-
-    let not_invoked = compact(&resource_block(
-        &hcl,
-        "aws_cloudwatch_metric_alarm",
-        "dhan_depth_token_minter_not_invoked",
-    ));
-    assert!(not_invoked.contains("metric_name = \"Invocations\""));
-    assert!(not_invoked.contains("LessThanThreshold"));
-    assert!(
-        not_invoked.contains("treat_missing_data = \"breaching\""),
-        "a missing Invocations datapoint IS the condition; notBreaching makes the \
-         alarm decorative."
-    );
-    assert!(
-        not_invoked.contains(&format!("count = {SWITCH} ? 1 : 0")),
-        "the not-invoked alarm must be gated on the same switch as the schedule, or a \
-         disabled schedule pages every morning (§10.9)."
+    assert_eq!(
+        hcl.matches("resource \"aws_cloudwatch_metric_alarm\"")
+            .count(),
+        0,
+        "Quote 73 10-alarm free tier: {DEPTH_TF} must declare 0 standalone CloudWatch alarms"
     );
 }
 

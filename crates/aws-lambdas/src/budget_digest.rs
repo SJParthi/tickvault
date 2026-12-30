@@ -740,7 +740,7 @@ mod tests {
             .unwrap()
             .timestamp() as f64;
         let current = crate::budget_spend::SpendReading {
-            actual_usd: 8.0,
+            actual_usd: 2.7,
             last_updated_unix_secs: Some(jan_3_stamp),
         };
         let (msg_cur, pct_cur) = render_digest_for_reading(jan_3, current);

@@ -125,10 +125,10 @@ services:
     # --qdb-mem 12g --apply-ssm` rewrites it.
     # QuestDB mmaps data files — actual RSS is much lower than limit.
     # Partition manager keeps hot data bounded to ~90 days.
-    # 2026-10-21 (Quotes 32/33): default 6g, the deploy formula (4/10) on the
-    # 16 GiB r8g.large. The 12g notes above describe the 32 GiB box.
-    mem_limit: ${QDB_MEM_LIMIT:-6g}
-    mem_reservation: 2g
+    # 2026-12-30 (Quote 73): default 3g / 1g reservation for 8 GiB t4g.large
+    # (was 6g / 2g on 16 GiB r8g.large under Quotes 32/33; 12g on 32 GiB r8g.xlarge).
+    mem_limit: ${QDB_MEM_LIMIT:-3g}
+    mem_reservation: 1g
     # HISTORY: this was `cpus: 3.0` with the note "3.0 of the box's 4 vCPU …
     # the remaining core is left for the tickvault app + OS". That reading was
     # wrong in one word: a QUOTA does not leave a core for anyone. It caps

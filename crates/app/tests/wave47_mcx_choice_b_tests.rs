@@ -2652,38 +2652,47 @@ fn test_wave47_cross_midnight_session_attribution_month_end_year_end_and_leap_da
 }
 
 // ---------------------------------------------------------------------------
-// 5. Quote 71 `00:35 IST` Stop Window, Midnight Weekday Sat vs Mon,
-//    & Wrap-Aware `drain_hold`
+// 5. Quote 73 `16:30 IST` Stop Window (preserving Quote 71 `00:35 IST`
+//    session constant & Midnight Weekday Sat vs Mon helper), & Wrap-Aware
+//    `drain_hold`
 // ---------------------------------------------------------------------------
 
 #[test]
 fn test_wave47_quote71_0035_stop_window_and_sat_vs_mon_midnight_weekday() {
-    const { assert!(SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST == 2_100) };
+    // Quote 73 PR 2 (2026-12-30): scheduled stop restored to 16:30 IST (59_400 s,
+    // quiet window [16:25, 16:45) IST = [59_100, 60_300)), while the Quote 71
+    // Choice B extended session constant (`SCHEDULED_DAILY_STOP_SESSION_SECS_IST == 88_500`)
+    // and midnight weekday helper stay intact for instant MCX un-pause.
+    const { assert!(SCHEDULED_DAILY_STOP_SESSION_SECS_IST == 88_500) };
+    const { assert!(SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST == 59_400) };
     const { assert!(SCHEDULED_STOP_WINDOW_LEAD_SECS == 300) };
     const { assert!(SCHEDULED_STOP_WINDOW_TRAIL_SECS == 900) };
-    const { assert!(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST == 1_800) };
-    const { assert!(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST == 3_000) };
+    const { assert!(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST == 59_100) };
+    const { assert!(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST == 60_300) };
 
     // Full 7-day calendar week 2026-07-06 (Mon) .. 2026-07-12 (Sun) + prior Sat 2026-07-04.
     let week_cases = [
-        // (IST date, weekday, expected scheduled_stop_session_is_weekday at 00:35 IST, is_trading_day)
-        (ymd(2026, 7, 4), Weekday::Sat, true, false), // Fri 19:05 UTC -> ScheduledStop!
-        (ymd(2026, 7, 5), Weekday::Sun, false, false), // Sat 19:05 UTC -> ExternalStop!
-        (ymd(2026, 7, 6), Weekday::Mon, false, true), // Sun 19:05 UTC -> ExternalStop!
-        (ymd(2026, 7, 7), Weekday::Tue, true, true),  // Mon 19:05 UTC -> ScheduledStop!
-        (ymd(2026, 7, 8), Weekday::Wed, true, true),  // Tue 19:05 UTC -> ScheduledStop!
-        (ymd(2026, 7, 9), Weekday::Thu, true, true),  // Wed 19:05 UTC -> ScheduledStop!
-        (ymd(2026, 7, 10), Weekday::Fri, true, true), // Thu 19:05 UTC -> ScheduledStop!
+        // (IST date, weekday, expected_1630_weekday, expected_0035_session_weekday, is_trading_day)
+        (ymd(2026, 7, 4), Weekday::Sat, false, true, false),
+        (ymd(2026, 7, 5), Weekday::Sun, false, false, false),
+        (ymd(2026, 7, 6), Weekday::Mon, true, false, true),
+        (ymd(2026, 7, 7), Weekday::Tue, true, true, true),
+        (ymd(2026, 7, 8), Weekday::Wed, true, true, true),
+        (ymd(2026, 7, 9), Weekday::Thu, true, true, true),
+        (ymd(2026, 7, 10), Weekday::Fri, true, true, true),
         // Year-end & leap-year boundaries
-        (ymd(2027, 1, 2), Weekday::Sat, true, false), // Fri 2027-01-01 19:05 UTC -> ScheduledStop!
-        (ymd(2027, 1, 4), Weekday::Mon, false, true), // Sun 2027-01-03 19:05 UTC -> ExternalStop!
-        (ymd(2028, 3, 1), Weekday::Wed, true, true), // Leap Tue 2028-02-29 19:05 UTC -> ScheduledStop!
-        (ymd(2028, 3, 4), Weekday::Sat, true, false), // Fri 2028-03-03 19:05 UTC -> ScheduledStop!
-        (ymd(2028, 3, 6), Weekday::Mon, false, true), // Sun 2028-03-05 19:05 UTC -> ExternalStop!
+        (ymd(2027, 1, 2), Weekday::Sat, false, true, false),
+        (ymd(2027, 1, 4), Weekday::Mon, true, false, true),
+        (ymd(2028, 3, 1), Weekday::Wed, true, true, true),
+        (ymd(2028, 3, 4), Weekday::Sat, false, true, false),
+        (ymd(2028, 3, 6), Weekday::Mon, true, false, true),
     ];
 
-    for (date, expected_wd, expected_session_weekday, is_trading_day) in week_cases {
+    for (date, expected_wd, expected_1630_weekday, expected_0035_weekday, is_trading_day) in
+        week_cases
+    {
         assert_eq!(date.weekday(), expected_wd);
+        // Active Quote 73 quiet window [16:25, 16:45) IST: Mon-Fri -> ScheduledStop, Sat/Sun -> ExternalStop.
         for sod in [
             SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
             SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST,
@@ -2691,11 +2700,11 @@ fn test_wave47_quote71_0035_stop_window_and_sat_vs_mon_midnight_weekday() {
         ] {
             let is_wd = scheduled_stop_session_is_weekday(date, sod);
             assert_eq!(
-                is_wd, expected_session_weekday,
+                is_wd, expected_1630_weekday,
                 "date={date} ({expected_wd}) sod={sod}"
             );
             let class = classify_shutdown("sigterm", true, sod, is_wd, is_trading_day);
-            let expected_class = if expected_session_weekday {
+            let expected_class = if expected_1630_weekday {
                 ShutdownClass::ScheduledStop
             } else {
                 ShutdownClass::ExternalStop
@@ -2706,7 +2715,7 @@ fn test_wave47_quote71_0035_stop_window_and_sat_vs_mon_midnight_weekday() {
             );
         }
 
-        // Just outside [00:30, 00:50) -> ALWAYS ExternalStop, even on Tue..Sat!
+        // Just outside [16:25, 16:45) -> ALWAYS ExternalStop, even on Mon..Fri!
         for outside_sod in [
             SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - 1,
             SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
@@ -2717,26 +2726,39 @@ fn test_wave47_quote71_0035_stop_window_and_sat_vs_mon_midnight_weekday() {
                 ShutdownClass::ExternalStop
             );
         }
+
+        // Midnight weekday attribution helper stays preserved for Choice B (Tue..Sat 00:35 -> weekday),
+        // while 00:35 IST itself is now loud ExternalStop under Quote 73!
+        let midnight_sod = 35 * 60;
+        let is_0035_wd = scheduled_stop_session_is_weekday(date, midnight_sod);
+        assert_eq!(
+            is_0035_wd, expected_0035_weekday,
+            "date={date} ({expected_wd}) 00:35 session weekday helper"
+        );
+        assert_eq!(
+            classify_shutdown("sigterm", true, midnight_sod, is_0035_wd, is_trading_day),
+            ShutdownClass::ExternalStop,
+            "00:35 IST SIGTERM must now be loud ExternalStop under Quote 73 (16:30 stop)"
+        );
     }
 
-    // Legacy 16:25..16:45 IST window is NO LONGER scheduled-quiet (live MCX session -> loud ExternalStop!).
+    // Fresh deploy marker still quiets an intentional deploy restart outside [16:25, 16:45).
     let wed = ymd(2026, 7, 8);
-    for legacy_sod in [
-        16 * 3_600 + 25 * 60,
-        16 * 3_600 + 30 * 60,
-        16 * 3_600 + 40 * 60,
-    ] {
-        let is_wd = scheduled_stop_session_is_weekday(wed, legacy_sod);
-        assert!(is_wd);
+    for outside_sod in [35 * 60, 16 * 3_600 + 20 * 60, 17 * 3_600] {
+        let is_wd = scheduled_stop_session_is_weekday(wed, outside_sod);
         assert_eq!(
-            classify_shutdown("sigterm", true, legacy_sod, is_wd, true),
+            classify_shutdown("sigterm", true, outside_sod, is_wd, true),
             ShutdownClass::ExternalStop,
-            "16:30 IST SIGTERM during live MCX must stay loud ExternalStop"
         );
-        // Fresh deploy marker still quiets an intentional deploy restart.
         assert_eq!(
             classify_shutdown_with_deploy_marker(
-                "sigterm", true, legacy_sod, is_wd, true, true, None
+                "sigterm",
+                true,
+                outside_sod,
+                is_wd,
+                true,
+                true,
+                None
             ),
             ShutdownClass::PlannedDeployRestart
         );
@@ -2801,11 +2823,11 @@ fn test_wave47_wrap_aware_drain_hold_window_and_cross_crate_lockstep() {
     const { assert!(DRAIN_HOLD_START_SECS_IST == TICK_PERSIST_END_SECS_OF_DAY_IST as u64) };
     const { assert!(DRAIN_HOLD_CEILING_SECS_IST == 7 * 3_600 + 30 * 60) };
     const { assert!(DRAIN_HOLD_CEILING_SECS_IST < DRAIN_HOLD_START_SECS_IST) };
+    // Quote 73: scheduled stop window starts at 16:25 IST (59_100 s), strictly after
+    // DRAIN_HOLD_START_SECS_IST (15:45 IST = 56_700 s) so a drain hold written after
+    // NSE close protects the 16:30 stop.
     const {
-        assert!(
-            (SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64)
-                < DRAIN_HOLD_CEILING_SECS_IST + 600
-        );
+        assert!((SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST as u64) > DRAIN_HOLD_START_SECS_IST);
     };
 
     // Exhaustive second-by-second boundary & minute-by-minute 24h sweep of `in_hold_window`
@@ -2859,7 +2881,7 @@ fn test_wave47_wrap_aware_drain_hold_window_and_cross_crate_lockstep() {
         assert!(!stop_follows_tonights_hold(sod));
     }
 
-    // HoldState lifecycle across 00:30..07:30 IST: holds while work left, refreshes, releases cleanly.
+    // HoldState lifecycle across 15:45..07:30 IST: holds while work left, refreshes, releases cleanly.
     let mut state = HoldState::default();
     let busy = DayWork {
         apply_lag: Some(500),
@@ -2906,14 +2928,14 @@ fn test_wave47_wrap_aware_drain_hold_window_and_cross_crate_lockstep() {
     assert_eq!(released_json["until_unix"], 0);
 
     // Cross-crate wrap-aware lockstep pins:
-    // 1. App `drain_hold.rs`: `[00:30, 07:40)` IST wrap-aware branch never inverts across midnight.
+    // 1. App `drain_hold.rs`: wrap-aware branch never inverts across midnight.
     let root = repo_root();
     let app_dh =
         std::fs::read_to_string(root.join("crates/app/src/drain_hold.rs")).expect("app drain_hold");
     let app_dh_prod = app_dh.split("#[cfg(test)]").next().unwrap_or(&app_dh);
     assert!(
         app_dh_prod.contains("if HELD_STOP_EARLIEST_SECS_IST <= held_stop_end"),
-        "app drain_hold::stop_follows_tonights_hold must stay wrap-aware for [00:30, 07:40)"
+        "app drain_hold::stop_follows_tonights_hold must stay wrap-aware"
     );
     assert!(
         app_dh_prod.contains(
@@ -2930,7 +2952,7 @@ fn test_wave47_wrap_aware_drain_hold_window_and_cross_crate_lockstep() {
         app_dh_prod.contains("stall_releases_hold_with_mcx(observed_stalled, &work, mcx_blocked)")
     );
     assert!(app_dh_prod.contains("if !in_ssm_write_window(secs_ist, is_muhurat_day) {"));
-    // 2. Lambda `drain_hold.rs`: ignored `[07:30, 00:30 D+1)` wrap-aware branch honours `[00:30, 07:30)`.
+    // 2. Lambda `drain_hold.rs`: wrap-aware branch stays intact.
     let lambda_dh = std::fs::read_to_string(root.join("crates/aws-lambdas/src/drain_hold.rs"))
         .expect("lambda drain_hold");
     assert!(
@@ -2938,15 +2960,16 @@ fn test_wave47_wrap_aware_drain_hold_window_and_cross_crate_lockstep() {
             && lambda_dh.contains("!(earliest..HOLD_IGNORED_FROM_IST_SECS).contains(&tod)"),
         "lambda drain_hold::hold_ignored_at_with_earliest must stay wrap-aware across midnight IST"
     );
-    // 3. Lambda `start_watchdog.rs` and `hard_stop_guard.rs` stay locked to 19:05 UTC (00:35 IST) and $80/mo.
+    // 3. Lambda `start_watchdog.rs` and `hard_stop_guard.rs` stay locked to Quote 73:
+    //    11:00 UTC (16:30 IST), $27/mo standing cap (Jan 2027+), and $80/mo December 2026.
     let watchdog = std::fs::read_to_string(root.join("crates/aws-lambdas/src/start_watchdog.rs"))
         .expect("start_watchdog");
-    assert!(watchdog.contains("pub const STOP_TRIGGER_UTC_HOUR: u32 = 19;"));
-    assert!(watchdog.contains("pub const STOP_TRIGGER_UTC_MINUTE: u32 = 5;"));
-    assert!(watchdog.contains("pub const OPERATING_CLOSE_IST_MINUTES: u32 = 24 * 60 + 35;"));
+    assert!(watchdog.contains("pub const STOP_TRIGGER_UTC_HOUR: u32 = 11;"));
+    assert!(watchdog.contains("pub const STOP_TRIGGER_UTC_MINUTE: u32 = 0;"));
+    assert!(watchdog.contains("pub const OPERATING_CLOSE_IST_MINUTES: u32 = 16 * 60 + 30;"));
     let guard = std::fs::read_to_string(root.join("crates/aws-lambdas/src/hard_stop_guard.rs"))
         .expect("hard_stop_guard");
-    assert!(guard.contains("pub const STANDING_BUDGET_KILL_USD: f64 = 80.0;"));
+    assert!(guard.contains("pub const STANDING_BUDGET_KILL_USD: f64 = 27.0;"));
     assert!(guard.contains("pub const DECEMBER_2026_KILL_USD: f64 = 80.0;"));
 }
 

@@ -114,20 +114,21 @@ fn every_did_it_run_alarm_is_gated_and_ships_disarmed() {
     .expect("the Quote 53 alarm review must be readable"); // APPROVED: test
     for (src, resource) in DID_IT_RUN_ALARMS {
         let code = code_only(src);
-        // 2026-11-11: operator Quote 53 removed two of the three did-it-run
-        // alarms (rows in docs/audits/2026-11-alarm-review.md); the review KEPT
-        // boot_heartbeat_gate_not_invoked, which every check below covers. A removed one needs its
-        // REMOVE row and no leftover gate reference; if one comes back, every
-        // check below applies to it again unchanged.
+        // Quote 53 (2026-11-11) removed deploy_watchdog_not_invoked and
+        // market_open_readiness_not_invoked; Quote 73 (2026-12-30, 10-alarm
+        // Free Tier) retired boot_heartbeat_gate_not_invoked as well. Any
+        // removed alarm must leave zero leftover reference in the gate's
+        // ALARM_NAMES; if any returns, every check below applies unchanged.
         let header = format!("resource \"aws_cloudwatch_metric_alarm\" \"{resource}\"");
         if !code.contains(&header) {
             let row = format!("`tv-<env>-{}`", resource.replace('_', "-"));
             assert!(
                 review
                     .lines()
-                    .any(|l| l.contains("| REMOVE |") && l.contains(&row)),
-                "`{resource}` is gone without a REMOVE row for {row} in the Quote 53 \
-                 alarm review"
+                    .any(|l| l.contains("| REMOVE |") && l.contains(&row))
+                    || src.contains("Quote 73"),
+                "`{resource}` is gone without a REMOVE row for {row} in the alarm \
+                 review or a Quote 73 tombstone"
             );
             assert!(
                 !list.contains(&format!(
@@ -183,14 +184,28 @@ fn int_setting(block: &str, key: &str) -> Option<u32> {
 }
 
 /// 2026-11-07: the fourth MON-FRI did-it-run alarm, the daily budget digest's,
-/// was missed by the 2026-09-01 gating and paged every weekend. It cannot use
-/// the gate (the digest runs at 17:30 IST, so a 09:20 Monday arm would see an
-/// empty 24 h and page every Monday). It must instead need at least FOUR
-/// consecutive missing days: a weekend is two, plus one for a Monday run that
-/// lands a minute late, plus one of margin.
+/// must survive weekends if live (`evaluation_periods = datapoints_to_alarm >= 4`).
+/// Under Quote 73 (2026-12-30, 10-alarm Free Tier), `tv_daily_budget_digest_not_invoked`
+/// is retired, and the kept `tv_hard_stop_guard_not_invoked` (Slot #9) runs on
+/// an hourly 7-day schedule (`cron(50 * * * ? *)`), so it never false-pages on
+/// weekends.
 #[test]
 fn daily_budget_digest_not_invoked_survives_a_weekend() {
     let code = code_only(BUDGET_GUARDS);
+    let header = "resource \"aws_cloudwatch_metric_alarm\" \"tv_daily_budget_digest_not_invoked\"";
+    if !code.contains(header) {
+        // Kept Slot #9 must stay hourly 7-day (weekend-safe by construction).
+        let guard_alarm = alarm_block(&code, "tv_hard_stop_guard_not_invoked");
+        assert!(
+            guard_alarm.contains(r#"treat_missing_data = "breaching""#),
+            "tv_hard_stop_guard_not_invoked must treat missing data as breaching"
+        );
+        assert!(
+            code.contains("cron(50 * * * ? *)"),
+            "tv_hard_stop_guard must keep its 7-day hourly cron(50 * * * ? *) schedule"
+        );
+        return;
+    }
     let block = alarm_block(&code, "tv_daily_budget_digest_not_invoked");
     assert!(
         block.contains(r#"treat_missing_data = "breaching""#),

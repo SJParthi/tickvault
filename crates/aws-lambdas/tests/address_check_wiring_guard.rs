@@ -88,7 +88,30 @@ fn the_check_runs_every_five_minutes_and_three_times_in_the_last_window() {
         &tf,
         "resource \"aws_cloudwatch_event_rule\" \"start_watchdog_address_check\" {",
     );
-    assert!(rule.contains("state = \"ENABLED\""));
+    // Quote 73 (2026-12-30): fixed Elastic IP released (`enable_eip = false`),
+    // so the address-check rule is DISABLED while its schedule/target/permission
+    // remain wired for quick re-enablement if the EIP is restored.
+    assert!(
+        rule.contains("state = \"DISABLED\""),
+        "Quote 73 disables start_watchdog_address_check while enable_eip = false:\n{rule}"
+    );
+    let vars_tf = code_only(&read("deploy/aws/terraform/variables.tf"));
+    let enable_eip_block = vars_tf
+        .split_once("variable \"enable_eip\" {")
+        .and_then(|(_, rest)| rest.split_once("\nvariable "))
+        .map_or_else(
+            || {
+                vars_tf
+                    .split_once("variable \"enable_eip\" {")
+                    .expect("variables.tf must declare enable_eip")
+                    .1
+            },
+            |(b, _)| b,
+        );
+    assert!(
+        enable_eip_block.contains("default = false"),
+        "Quote 73 requires enable_eip default = false:\n{enable_eip_block}"
+    );
     let expression = rule
         .lines()
         .find_map(|l| l.strip_prefix("schedule_expression = \""))
@@ -102,7 +125,7 @@ fn the_check_runs_every_five_minutes_and_three_times_in_the_last_window() {
     assert_eq!(
         ist.last(),
         Some(&(24 * 60 + 26)),
-        "last run 00:26 IST D+1 (Choice B MCX)"
+        "last run 00:26 IST D+1 (preserved schedule for EIP re-enablement)"
     );
     assert!(ist.windows(2).all(|w| w[1] - w[0] == 5), "{ist:?}");
     // The runs that may attach on a missing proof.
@@ -314,12 +337,18 @@ fn the_rules_and_the_runbook_say_what_the_code_does() {
     ] {
         assert!(runbook.contains(needle), "runbook lost `{needle}`");
     }
-    let alarm = read(WATCHDOG_TF);
-    let alarm = resource(
-        &alarm,
-        "resource \"aws_cloudwatch_metric_alarm\" \"start_watchdog_errors\" {",
+    // Quote 73 (2026-12-30): `start_watchdog_errors` was removed under the
+    // 10-alarm Free Tier cap; `start_watchdog_not_invoked` (Slot #10) remains.
+    let watchdog = code_only(&read(WATCHDOG_TF));
+    assert!(
+        !watchdog.contains("resource \"aws_cloudwatch_metric_alarm\" \"start_watchdog_errors\""),
+        "Quote 73 removed start_watchdog_errors under the 10-alarm free tier"
     );
-    assert!(alarm.contains("docs/runbooks/eip-release.md"));
+    let not_invoked = resource(
+        &watchdog,
+        "resource \"aws_cloudwatch_metric_alarm\" \"start_watchdog_not_invoked\" {",
+    );
+    assert!(not_invoked.contains("metric_name = \"Invocations\""));
 }
 
 #[test]

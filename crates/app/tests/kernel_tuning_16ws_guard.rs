@@ -85,7 +85,14 @@ const INSTANCE_RAM_GIB: &[(&str, u64)] = &[
 /// fit the 16 GiB r8g.large at all. The owner chose to re-derive it from
 /// measurement: 2 × the highest whole-box use measured (about 3 GB, 2026-10-21,
 /// app running). Assumed until a full trading day is measured on r8g.large.
-const NON_QUESTDB_NON_SOCKET_GIB_HIGH: u64 = 6;
+///
+/// **2026-12-30 (operator Quote 73, t4g.large 8 GiB / paused tier): 6 → 3.**
+/// With equities, stock F&O, SENSEX F&O, and MCX paused (3 MainFeed sockets),
+/// `host_tuning.rs` pins `QDB_MEM_LIMIT=3g` and systemd `MemoryHigh=3G`. That
+/// bounds App + OS worst-case at 3 GiB so 16 × 64 MiB (1 GiB) + 3 GiB QDB +
+/// 3 GiB App+OS = 7 GiB of 8 GiB (1 GiB spare), while 26 sockets = 7.625 GiB
+/// (< 1 GiB spare) continues to gate the depth account OFF.
+const NON_QUESTDB_NON_SOCKET_GIB_HIGH: u64 = 3;
 
 const SYSCTL_CONF: &str = "deploy/aws/sysctl/99-tickvault-net.conf";
 const VERIFIER: &str = "crates/app/src/host_tuning.rs";

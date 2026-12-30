@@ -342,10 +342,12 @@ fn the_retired_fill_lag_alarm_does_not_return_without_its_emitter() {
          emitter in the same change, or leave the alarm deleted \
          (dhan-rest-only-noise-lock-2026-07-14.md §2.14)."
     );
-    // Non-vacuity: the file is the real order-side file, not an empty read.
+    // Non-vacuity: the file is the real order-side file, not an empty read
+    // (under Quote 73, 2026-12-30, order-side alarms including daily_loss_breach
+    // are retired to stay inside the 10-alarm Free Tier while tombstones stay).
     assert!(
-        tf.contains("resource \"aws_cloudwatch_metric_alarm\" \"daily_loss_breach\""),
-        "{ORDER_SIDE_TF} no longer carries daily_loss_breach; this check would \
-         pass on the wrong file"
+        !tf.trim().is_empty() && tf.contains("daily_loss_breach"),
+        "{ORDER_SIDE_TF} no longer mentions daily_loss_breach (live or tombstone); \
+         this check would pass on the wrong file"
     );
 }

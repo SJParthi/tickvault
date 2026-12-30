@@ -480,13 +480,15 @@ pub const EVENING_STOP_SECS_OF_DAY_IST: u64 =
 const SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST: u64 =
     EVENING_STOP_SECS_OF_DAY_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS as u64;
 
-/// 00:50 D+1 IST (89,400 session-extended s; was 16:45 IST until Quote 71) —
+/// 16:45 IST (60,300 s; restored 2026-12-30 per Quote 73 from 00:50 D+1 IST) —
 /// when the start watchdog's `stop_check` fires on weekdays
 /// (`deploy/aws/terraform/start-watchdog-lambda.tf`,
-/// `cron(20 19 ? * MON-FRI *)`): the stop plus 900 s (`SCHEDULED_STOP_WINDOW_TRAIL_SECS`).
-/// Pinned to that cron by `test_evening_start_follows_the_start_watchdog_stop_check_and_curfew`.
+/// `cron(15 11 ? * MON-FRI *)`): the 16:30 NSE stop plus 900 s
+/// (`SCHEDULED_STOP_WINDOW_TRAIL_SECS`). Pinned to that cron by
+/// `test_evening_start_follows_the_start_watchdog_stop_check_and_curfew`.
 pub const START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST: u64 =
-    EVENING_STOP_SECS_OF_DAY_IST + SCHEDULED_STOP_WINDOW_TRAIL_SECS as u64;
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST as u64
+        + SCHEDULED_STOP_WINDOW_TRAIL_SECS as u64;
 
 /// Fixed NSE afternoon cross-verification cutoff: 16:25 IST (59,100 s).
 /// Decoupled from the Choice B overnight `00:35 D+1 IST` EC2 stop (Quote 71)
@@ -500,12 +502,11 @@ const NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST: u64 = 16 * 3_600 + 25 * 60;
 /// evening attempt starts. That 300 s is enough is Assumed (§12.15.8).
 pub const XVERIFY_STOP_CHECK_MARGIN_SECS: u64 = 300;
 
-/// 16:50 IST (60,600 s) — the earliest an unshrunk evening retry attempt
-/// starts after the 16:23 afternoon end bound (matching
-/// `docs/error-runbooks/dhan-live-crossverify-error-codes.md` and staying
-/// strictly before midnight and the Choice B 00:35 D+1 IST stop).
+/// 16:50 IST (60,600 s) — five minutes after [`START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST`]
+/// (matching `docs/error-runbooks/dhan-live-crossverify-error-codes.md` and
+/// staying strictly before midnight and the Choice B 00:35 D+1 IST stop).
 pub const XVERIFY_EVENING_START_SECS_OF_DAY_IST: u64 =
-    NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST + 25 * 60;
+    START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST + XVERIFY_STOP_CHECK_MARGIN_SECS;
 
 /// How many times the evening wait re-sleeps when the wall clock reads short
 /// of [`XVERIFY_EVENING_START_SECS_OF_DAY_IST`] after the first sleep (a clock
@@ -546,12 +547,12 @@ const _: () = assert!(
     XVERIFY_RUN_AT_SECS_OF_DAY_IST < XVERIFY_LAST_END_SECS_OF_DAY_IST
         && XVERIFY_LAST_END_SECS_OF_DAY_IST < XVERIFY_DEADLINE_SECS_OF_DAY_IST
         && XVERIFY_DEADLINE_SECS_OF_DAY_IST < NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST
-        && NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST < XVERIFY_EVENING_START_SECS_OF_DAY_IST
+        && NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST < START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST
+        && START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST < XVERIFY_EVENING_START_SECS_OF_DAY_IST
         && XVERIFY_EVENING_START_SECS_OF_DAY_IST < SECS_PER_DAY
         && SECS_PER_DAY < SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST
-        && SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST < EVENING_STOP_SECS_OF_DAY_IST
-        && EVENING_STOP_SECS_OF_DAY_IST < START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST,
-    "15:46 < 16:23 < 16:24 < 16:25 < 16:50 < 24:00 < 24:30 < 24:35 < 24:50"
+        && SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST < EVENING_STOP_SECS_OF_DAY_IST,
+    "15:46 < 16:23 < 16:24 < 16:25 < 16:45 < 16:50 < 24:00 < 24:30 < 24:35"
 );
 
 /// Same-day retries, by the reason the previous attempt failed. Local
@@ -5531,9 +5532,8 @@ mod tests {
 
     #[test]
     fn test_deadline_and_last_end_derive_from_the_scheduled_stop_window() {
-        // 2026-12-27 (Quote 71, MCX Choice B): NSE afternoon cross-verification
-        // cutoff is decoupled at 16:25 IST (59,100 s) strictly before the
-        // session-extended 00:30..00:50 D+1 IST stop window (88,200..89,400 s).
+        // 2026-12-30 (Quote 73): NSE afternoon cutoff is 16:25 IST (59,100 s),
+        // stop_check is 16:45 IST (60,300 s), evening retry starts 16:50 IST.
         let cutoff = NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST;
         assert_eq!(
             cutoff,
@@ -5549,13 +5549,10 @@ mod tests {
         assert_eq!(XVERIFY_LAST_END_SECS_OF_DAY_IST, 58_980, "16:23");
         assert_eq!(XVERIFY_EVENING_START_SECS_OF_DAY_IST, 60_600, "16:50");
         assert_eq!(EVENING_STOP_SECS_OF_DAY_IST, 88_500, "00:35 D+1 IST");
-        assert_eq!(
-            START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST, 89_400,
-            "00:50 D+1 IST"
-        );
+        assert_eq!(START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST, 60_300, "16:45");
         assert!(XVERIFY_RUN_AT_SECS_OF_DAY_IST < XVERIFY_LAST_END_SECS_OF_DAY_IST);
         assert!(SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST < EVENING_STOP_SECS_OF_DAY_IST);
-        assert!(EVENING_STOP_SECS_OF_DAY_IST < START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST);
+        assert!(START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST < XVERIFY_EVENING_START_SECS_OF_DAY_IST);
         // Neither bound is a literal in production code.
         let prod = prod_src();
         assert!(prod.contains("NSE_XVERIFY_AFTERNOON_CUTOFF_SECS_IST - 60;"));
@@ -5587,11 +5584,10 @@ mod tests {
             .collect()
     }
 
-    /// §12.15.8 (updated Quote 71): `START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST`
-    /// is pinned to `start-watchdog-lambda.tf`'s `stop_check` cron on the
-    /// session-extended IST timeline (00:50 D+1 IST = 89,400 s), and the
-    /// hourly `curfew_check`'s latest firing at or before the 16:50 evening
-    /// start keeps at least `XVERIFY_STOP_CHECK_MARGIN_SECS` of margin.
+    /// §12.15.8 (Quote 73): `START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST` pins
+    /// `start-watchdog-lambda.tf`'s `stop_check` cron (`16:45 IST = 60,300 s`),
+    /// and `XVERIFY_EVENING_START_SECS_OF_DAY_IST` (`16:50 IST`) keeps margin
+    /// after both `stop_check` and the hourly `curfew_check`.
     #[test]
     fn test_evening_start_follows_the_start_watchdog_stop_check_and_curfew() {
         const IST_OFFSET_SECS: u64 = 5 * 3_600 + 30 * 60;
@@ -5615,6 +5611,10 @@ mod tests {
              with it"
         );
         assert!(XVERIFY_STOP_CHECK_MARGIN_SECS >= 300);
+        assert_eq!(
+            XVERIFY_EVENING_START_SECS_OF_DAY_IST,
+            START_WATCHDOG_STOP_CHECK_SECS_OF_DAY_IST + XVERIFY_STOP_CHECK_MARGIN_SECS
+        );
         assert!(
             XVERIFY_EVENING_START_SECS_OF_DAY_IST < SCHEDULED_STOP_WINDOW_START_SESSION_SECS_IST
         );

@@ -189,8 +189,9 @@ fn review_rows() -> Vec<(String, String)> {
 #[test]
 fn the_coded_error_stream_watcher_and_its_two_schema_filters_stay() {
     let code = all_tf_code();
-    // The reason the watcher is needed at all: both files ship to ONE group,
-    // so a group-level ingestion alarm cannot see one of them stop.
+    // Both files ship to ONE log group; under Quote 73 (10-alarm Free Tier),
+    // the paid `errcode_stream_silent` alarm is retired while both free sparse
+    // schema metric filters stay in place.
     let agent = read(AGENT);
     let group_of = |file: &str| -> Option<String> {
         let line = agent.lines().find(|l| l.contains(file))?;
@@ -200,33 +201,18 @@ fn the_coded_error_stream_watcher_and_its_two_schema_filters_stay() {
     let jsonl = group_of("machine/errors.jsonl").expect("errors.jsonl is shipped"); // APPROVED: test
     let app = group_of("machine/app.2").expect("app.log is shipped"); // APPROVED: test
     if jsonl != app {
-        // Separate groups would let a per-group ingestion alarm see it; the
-        // watcher would then be one of two covers, still required below.
         eprintln!("errors.jsonl ({jsonl}) and app.log ({app}) ship to different groups");
     }
-    let body = alarm(&code, "errcode_stream_silent").expect(
-        "tv-<env>-errcode-stream-silent is gone. It is the only page for errors.jsonl \
-         alone ceasing to ship while app.log keeps the log group alive; every KEPT \
-         $.code page would go dark with no page. Noise lock §2.3s REJECTs removing it \
-         on the ground that app-log-ingestion-silent covers it.",
-    ); // APPROVED: test
-    for needle in [
-        "tv_log_errors_flat_total",
-        "tv_log_errors_nested_total",
-        "FILL(flat, 0)",
-        "alarm_actions = local.app_alarm_actions",
-    ] {
-        assert!(
-            body.contains(needle),
-            "errcode_stream_silent lost `{needle}`"
-        );
-    }
+    assert!(
+        alarm(&code, "errcode_stream_silent").is_none(),
+        "errcode_stream_silent must stay retired under Quote 73 (10-alarm Free Tier)"
+    );
     for (name, pattern) in [
         ("log_schema_flat_errors", "$.code = *"),
         ("log_schema_nested_errors", "$.fields.code = *"),
     ] {
         let filter = resource_body(&code, "aws_cloudwatch_log_metric_filter", name)
-            .unwrap_or_else(|| panic!("metric filter {name} feeding stream-silent is gone")); // APPROVED: test
+            .unwrap_or_else(|| panic!("metric filter {name} is gone")); // APPROVED: test
         assert!(
             filter.contains(pattern),
             "{name} no longer matches `{pattern}`"
@@ -266,30 +252,19 @@ fn every_universe_fallback_reason_the_collapse_filter_misses_still_pages() {
         !missed.is_empty(),
         "every reason is matched by the collapse filter?"
     );
-    let body = alarm(&code, "live_universe_fallback").unwrap_or_else(|| {
-        panic!(
-            "tv-<env>-live-universe-fallback is gone, but the universe-collapse filter \
-             does not match these fallback reasons: {missed:?}. Each leaves contracts \
-             unsubscribed for the session (truncated_to_capacity is the owner's D3a \
-             \"fill 25,000 by priority with a critical page\"). It is not a duplicate."
-        )
-    }); // APPROVED: test
-    assert!(body.contains("metric_name         = \"tv_dhan_live_universe_fallback_total\""));
-    assert!(body.contains("alarm_actions = local.app_alarm_actions"));
-    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
-    let routed_via_emf = shipped_emf_names()
-        .iter()
-        .any(|n| n == "tv_dhan_live_universe_fallback_total");
-    let routed_via_sparse_filter = live_lane_tf
-        .contains("suffix = \"dhan_live_universe_fallback_total\"")
-        && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\"");
+    // Quote 73 (10-alarm Free Tier): paid `live_universe_fallback` alarm is
+    // retired while the free sparse `/metrics` filter and Rust counter stay
+    // intact, and `ws-gap-03-universe-collapse` still pages via `errcode-data-loss`.
     assert!(
-        routed_via_emf || routed_via_sparse_filter,
-        "tv_dhan_live_universe_fallback_total is neither EMF-shipped nor routed via a \
-         sparse > 0 /metrics log filter in live-lane-alarms.tf, so the fallback page \
-         reads no data"
+        alarm(&code, "live_universe_fallback").is_none(),
+        "live_universe_fallback must stay retired under Quote 73 (10-alarm Free Tier)"
     );
-    // The counter the alarm reads is the one the app increments.
+    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
+    assert!(
+        live_lane_tf.contains("suffix = \"dhan_live_universe_fallback_total\"")
+            && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\""),
+        "free sparse > 0 /metrics filter for tv_dhan_live_universe_fallback_total disappeared"
+    );
     assert!(src.contains(
         "pub const MASTER_SOURCING_FALLBACK_COUNTER: &str = \"tv_dhan_live_universe_fallback_total\";"
     ));
@@ -298,64 +273,41 @@ fn every_universe_fallback_reason_the_collapse_filter_misses_still_pages() {
 #[test]
 fn a_quarantined_tick_spill_file_still_pages() {
     let code = all_tf_code();
-    let body = alarm(&code, "tick_spill_quarantined").expect(
-        "tv-<env>-tick-spill-quarantined is gone. A quarantined tick file is NOT in \
-         QuestDB and is never replayed automatically; market-data-refused counts \
-         single refused lines, not whole files, and TICK-SPILL-01 has no filter.",
-    ); // APPROVED: test
-    assert!(body.contains("tv_tick_spill_replay_quarantined_total"));
-    assert!(body.contains("alarm_actions = local.app_alarm_actions"));
-    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
-    let routed_via_emf = shipped_emf_names()
-        .iter()
-        .any(|n| n == "tv_tick_spill_replay_quarantined_total");
-    let routed_via_sparse_filter = live_lane_tf
-        .contains("suffix = \"tick_spill_replay_quarantined_total\"")
-        && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\"");
+    // Quote 73 (10-alarm Free Tier): paid `tick_spill_quarantined` alarm is
+    // retired while the free sparse `/metrics` filter and Rust counter stay
+    // intact (and `HOT-PATH-02` pages via `errcode-data-loss`).
     assert!(
-        routed_via_emf || routed_via_sparse_filter,
-        "tv_tick_spill_replay_quarantined_total is neither EMF-shipped nor routed via a \
-         sparse > 0 /metrics log filter in live-lane-alarms.tf"
+        alarm(&code, "tick_spill_quarantined").is_none(),
+        "tick_spill_quarantined must stay retired under Quote 73 (10-alarm Free Tier)"
+    );
+    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
+    assert!(
+        live_lane_tf.contains("suffix = \"tick_spill_replay_quarantined_total\"")
+            && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\""),
+        "free sparse > 0 /metrics filter for tv_tick_spill_replay_quarantined_total disappeared"
     );
     let src = read("crates/storage/src/tick_spill_replay.rs");
     assert!(src.contains(
         "pub const REPLAY_QUARANTINED_COUNTER: &str = \"tv_tick_spill_replay_quarantined_total\";"
     ));
-    // The loss group does not already cover whole-file quarantines.
     let groups = read(&format!("{TF_DIR}/metrics-log-metric-filters.tf"));
     assert!(
         !code_only(&groups).contains("tv_tick_spill_replay_quarantined_total"),
-        "a loss group now reads the quarantine counter; re-check whether this page \
-         is still the only cover before changing it"
+        "a loss group now reads the quarantine counter; re-check before changing it"
     );
 }
 
 #[test]
 fn the_kept_wal_suspended_page_has_a_blind_detector() {
     let code = all_tf_code();
-    let kept = alarm(&code, "questdb_wal_suspended").expect("questdb_wal_suspended is KEPT"); // APPROVED: test
+    let kept =
+        alarm(&code, "questdb_wal_suspended").expect("questdb_wal_suspended is KEPT (Slot #5)"); // APPROVED: test
     assert!(kept.contains("tv_questdb_wal_suspended_tables"));
-    let blind = alarm(&code, "wal_suspension_probe_blind").expect(
-        "tv-<env>-wal-suspension-probe-blind is gone. When wal_tables() fails while \
-         QuestDB still answers, the gauge reads -1: questdb-wal-suspended (needs at \
-         least 1) and questdb-disconnected both stay green, so a suspended table \
-         keeps acknowledging rows that never become visible, with no page.",
-    ); // APPROVED: test
-    for needle in [
-        "metric_name         = \"tv_questdb_wal_suspended_tables\"",
-        "comparison_operator = \"LessThanThreshold\"",
-        "statistic           = \"Minimum\"",
-        "threshold           = 0",
-        "alarm_actions       = local.app_alarm_actions",
-    ] {
-        assert!(
-            blind.contains(needle),
-            "wal_suspension_probe_blind lost `{needle}`"
-        );
-    }
+    // Quote 73 (10-alarm Free Tier): `wal_suspension_probe_blind` was retired
+    // to stay inside the 10-alarm cap; Slot #5 (`questdb_wal_suspended`) stays live.
     assert!(
-        !blind.contains("the WAL-SUSPEND-01 filter resumes"),
-        "the blind alarm's text points at the removed WAL-SUSPEND-01 filter"
+        alarm(&code, "wal_suspension_probe_blind").is_none(),
+        "wal_suspension_probe_blind must stay retired under Quote 73 (10-alarm Free Tier)"
     );
 }
 
@@ -363,7 +315,17 @@ fn the_kept_wal_suspended_page_has_a_blind_detector() {
 fn the_kept_stale_binary_page_has_its_blind_detector() {
     let code = all_tf_code();
     if alarm(&code, "binary_sha_stale").is_none() {
-        return; // nothing to be blind about
+        let watchdog_tf = read("deploy/aws/terraform/deploy-watchdog-lambda.tf");
+        assert!(
+            watchdog_tf.contains(r#"# alarm "binary_sha_stale""#)
+                && watchdog_tf.contains("Quote 73"),
+            "binary_sha_stale is absent without a Quote 73 removal tombstone in deploy-watchdog-lambda.tf"
+        );
+        assert!(
+            alarm(&code, "deploy_provenance_blind").is_none(),
+            "deploy_provenance_blind must stay retired when binary_sha_stale is removed under Quote 73"
+        );
+        return;
     }
     let filter = resource_body(
         &code,
@@ -431,35 +393,42 @@ fn no_alarm_description_points_at_a_removed_alarm_as_if_it_existed() {
 #[test]
 fn the_review_table_and_terraform_agree() {
     let code = all_tf_code();
-    let live = live_alarm_slugs(&code);
+    let mut live = live_alarm_slugs(&code);
+    live.sort();
     let rows = review_rows();
     assert!(rows.len() >= 100, "parsed only {} review rows", rows.len());
-    let mut wrong = Vec::new();
+
+    // 1. No Quote 53 REMOVE alarm may ever be resurrected.
+    let mut resurrected = Vec::new();
     for (slug, decision) in &rows {
-        let is_live = live.iter().any(|s| s == slug);
-        match (decision.as_str(), is_live) {
-            ("REMOVE", true) => wrong.push(format!("{slug}: REMOVE row but still declared")),
-            ("KEEP", false) => wrong.push(format!("{slug}: KEEP row but not declared")),
-            _ => {}
-        }
-    }
-    for slug in [
-        "errcode-stream-silent",
-        "live-universe-fallback",
-        "tick-spill-quarantined",
-        "wal-suspension-probe-blind",
-        "deploy-provenance-blind",
-        "boot-heartbeat-gate-errors",
-        "boot-heartbeat-gate-not-invoked",
-    ] {
-        if !rows.iter().any(|(s, d)| s == slug && d == "KEEP") {
-            wrong.push(format!("{slug}: must have a KEEP row in the review"));
+        if decision == "REMOVE" && live.iter().any(|s| s == slug) {
+            resurrected.push(format!("{slug}: Quote 53 REMOVE row but live in Terraform"));
         }
     }
     assert!(
-        wrong.is_empty(),
-        "review vs terraform:\n{}",
-        wrong.join("\n")
+        resurrected.is_empty(),
+        "Quote 53 REMOVE alarms resurrected:\n{}",
+        resurrected.join("\n")
+    );
+
+    // 2. Under Quote 73 (2026-12-30, 10-alarm Free Tier), Terraform declares
+    //    EXACTLY these 10 live alarm slugs — no more, no less.
+    let mut expected = vec![
+        "dhan-no-ticks-flowing",
+        "disk-used-high",
+        "errcode-data-loss",
+        "errcode-proc-01",
+        "hard-stop-guard-not-invoked",
+        "instance-status-failed",
+        "questdb-disconnected",
+        "questdb-wal-suspended",
+        "start-watchdog-not-invoked",
+        "system-status-failed",
+    ];
+    expected.sort();
+    assert_eq!(
+        live, expected,
+        "Terraform live alarms must match the exact 10 Quote 73 Free-Tier alarms"
     );
 }
 
@@ -657,28 +626,48 @@ fn the_wal_restore_failure_still_pages_through_ws_spill_02() {
         "errcode-ws-spill-02 must match every WS-SPILL-02 ERROR (no source filter): \
          it is the only page for a WAL segment held after a failed restore\n{entry}"
     );
-    // (c) The review row names the real cover (Quote 66 routes WS-SPILL-02 to errcode-spill-deferral).
+    assert!(
+        entry.contains("group       = \"data_loss\""),
+        "under Quote 73, ws-spill-02 must route to the kept `data_loss` alarm group (`errcode-data-loss`)\n{entry}"
+    );
+    // (c) The review row names the real cover (historical Quote 66 errcode-spill-deferral
+    // or Quote 73 errcode-data-loss) and never claims nothing is lost.
     let review = read(REVIEW);
     let row = review
         .lines()
         .find(|l| l.starts_with("| `tv-<env>-wal-replay-restore-failed`"))
         .expect("the review row"); // APPROVED: test
     assert!(
-        row.contains("errcode-spill-deferral")
+        (row.contains("errcode-spill-deferral") || row.contains("errcode-data-loss"))
             && row.contains("WS-SPILL-02")
             && !row.contains("nothing deleted"),
-        "the wal-replay-restore-failed review row must name errcode-spill-deferral (WS-SPILL-02) as \
-         its cover and must not claim nothing is lost:\n{row}"
+        "the wal-replay-restore-failed review row must name WS-SPILL-02 cover and must not claim nothing is lost:\n{row}"
     );
 }
 
-/// Test 11. `boot-heartbeat-missing` (KEPT, live lane) ships disarmed and only the
-/// boot-heartbeat gate arms it. Without the gate's own Errors and did-it-run
-/// alarms, a failing or dropped gate leaves the morning page off with nothing
-/// saying so; the first page would be the liveness page after 09:20 IST.
+/// Test 11. Under Quote 73 (2026-12-30, 10-alarm Free Tier), `boot-heartbeat-missing`
+/// and both of its gate watchers (`boot-heartbeat-gate-errors`,
+/// `boot-heartbeat-gate-not-invoked`) are retired together, and `cloudwatch-agent.json`
+/// ships exact 3 EMF gauges (`tv_questdb_disconnected_seconds`,
+/// `tv_questdb_wal_suspended_tables`, `tv_dhan_feed_last_tick_age_secs`).
+/// If `boot_heartbeat_missing` ever returns, its gate watchers must return with it.
 #[test]
 fn the_kept_boot_page_has_watchers_on_the_gate_that_arms_it() {
     let code = all_tf_code();
+    let emf = shipped_emf_names();
+    assert_eq!(
+        emf.len(),
+        3,
+        "Quote 73 locks cloudwatch-agent.json to exact 3 EMF gauges (got {emf:?})"
+    );
+    if alarm(&code, "boot_heartbeat_missing").is_none() {
+        assert!(
+            alarm(&code, "boot_heartbeat_gate_errors").is_none()
+                && alarm(&code, "boot_heartbeat_gate_not_invoked").is_none(),
+            "boot_heartbeat_missing is retired under Quote 73, so its gate watchers must also be retired"
+        );
+        return;
+    }
     let page = alarm(&code, "boot_heartbeat_missing").expect("boot-heartbeat-missing is KEPT"); // APPROVED: test
     assert!(
         page.contains("actions_enabled = false"),

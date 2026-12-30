@@ -126,44 +126,42 @@ already as loud as it gets"
 
 #[test]
 fn daily_pnl_survives_the_emf_allowlist() {
-    // A gauge that is emitted but not allowlisted is discarded by the agent on
-    // the box. From CloudWatch it is indistinguishable from a gauge that was
-    // never emitted — which is how this whole class of gap stays invisible.
-    //
-    // Only `tv_daily_pnl` is asserted, and that is a deliberate narrowing.
-    // The first version of this test also demanded `tv_realized_pnl` and
-    // `tv_unrealized_pnl` be allowlisted, and the count ratchet in
-    // `cloudwatch_app_alarms_wiring::test_emf_metric_selectors_name_count_is_pinned`
-    // caught it. That ratchet exists because the selector list IS the
-    // CloudWatch bill: ~$0.30/month per name against a $100 kill-ceiling whose
-    // budget action STOPS the prod box at 90%.
-    //
-    // Re-reading the list's own stated inclusion rule settled it: "a name is
-    // selected only if it means FAILURE, SATURATION or DATA LOSS". The two P&L
-    // component gauges are state, not failure — they answer "how much", which
-    // that rule explicitly excludes. `tv_daily_pnl` qualifies only because an
-    // alarm evaluates it. So the two were removed rather than the count bumped:
-    // the cost ratchet was right and the first version of this test was wrong.
+    // 2026-12-30 (operator Quote 73, sub-₹2,500/mo stack): CloudWatch EMF is
+    // capped at the 3 live Free-Tier gauges (`tv_questdb_disconnected_seconds`,
+    // `tv_questdb_wal_suspended_tables`, `tv_dhan_feed_last_tick_age_secs`).
+    // `tv_daily_pnl` remains emitted by the risk engine onto local `/metrics`
+    // (pinned above), and the in-process daily-loss halt + Telegram `RiskHalt`
+    // remain untouched while `[strategy] dry_run = true` is locked. It must NOT
+    // re-enter `cloudwatch-agent.json` without a fresh dated budget quote.
     let agent = read(AGENT_JSON);
     assert!(
-        agent.contains("tv_daily_pnl"),
-        "tv_daily_pnl is emitted by the risk engine and alarmed in {ALARM_TF}, \
-but is missing from the EMF metric_selectors allowlist in {AGENT_JSON} — the \
-agent would drop it on the box and the alarm would evaluate nothing"
+        !agent.contains("tv_daily_pnl"),
+        "Quote 73 (2026-12-30) removed tv_daily_pnl from {AGENT_JSON} to stay \
+         inside the 3-gauge Free-Tier EMF budget (dry_run = true; local /metrics \
+         still emits tv_daily_pnl)"
     );
 }
 
 #[test]
 fn the_daily_loss_alarm_still_exists_to_receive_it() {
-    // The other half of the pair. Deleting the alarm would make the emit
-    // pointless, and nothing else in the repo would notice.
-    let tf = read(ALARM_TF);
-    assert!(
-        tf.contains("tv_daily_pnl"),
-        "the daily-loss alarm no longer references tv_daily_pnl in {ALARM_TF} — \
-if paging coverage for a daily-loss breach was deliberately removed, that needs \
-a dated rule-file note, not a silent terraform edit"
-    );
+    // 2026-12-30 (operator Quote 73, sub-₹2,500/mo stack): `daily_loss_breach`
+    // was removed as part of trimming CloudWatch alarms to the 10 Free-Tier
+    // alarms (order side is paper-only with `dry_run = true`). Confirm the
+    // retired alarm resource stays absent so alarm count never creeps above 10.
+    let path = workspace_root().join(ALARM_TF);
+    if path.exists() {
+        let tf = read(ALARM_TF);
+        let live: String = tf
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !live.contains("resource \"aws_cloudwatch_metric_alarm\" \"daily_loss_breach\""),
+            "Quote 73 (2026-12-30) retired daily_loss_breach under the 10-alarm \
+             Free-Tier cap; do not re-add it to {ALARM_TF} without a dated quote"
+        );
+    }
 }
 
 #[test]

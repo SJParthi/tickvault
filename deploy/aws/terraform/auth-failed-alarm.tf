@@ -96,26 +96,7 @@ resource "aws_cloudwatch_log_metric_filter" "api_auth_failed_fallback" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "api_auth_failed" {
-  alarm_name          = "tv-${var.environment}-api-auth-failed"
-  alarm_description   = "GAP-SEC-01 401-burst pager: >= 25 bearer-auth rejections within one 5-min window on the public API surface (Sum of the agent's per-scrape deltas of tv_api_auth_failed_total - the counter increments once per 401 across all 3 rejection arms of require_bearer_auth and is pre-registered at 0 at router construction (post-recorder-install), so this pager sees every 401 incl. the session's first). A fat-fingered token paste (single-digit 401s per 5 min) never pages; a sustained credential brute-force sweep against the Tailscale funnel does. Triage: read the GAP-SEC-01 warn! lines in /tickvault/<env>/app for path + sanitized peer; verify the bearer token in SSM /tickvault/<env>/api/bearer-token was not rotated; a persistent sweep from one peer means the funnel is being probed - consider rotating the token. Runbook: .claude/rules/project/gap-enforcement.md (GAP-SEC-01)"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 25
-  evaluation_periods  = 1
-  metric_name         = "tv_api_auth_failed_total"
-  namespace           = local.app_namespace
-  # 300s aligned window: Sum of per-scrape deltas = 401s in the window; the
-  # 25/5min threshold separates fat-finger (single digits) from brute-force
-  # (hundreds+/min) with wide margins — see TUNING header.
-  period             = 300
-  statistic          = "Sum"
-  dimensions         = local.app_dimensions # { host = "tickvault-prod" }
-  treat_missing_data = "notBreaching"
-  # Always-armed (no market-hours gate): the public funnel is probeable
-  # 24/7 — see ALWAYS-ARMED header block.
-  alarm_actions = local.app_alarm_actions
-  # Expect ONE one-time green OK page the apply evening: new-alarm
-  # INSUFFICIENT_DATA -> OK creation settling, not a recovery (house
-  # precedent; full rationale in error-code-alarms.tf's ok_actions comment).
-  ok_actions = local.app_alarm_ok
-}
+# alarm "api_auth_failed" REMOVED 2026-12-30 (operator Quote 73 — Wave 54 sub-₹2,500/mo
+# 10-alarm free-tier cap). The free sparse log metric filter above and the GAP-SEC-01
+# warn! lines in /tickvault/<env>/app remain intact.
+

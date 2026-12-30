@@ -175,63 +175,12 @@ resource "aws_cloudwatch_log_metric_filter" "orders_placed_delta" {
 # NOT window-gated: an off-hours placement storm indicates a session-gate
 # bug in the strategy/OMS chain — gating this alarm would blind exactly
 # that failure mode.
-resource "aws_cloudwatch_metric_alarm" "orders_placed_storm" {
-  alarm_name          = "tv-${var.environment}-orders-placed-storm"
-  alarm_description   = "Runaway-strategy pager: 50+ orders placed in 5 minutes (Sum of the agent's per-scrape deltas of tv_orders_placed_total, both modes). Valid in PAPER and LIVE mode - a runaway signal loop places paper orders at the same rate, and catching it in paper is the point. Always armed (an off-hours storm = a session-gate bug). Triage: check the strategy evaluator + OMS logs; paper orders are in the live_order_events table, not in order_audit."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 50
-  evaluation_periods  = 1
-  metric_name         = "tv_orders_placed_delta_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions # { host = "tickvault-prod" }
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.app_alarm_actions
-  # NO ok_actions: a storm subsiding is not an all-clear — the placed
-  # orders exist; the operator decides (Rule-11 false-recovery).
-  ok_actions = []
-}
+# alarm "orders_placed_storm" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; sparse log filter above stays intact).
 
-# ---------------------------------------------------------------------------
-# 3. Daily-loss breach — ARMED AND RECEIVING DATA since 2026-08-10
-# ---------------------------------------------------------------------------
-# ARMED 2026-08-10. tv_daily_pnl (gauge, INR, realized + unrealized) is now
-# published by RiskEngine::daily_loss_state — the shared helper that both
-# the order-gate check and the standalone halt evaluation call, so what
-# CloudWatch sees is by construction the number the halt decided on.
-#
-# treat_missing_data RE-DECIDED at arming (the dormancy ratchet in
-# crates/storage/tests/cloudwatch_dormant_alarms_guard.rs forces this to be
-# a conscious choice, not an inherited default): it stays "notBreaching".
-# Missing data is the NORMAL state here, not a fault — the box runs weekdays
-# 08:30-17:30 IST and the gauge only publishes while the order runtime is
-# evaluating, so "breaching" would page every single evening and all
-# weekend. HONEST LIMIT, stated rather than implied: notBreaching means this
-# alarm CANNOT detect an in-session data outage — a dead app reads as OK
-# here. That gap is covered by the market-hours liveness alarm and the boot
-# heartbeat, which exist for exactly that purpose; this alarm's job is the
-# BREACH, not the silence.
-#
-# Redundant counter-side route for the sink's Critical RiskHalt Telegram
-# page (the AGGREGATOR-DROP-01 dual-route precedent) — a breach pages even
-# if the app-side Telegram leg is degraded.
-resource "aws_cloudwatch_metric_alarm" "daily_loss_breach" {
-  alarm_name          = "tv-${var.environment}-daily-loss-breach"
-  alarm_description   = "Daily P&L breached the loss limit (tv_daily_pnl Minimum below -1 x daily_loss_alarm_inr over 5 minutes). ARMED 2026-08-10: the tv_daily_pnl gauge is emitted by RiskEngine::daily_loss_state, the same helper the halt decides on. treat_missing_data stays notBreaching because the box is off outside 08:30-17:30 IST weekdays, so no-data is normal here - this alarm reports a BREACH, not silence; a dead app is the liveness alarm/boot heartbeat job. Redundant with the risk engine's own halt (RISK-GAP-01 + the Critical RiskHalt Telegram page). NO OK page: the risk-engine halt latch outlives an intraday mark-to-market bounce - an auto-OK would say recovered while trading stays blocked (Rule-11)."
-  comparison_operator = "LessThanThreshold"
-  threshold           = -1 * var.daily_loss_alarm_inr
-  evaluation_periods  = 1
-  metric_name         = "tv_daily_pnl"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Minimum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.app_alarm_actions
-  # NO ok_actions — see description (halt latch outlives an MTM bounce).
-  ok_actions = []
-}
+# alarm "daily_loss_breach" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; risk-engine halt RISK-GAP-01 and Critical
+# RiskHalt Telegram dispatch remain active).
 
 # ---------------------------------------------------------------------------
 # 4. Order fill lag — DELETED 2026-10-22 (see the CHANGED note in the header).
@@ -327,31 +276,6 @@ resource "aws_cloudwatch_log_metric_filter" "order_audit_chain_loss" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "order_audit_chain_loss" {
-  alarm_name = "tv-${var.environment}-order-audit-chain-loss"
-  # NOTE: AWS caps alarm_description at 1024 characters (terraform validate
-  # failure, 2026-08-19). Long-form reasoning belongs in comments like this
-  # one, which has no cap; the description is the pager text.
-  alarm_description = "SEBI order/P&L forensic chain LOST A ROW, or rows are stuck on local disk. Sums six counters: order_audit rows discarded and persist errors, order/position events dropped, order_update_events persist errors and rows discarded, and one counter for pnl_audit / order_leg_pnl rows discarded and order-push updates skipped by a lagging consumer. Five-year retention, and the broker does not replay events. DO: (1) grep /tickvault/<env>/app for coded AUDIT-06 / ORDER-EVT / ORDER-PNL lines - they name the mechanism, stage and reason. (2) persist_errors points at QuestDB (ILP flush latency, WAL-suspended gauge); stage=spill_backlog means rows have waited 30 min on local disk under data/spill/audit - kept, not lost, but not yet in the database. (3) discarded, dropped or lagged means the rows are gone - record the window. Order push is receive-only PAPER today, so a breach now is the rehearsal failing, not live-order data."
+# alarm "order_audit_chain_loss" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; free sparse log filters above remain intact).
 
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_order_audit_chain_loss_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  # notBreaching: the box is stopped outside 08:30-17:30 IST weekdays and the
-  # push channels only publish in-session, so no-data is the normal overnight
-  # state. `breaching` here would page every single night. This alarm reports
-  # LOST ROWS, never silence; a dead app is the boot-heartbeat and
-  # market-hours-liveness alarms' job.
-  treat_missing_data = "notBreaching"
-  alarm_actions      = local.app_alarm_actions
-  # NO ok_actions. These are cumulative loss counters: a delta returning to
-  # zero means no ADDITIONAL rows were lost, never that the lost ones came
-  # back. An OK page would tell the operator a regulator-facing record was
-  # restored when it was not (Rule 11, no false recovery).
-  ok_actions = []
-}

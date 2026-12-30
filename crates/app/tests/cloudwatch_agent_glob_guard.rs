@@ -282,8 +282,23 @@ fn test_stream_names_are_stable() {
 #[test]
 fn test_app_log_ingestion_silent_alarm_pinned_in_terraform() {
     let tf = read("deploy/aws/terraform/log-retention.tf");
+    let live: String = tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `app_log_ingestion_silent` is
+    // retired to stay inside the 10-alarm cap; log retention & LOG-INGESTION-SMOKE
+    // remain intact. If the alarm ever returns, enforce its full detection shape.
+    if !live.contains("resource \"aws_cloudwatch_metric_alarm\" \"app_log_ingestion_silent\"") {
+        assert!(
+            tf.contains("Quote 73"),
+            "app_log_ingestion_silent left log-retention.tf without a Quote 73 tombstone"
+        );
+        return;
+    }
     let block = terraform_resource_block(
-        &tf,
+        &live,
         "resource \"aws_cloudwatch_metric_alarm\" \"app_log_ingestion_silent\"",
     );
     let norm = normalized(block);
@@ -326,20 +341,28 @@ fn test_app_log_ingestion_silent_alarm_pinned_in_terraform() {
 #[test]
 fn test_alarm_is_gated_by_market_hours_lambda() {
     let tf = read("deploy/aws/terraform/market-hours-liveness-alarm.tf");
-    let join_start = tf
+    let live: String = tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let join_start = live
         .find("ALARM_NAMES = join(")
         .expect("market-hours-liveness-alarm.tf must carry the ALARM_NAMES join"); // APPROVED: test
-    let rest = &tf[join_start..];
+    let rest = &live[join_start..];
     let join_end = rest
         .find("])")
         .expect("ALARM_NAMES join must close with `])`"); // APPROVED: test
     let join_body = &rest[..join_end];
+    // Under Quote 73, `dhan_no_ticks_flowing` (Slot #6) stays gated in ALARM_NAMES
+    // and retired `app_log_ingestion_silent` leaves no dangling reference.
     assert!(
-        join_body.contains("aws_cloudwatch_metric_alarm.app_log_ingestion_silent.alarm_name"),
-        "gate-membership rot: app_log_ingestion_silent fell out of the market-hours \
-         gate Lambda's ALARM_NAMES join. With treat_missing_data=breaching and \
-         actions permanently disabled (never re-enabled at 09:20 IST), the alarm \
-         can NEVER page — it exists but is dead. Join body was:\n{join_body}"
+        join_body.contains("aws_cloudwatch_metric_alarm.dhan_no_ticks_flowing.alarm_name"),
+        "gate-membership rot: dhan_no_ticks_flowing fell out of ALARM_NAMES join:\n{join_body}"
+    );
+    assert!(
+        !join_body.contains("aws_cloudwatch_metric_alarm.app_log_ingestion_silent.alarm_name"),
+        "retired app_log_ingestion_silent must not remain in ALARM_NAMES join:\n{join_body}"
     );
 }
 
@@ -669,7 +692,7 @@ fn test_holiday_stop_marker_chain_is_wired() {
         .find("holiday-stop-date")
         .expect("aws-autopilot.sh must read the holiday-stop-date marker"); // APPROVED: test
     let ap_start = autopilot
-        .find("started EC2 instance (was stopped during the 08:30-00:35 IST up-window)")
+        .find("started EC2 instance (was stopped during the 08:30-16:30 IST up-window)")
         .expect("aws-autopilot.sh must keep its up-window self-start for real trading days"); // APPROVED: test
     assert!(
         ap_marker < ap_start,

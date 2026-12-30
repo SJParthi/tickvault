@@ -10046,3 +10046,29 @@ Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbere
 - Adding any new CloudWatch alarm, metric filter, EMF metric name, or phone page under Quote 73 PR 1.
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+---
+
+## 2026-12-30 (SECOND) — QUOTE 73 PR 2 / WAVE 54 SUB-₹2,500/MONTH INFRA, 16:30 IST STOP, 10-ALARM FREE TIER & $27/MO CAP FROM JAN 2027 (WEBSOCKET SCOPE UNCHANGED)
+
+**Cross-reference:** `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` **Quote 73 — PR 2 / Wave 54 (2026-12-30)**, `.claude/rules/project/aws-budget.md` §`OPERATOR RULING 2026-12-30`, and `docs/audits/2026-11-alarm-review.md`.
+
+**Owner authorization (2026-12-30, verbatim — preserve EXACTLY):**
+- **Quote 73E:** `"yes approve both PR 1 and PR 2"`
+
+**WebSocket scope UNCHANGED by PR 2 / Wave 54.** Every WebSocket connection, subscription, and pause-flag invariant from Wave 53 PR 1 stands 100% untouched: `≤ 5` MainFeed sockets × `5,000` instruments = **`25,000` total MainFeed envelope** (`MAX_DAILY_UNIVERSE_SIZE = 25_000`, `0` extra sockets), `depth_sockets_enabled = false`, order-update WS unchanged, active production universe keeps ALL ~121 `IDX_I` index spots (incl. `INDIA VIX` 21, `GIFT NIFTY` 5024, `SENSEX` 51) + `NIFTY`/`BANKNIFTY` futures + ALL active expiries & EVERY strike of `NIFTY`/`BANKNIFTY` options across 3 MainFeed sockets, and **zero** stock/SENSEX/MCX code is deleted.
+
+**Authorized infrastructure & cost-cap changes (Wave 54 / Quote 73 PR 2):**
+- **Compute, memory & disk:** instance lock moves `r8g.large → t4g.large` (ARM Graviton2, 2 vCPU / 8 GiB, multi-AZ `ap-south-1{a,b,c}` preserved), `QDB_MEM_LIMIT=3g` / `mem_reservation: 1g`, `ebs_gp3_size_gb` ceiling `150 → 40 GB` (3,000 IOPS / 125 MiB/s untouched; live downsize/rebuild operator-dispatched outside market hours).
+- **Elastic IP & dynamic public IP:** `enable_eip = false`, `attach_eip = false`, both `prevent_destroy` blocks & EIP association `import` removed, `start_watchdog_address_check` `state = "DISABLED"`, constant drift-free Terraform outputs (`elastic_ip`, `ssh_command`). Because live trading stays OFF (`dry_run = true`, `[live_fill] enabled = false`), no Dhan static-IP whitelist is required until live orders are separately authorized (per `docs/runbooks/eip-release.md`).
+- **Weekday EC2 stop & S3 lifecycle:** weekday EC2 stop restored `00:35 → 16:30 IST` Mon–Fri (`cron(0 11 ? * MON-FRI *)`), honoring Quote 31 `drain-hold` (never past `07:30 IST`), with `stop_check` at `16:45 IST` (`cron(15 11 ? * MON-FRI *)`) and sweeps at `11:25,35,45,55` & `12:15,25` UTC (`08:40–15:52 IST` market-hours deploy freeze unchanged). S3 `raw-frames/` transitions directly `Standard → DEEP_ARCHIVE` at `days = 30` / `noncurrent_days = 30` (`id = "raw-frames-deep-archive"`, Day-1 `GLACIER_IR` removed, zero expiration).
+- **Monitoring & `$27/mo` cap from Jan 2027:** CloudWatch trimmed from `63 → 10` exact AWS Free-Tier alarms (`$0.00/mo`: `instance-status-failed`, `system-status-failed`, `disk-used-high` at `85%`, `questdb-disconnected`, `questdb-wal-suspended`, `dhan-no-ticks-flowing`, `errcode-data-loss` unified over all 20 non-`PROC-01` free sparse log filters, `errcode-proc-01`, `hard-stop-guard-not-invoked`, `start-watchdog-not-invoked`), EMF pruned `9 → 3` gauges, all 53 removed alarms marked `REMOVE` in `docs/audits/2026-11-alarm-review.md`. `STANDING_BUDGET_KILL_USD = $27/mo` (`₹2,489/mo` incl. 18% GST @ `₹92.19/USD`) from 1 Jan 2027; `deploy/aws/terraform/budget.tf` `limit_amount` stays `"80"` through 31 Dec 2026 so Dec 30–31 does not trip an instant AWS Budgets kill (flipped `"80" → "27"` in a 1-line Jan 1, 2027 PR).
+
+**Honest limits.** Sub-₹2,500/mo is an estimate (incl. 18% GST @ `₹92.19/USD`), not a guarantee; the hard stop from Jan 2027 is `$27/mo`. Live EC2 resize (`r8g.large → t4g.large`) and fresh 40 GB root rebuild remain operator-dispatched out-of-band because `aws_instance.tv_app` retains `lifecycle.ignore_changes` & `disable_api_termination = true`.
+
+**REJECT:**
+- Changing WebSocket socket counts, instrument scope, pause flags, or deleting any stock/SENSEX/MCX code or S3 data under Quote 73 PR 2.
+- Flipping `budget.tf` `limit_amount` below `"80"` before 1 January 2027 UTC, exceeding `10` CloudWatch alarms or `3` EMF gauges, re-pinning to a single AZ, exceeding `40 GB` gp3 without a fresh dated quote, adding any S3 expiration, or weakening `dry_run` / `[live_fill] enabled` / `depth_sockets_enabled` / `08:40–15:52 IST` guards / frozen §28 `crates/trading/src/{indicator,strategy}/`.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+

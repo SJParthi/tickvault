@@ -132,10 +132,11 @@ fn deploy_instance_ignores_type_and_user_data_to_prevent_replace() {
 }
 
 /// Weekday-only schedule (trading days). Mon-Fri crons, not Mon-Sun.
-/// IST 08:30 start = 03:00 UTC Mon-Fri; IST 00:35 (Tue-Sat) stop = 19:05 UTC
-/// Mon-Fri (operator Quote 71, 2026-12-27, Choice B full MCX session; supersedes
-/// the 2026-10-21 Quote 37 08:30-16:30 window, which superseded 2026-08-08
-/// Quote 14 08:30-17:30, 2026-06-05 08:30-16:30, and 2026-06-02 08:00-17:00).
+/// IST 08:30 start = 03:00 UTC Mon-Fri; IST 16:30 stop = 11:00 UTC Mon-Fri
+/// (operator Quote 73, 2026-12-30, NSE-only sub-₹2,500/mo stack; supersedes
+/// the 2026-12-27 Quote 71 00:35 IST Tue-Sat Choice B MCX stop, which
+/// superseded 2026-10-21 Quote 37 08:30-16:30, 2026-08-08 Quote 14
+/// 08:30-17:30, 2026-06-05 08:30-16:30, and 2026-06-02 08:00-17:00).
 #[test]
 fn deploy_schedule_is_weekday_only() {
     let body = read(MAIN_TF);
@@ -145,21 +146,21 @@ fn deploy_schedule_is_weekday_only() {
         "main.tf daily_start must be `cron(0 3 ? * MON-FRI *)` (08:30 IST, Mon-Fri)."
     );
     assert!(
-        code.contains("cron(5 19 ? * MON-FRI *)"),
-        "main.tf daily_stop must be `cron(5 19 ? * MON-FRI *)` (00:35 IST Tue-Sat / 19:05 UTC Mon-Fri, Quote 71)."
+        code.contains("cron(0 11 ? * MON-FRI *)"),
+        "main.tf daily_stop must be `cron(0 11 ? * MON-FRI *)` (16:30 IST / 11:00 UTC Mon-Fri, Quote 73)."
     );
-    // Inverted pins: the retired 16:30 IST (11:00 UTC) and 17:30 IST (12:00 UTC)
-    // stop crons must not return on live lines — they would kill the Choice B
-    // MCX evening session hours before close.
+    // Inverted pins: the retired 00:35 IST (19:05 UTC, Quote 71) and 17:30 IST
+    // (12:00 UTC, Quote 14) stop crons must not return on live lines — running
+    // past 16:30 IST blows the Quote 73 sub-₹2,500/mo budget.
     assert!(
-        !code.contains("cron(0 11 ? * MON-FRI *)"),
-        "the 16:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, \
-         2026-12-27 Quote 71)."
+        !code.contains("cron(5 19 ? * MON-FRI *)"),
+        "the 00:35 IST stop cron is retired (operator moved the stop back to 16:30 IST, \
+         2026-12-30 Quote 73)."
     );
     assert!(
         !code.contains("cron(0 12 ? * MON-FRI *)"),
-        "the 17:30 IST stop cron is retired (operator moved the stop to 00:35 IST Tue-Sat, \
-         2026-12-27 Quote 71)."
+        "the 17:30 IST stop cron is retired (operator locked the stop at 16:30 IST, \
+         2026-12-30 Quote 73)."
     );
     assert!(
         !body.contains("MON-SUN") && !body.contains("* * ? * * *"),
@@ -187,32 +188,29 @@ fn hcl_block<'a>(src: &'a str, header: &str) -> &'a str {
     &rest[..end]
 }
 
-/// The fixed address is kept (`enable_eip`), and whether it is attached is its
-/// own switch (`attach_eip`, owner Quote 68 step 3, 2026-12-24).
-///
-/// Until 2026-12-24 this looked for `type = bool default = true` ANYWHERE in
-/// variables.tf, so any boolean variable satisfied it; it now reads the one
-/// block. `enable_eip = false` releases the address for good: that is stage B
-/// of docs/runbooks/eip-release.md and changes this test in the same change.
+/// Fixed Elastic IP is RELEASED under operator Quote 73 (2026-12-30,
+/// sub-₹2,500/mo stack, -$3.60/mo): both `enable_eip` and `attach_eip` default
+/// to `false`, and the instance uses its free dynamic public IP while in
+/// paper/capture mode.
 #[test]
-fn deploy_eip_is_enabled_by_default() {
+fn deploy_eip_is_disabled_by_default() {
     let vars = squish(&code_only(&read(VARIABLES_TF)));
     assert!(
-        hcl_block(&vars, "variable \"enable_eip\" {").contains("type = bool default = true"),
-        "enable_eip must default to true: false RELEASES the address for good (stage B of \
-         docs/runbooks/eip-release.md), and AWS never gives the same one back."
+        hcl_block(&vars, "variable \"enable_eip\" {").contains("type = bool default = false"),
+        "enable_eip must default to false per Quote 73 (2026-12-30: release the fixed EIP, -$3.60/mo)."
     );
-    // Stage A2 flips this value and this pin together.
     assert!(
-        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = true"),
-        "attach_eip must default to true until the detach step of docs/runbooks/eip-release.md."
+        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = false"),
+        "attach_eip must default to false alongside enable_eip = false (Quote 73)."
     );
 }
 
-/// The shape a plan was tested against (Terraform 1.9.8, AWS provider 5.100.0,
-/// 2026-12-24): each line below is one way the detach goes wrong.
+/// With `enable_eip = false` and `attach_eip = false` (Quote 73), both
+/// `aws_eip.tv_app` and `aws_eip_association.tv_app` stay count-gated so a
+/// future live-order re-enable is clean, while `prevent_destroy` is removed
+/// so Terraform can cleanly detach and release the address.
 #[test]
-fn the_eip_attachment_is_its_own_resource_and_the_address_cannot_be_destroyed() {
+fn the_eip_attachment_is_its_own_resource_and_releases_cleanly() {
     let main = squish(&code_only(&read(MAIN_TF)));
     let eip = hcl_block(&main, "resource \"aws_eip\" \"tv_app\" {");
     assert!(
@@ -220,8 +218,9 @@ fn the_eip_attachment_is_its_own_resource_and_the_address_cannot_be_destroyed() 
         "aws_eip.tv_app must stay count-gated on var.enable_eip."
     );
     assert!(
-        eip.contains("prevent_destroy = true"),
-        "aws_eip.tv_app must keep prevent_destroy until stage B releases the address."
+        !eip.contains("prevent_destroy = true"),
+        "aws_eip.tv_app must NOT carry prevent_destroy once enable_eip = false (Quote 73), \
+         otherwise terraform plan/apply fails to release the address."
     );
     assert!(
         !eip.contains("instance =") && !eip.contains("network_interface ="),
@@ -236,24 +235,18 @@ fn the_eip_attachment_is_its_own_resource_and_the_address_cannot_be_destroyed() 
     assert!(attach.contains("instance_id = aws_instance.tv_app.id"));
     assert!(
         attach.contains("ignore_changes = [allow_reassociation]"),
-        "without this the imported attachment is REPLACED: the live address is detached and \
+        "without this a re-imported attachment is REPLACED: the live address is detached and \
          attached again"
     );
-    // While attached, any other difference that forces a replace must fail the
-    // plan: the apply job runs with -auto-approve on a server that may be up.
-    // Once detached it must be gone, or the detach itself fails to plan.
-    let vars = squish(&code_only(&read(VARIABLES_TF)));
-    let attached =
-        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = true");
-    assert_eq!(
-        attach.contains("prevent_destroy = true"),
-        attached,
-        "aws_eip_association.tv_app carries prevent_destroy exactly while attach_eip is true"
+    assert!(
+        !attach.contains("prevent_destroy = true"),
+        "aws_eip_association.tv_app must NOT carry prevent_destroy while attach_eip is false (Quote 73)"
     );
 }
 
 /// The import adopts the live attachment while `attach_eip` is true. With it
-/// false the attachment is gone, and an import left behind fails every plan.
+/// false (Quote 73), the attachment is gone, and an import left behind fails
+/// every plan.
 #[test]
 fn the_eip_import_block_goes_with_the_detach() {
     let vars = squish(&code_only(&read(VARIABLES_TF)));
@@ -262,203 +255,125 @@ fn the_eip_import_block_goes_with_the_detach() {
     let main = squish(&code_only(&read(MAIN_TF)));
     let imports = main.contains("import { to = aws_eip_association.tv_app[0]");
     assert!(
-        attached || !imports,
-        "attach_eip is false, so delete the import block of aws_eip_association.tv_app in main.tf"
+        !attached && !imports,
+        "attach_eip is false (Quote 73), so the import block of aws_eip_association.tv_app in main.tf must be absent"
     );
 }
 
-/// The two address outputs must not follow the daily random address, or every
-/// scheduled plan shows a change, applies, and sends a message.
+/// The two address outputs must return constant strings when `!enable_eip` and
+/// must NEVER follow `aws_instance.tv_app.public_ip` (the daily random address),
+/// or every scheduled plan shows a change, applies, and sends a message.
 #[test]
 fn the_address_outputs_do_not_change_every_day() {
     let out = squish(&code_only(&read("deploy/aws/terraform/outputs.tf")));
-    for name in ["elastic_ip", "ssh_command"] {
-        let block = hcl_block(&out, &format!("output \"{name}\" {{"));
-        assert!(
-            block.contains("var.enable_eip ? aws_eip.tv_app[0].public_ip"),
-            "output {name} must name the kept address while one is kept"
-        );
-        assert!(!block.contains("attach_eip ?"), "output {name}: {block}");
-    }
+    let eip_out = hcl_block(&out, "output \"elastic_ip\" {");
+    assert!(
+        eip_out.contains("var.enable_eip ? aws_eip.tv_app[0].public_ip : \""),
+        "output elastic_ip must return a constant fallback string when !enable_eip: {eip_out}"
+    );
+    assert!(
+        !eip_out.contains("aws_instance.tv_app.public_ip") && !eip_out.contains("attach_eip ?"),
+        "output elastic_ip must never read the dynamic instance IP: {eip_out}"
+    );
+
+    let ssh_out = hcl_block(&out, "output \"ssh_command\" {");
+    assert!(
+        ssh_out.contains("var.enable_eip ?")
+            && ssh_out.contains("aws_eip.tv_app[0].public_ip")
+            && ssh_out.contains("ssm_session_command"),
+        "output ssh_command must use aws_eip when enabled and a constant ssm_session_command fallback when disabled: {ssh_out}"
+    );
+    assert!(
+        !ssh_out.contains("aws_instance.tv_app.public_ip") && !ssh_out.contains("attach_eip ?"),
+        "output ssh_command must never read the dynamic instance IP: {ssh_out}"
+    );
 }
 
-/// EBS FRESH-PROVISION default is 600 GB (operator Quote 22, 2026-09-05 —
-/// "See you have the enife access to Aws and db everywhere so you directly
-/// check evryhrinf and go ahead ddude", given against a message that named
-/// the 500 -> 600 grow, its +$9.12/mo permanent cost and the one-way door as
-/// the ONLY way the Quote 21 fresh-start wipe can run: the box booted onto
-/// 20 KB free on 2026-09-04, the SSM agent never registered on the 2026-09-05
-/// 02:53 IST boot, and `claude-code-agent` is DENIED ModifyVolume /
-/// DetachVolume / AttachVolume / ModifyInstanceAttribute, so
-/// `grow-ebs-volume.yml` with the CI credentials is the sole route).
+/// EBS FRESH-PROVISION default and ceiling are 40 GB per operator Quote 73
+/// (2026-12-30, sub-₹2,500/mo stack: NSE-only daytime capture with S3 cold
+/// archive; live 150 GB volume shrinks only via deliberate rebuild/volume swap
+/// because gp3 never shrinks online).
 ///
-/// The previous version of this doc ends with "600 GB would push the
-/// forecast past the $135 STOP_EC2_INSTANCES action line". That is now the
-/// situation, deliberately and on the record: read live 2026-09-04 the
-/// September forecast was ALREADY $137.50, above the line, before this grow,
-/// and ~$147 with it. `limit_amount` is NOT raised (Quote 19 caps it at $150
-/// and the operator has not addressed it); the open risk was stated to him.
-///
-/// --- Quote 20 record (2026-09-02), retained verbatim below ---
-/// The 500 GB default was set by operator Quote 20, 2026-09-02 —
-/// the operator asked "isnatnce upgrade or disk upgrade needed?" and then
-/// authorized "whatevr is needed and recommended go ahead dude okay? i just
-/// need the workign finalsied solution dude okay?" against a reply that named
-/// the grow, priced it at +$18.24/mo, and stated the one-way door).
-///
-/// Raised from the Quote 19 default of 300, which bought exactly SIX DAYS.
-/// The `tv_spill_dir_free_bytes` daily MINIMUM, read live from CloudWatch:
-///
-///   2026-08-24   0.0 GB   <- the disk-full halt Quote 19 answered
-///   2026-08-31   7.2 GB
-///   2026-09-01   2.4 GB
-///   2026-09-02   153.2 GB at 15:44 IST, then the app died and stopped
-///                publishing, so that minimum is an artifact of the outage
-///                rather than a healthy day
-///
-/// The shape of the failure is the part worth recording. 2026-09-01 booted at
-/// ~309.6 GB free and ended at 2.4 GB — **~307 GB in ONE session** against the
-/// ~309.6 GB a 300 GiB volume presents after filesystem overhead. The
-/// overnight archival is NOT broken: it reclaims the whole session every
-/// night, which is precisely why the volume boots healthy and dies by close.
-/// The defect is that one session no longer fits with any room to spare, and
-/// a ~2 GB margin is not a margin. `tv-prod-disk-fill-rate-high` was FIRING at
-/// **135.7 %/day against a threshold of 4.0** when this was written.
-///
-/// Only SIZE is exhausted, so the Quote 17 I/O provisioning is NOT reverted to
-/// fund it — the same discipline Quote 19 applied. Measured peaks are
-/// unchanged: IOPS 1,168 of 6,000 (19%), throughput 107 MB/s of 500 MiB/s
-/// (21%).
-///
-/// What 500 GB buys, stated honestly: a 500 GiB volume presents ~524 GB, which
-/// is ~217 GB of margin (~70% headroom) against the measured session, versus
-/// ~2 GB today. That is a fix for the MARGIN and NOT for the BURN — at
-/// ~307 GB/session the volume is still ~59% consumed every day, and the
-/// structural driver is depth at ~80% of the payload (§2.3o-i of
-/// dhan-rest-only-noise-lock-2026-07-14.md measures `market_depth` at 24x the
-/// tick row volume). A third grow is not the answer; reducing the depth
-/// payload is.
-///
-/// The INSTANCE was deliberately NOT changed in the same breath, and the
-/// measurements argue against it: process RSS across the whole trading session
-/// was 0.29-1.54 GiB, flat, then jumped to 15.54 GiB inside ONE five-minute
-/// bucket at 16:05 IST on a WAL replay of 151 segments / 2,309,027 frames /
-/// 22,248,540 depth rows. That is a bounded burst with a code cause, not a
-/// capacity shortfall. CPU averaged 12-13% on 4 vCPU with one 67.9% peak.
+/// Historical record retained verbatim:
+/// - Quote 51 (2026-11-07) & Quotes 32/33 (2026-10-21): 150 GB default/ceiling
+/// - Quote 22 (2026-09-05): 600 GB — "See you have the enife access to Aws and db everywhere so you directly check evryhrinf and go ahead ddude"
+/// - Quote 20 (2026-09-02): 500 GB — "whatevr is needed and recommended go ahead dude okay? i just need the workign finalsied solution dude okay?"
+/// - Quote 19 (2026-08-25): 300 GB — after 200 GB filled mid-session
+/// - Quote 16 (2026-08-19): 200 GB; Quote 13 (2026-08-08): 100 GB; Quote 6/9 (2026-05-29/07-19): 30 GB.
 ///
 /// This is a FRESH-PROVISION default only — `root_block_device[0].volume_size`
 /// sits in the instance's `lifecycle.ignore_changes`, so `terraform apply`
-/// never touches the live volume; the live grow runs through
-/// `.github/workflows/grow-ebs-volume.yml`, which exists because
-/// `user/claude-code-agent` cannot perform `ec2:ModifyVolume`. History:
-/// 10 -> 30 -> [50 approved 2026-07-13, never applied; live verified 30 GiB
-/// 2026-07-19] -> 20 target (2026-07-15) -> 100 (2026-08-08) -> 200
-/// (2026-08-19) -> 300 (2026-08-25) -> 500 (2026-09-02) -> 600 (2026-09-05)
-/// -> 150 (2026-10-21, Quotes 32/33: a fresh 150 GB root on the 2026-10-22
-/// rebuild; the 600 ceiling stays while the live root is still 600 GB).
+/// never touches the live volume.
 #[test]
-fn deploy_ebs_default_is_150gb() {
-    let vars = squish(&read(VARIABLES_TF));
+fn deploy_ebs_default_is_40gb() {
+    let vars = squish(&code_only(&read(VARIABLES_TF)));
     assert!(
         vars.contains("variable \"ebs_gp3_size_gb\""),
         "variables.tf must declare `ebs_gp3_size_gb`."
     );
+    let ebs = hcl_block(&vars, "variable \"ebs_gp3_size_gb\" {");
     assert!(
-        vars.contains("type = number default = 150 "),
-        "ebs_gp3_size_gb must default to 150 GB (operator Quotes 32/33, 2026-10-21: \
-         the rebuilt root; history: 600 GB, operator Quote 22, 2026-09-05 \
-         — the grow that lets the Quote 21 fresh-start wipe be executed at all \
-         on a box that booted onto 20 KB free. Raised from the Quote 20 \
-         default of 500, which lasted two days)."
+        ebs.contains("type = number default = 40 "),
+        "ebs_gp3_size_gb must default to 40 GB per operator Quote 73 (2026-12-30, \
+         sub-₹2,500/mo stack; supersedes Quote 51 / Quotes 32/33 150 GB default): {ebs}"
     );
-    // Until 2026-10-21 600 was BOTH the default and the validation ceiling; the
-    // ceiling stays 600 (the live root until the rebuild), so the next grow
-    // cannot be a drive-by: it needs a validation edit AND its own dated
-    // quote. It also needs a LEVER and not merely a cost note — read live on
-    // 2026-09-02, limit_amount is $150, the 90% STOP_EC2_INSTANCES action line
-    // is $135.00, the September forecast is $114.01, and this grow takes it to
-    // $132.25. That is $2.75 of margin against an AUTOMATIC stop of the
-    // trading box. The levers are the already-approved Quote 10 Elastic IP
-    // release (-$3.60/mo) or an operator decision; a ceiling edit cannot help
-    // because Quote 19 caps limit_amount at $150, already the live value.
-    // 2026-11-13 (audit B2): the ceiling is 150, the rebuilt root. Quote 51
-    // (2026-11-07) rules no bigger disk, so the default sits AT the ceiling
-    // again and a grow is a deliberate, quoted decision, not a drive-by.
     assert!(
-        vars.contains("var.ebs_gp3_size_gb >= 10 && var.ebs_gp3_size_gb <= 150"),
-        "the 10-150 GB validation range must stay (Quote 51: no bigger disk); \
+        ebs.contains("var.ebs_gp3_size_gb >= 10 && var.ebs_gp3_size_gb <= 40"),
+        "the 10-40 GB validation range must stay (Quote 73); \
          with the default AT the ceiling it is what makes a further grow a \
-         deliberate, quoted decision rather than a one-character edit."
+         deliberate, quoted decision rather than a one-character edit: {ebs}"
     );
-    // Inverted pin, unchanged in spirit: gp3 grows online and can never
-    // shrink, so over-provisioning is the irreversible mistake and pays for
-    // unused disk every month until an instance recreate. 600 was chosen
-    // because 100 GB is what a boot needs to let SSM in and the wipe run, and
-    // NOT higher: 700 GB would add another $9.12/mo on top of a forecast that
-    // already sits above the $135 automatic-stop line.
-    // NOTE: the trailing space is load-bearing — `squish` collapses the file to
-    // one string, and `ebs_gp3_iops` defaulted to 6000 until 2026-10-13 (3000 since Quote 30), so a bare "default = 600"
-    // would match it; the 700 pin below has no such collision but keeps the
-    // trailing space for the same reason. Caught by running it.
-    assert!(
-        !vars.contains("type = number default = 700 "),
-        "do not over-provision the fresh volume — gp3 grows online in one \
-         command but can NEVER shrink. 600 GB is the Quote 22 ceiling; 700 GB \
-         would add $9.12/mo against a forecast already above the $135 \
-         STOP_EC2_INSTANCES action line. Grow it live if measured volume \
-         demands it, with its own dated quote and a lever."
-    );
+    for oversized in ["default = 150 ", "default = 600 ", "default = 700 "] {
+        assert!(
+            !ebs.contains(oversized),
+            "do not over-provision the fresh volume ({oversized}) — gp3 grows online in one \
+             command but can NEVER shrink. 40 GB is the Quote 73 ceiling."
+        );
+    }
 }
 
-/// Audit B2 finding 11 (2026-11-13): the volume-grow workflow defaulted to
-/// 600 GB and accepted up to 600, so a dispatch meant to change only IOPS or
-/// throughput grew the 150 GB root by 450 GB (about +$41 a month, permanent:
-/// gp3 never shrinks). Quote 51 (2026-11-07) rules no bigger disk. The
-/// default must be the live 150 GB and the guard must refuse anything above
-/// it; IOPS and throughput stay changeable.
+/// Audit B2 finding 11 (2026-11-13) + Quote 73 (2026-12-30): all three EBS
+/// grow routes (`grow-ebs-volume.yml`, `aws-upgrade-instance.sh`, `variables.tf`)
+/// must enforce the 40 GB ceiling and hold IOPS at 3,000 / throughput at 125.
 #[test]
-fn grow_ebs_workflow_defaults_to_150_and_refuses_a_bigger_disk() {
+fn grow_ebs_workflow_defaults_to_40_and_refuses_a_bigger_disk() {
     let wf = read(".github/workflows/grow-ebs-volume.yml");
     let squished = squish(&wf);
     assert!(
         squished.contains("target_size_gb: description:")
-            && squished.contains("required: true default: '150' target_iops:"),
-        "target_size_gb must default to '150' (the rebuilt root, Quotes 32/33)"
+            && squished.contains("required: true default: '40' target_iops:"),
+        "target_size_gb must default to '40' (Quote 73, 2026-12-30)"
     );
     assert!(
-        !squished.contains("default: '600'"),
-        "a 600 GB default grows the disk 4x on a dispatch meant for IOPS"
+        !squished.contains("default: '600'") && !squished.contains("default: '150'"),
+        "the old 150/600 GB default must not come back without a dated owner quote"
     );
     assert!(
-        wf.contains("if [ \"$TARGET\" -gt 150 ]; then"),
-        "the size guard must refuse anything above 150 GB (Quote 51)"
+        wf.contains("if [ \"$TARGET\" -gt 40 ]; then"),
+        "the size guard must refuse anything above 40 GB (Quote 73)"
     );
     assert!(
-        !wf.contains("-gt 600"),
-        "the old 600 GB ceiling must not come back without a dated owner quote"
+        !wf.contains("-gt 600") && !wf.contains("-gt 150"),
+        "the old 150/600 GB ceiling must not come back without a dated owner quote"
     );
-    // Audit B2 review: the two other grow routes stop at the same 150 GB, so
-    // the three cannot drift apart again (the script allowed 200 and the
-    // Terraform validation 600 after the workflow was lowered).
+    // All three grow routes stop at the same 40 GB so they cannot drift apart.
     let script = read("scripts/aws-upgrade-instance.sh");
     assert!(
-        script.contains("[ \"$EBS_SIZE\" -le 150 ]"),
-        "aws-upgrade-instance.sh --ebs-size must refuse anything above 150 GB"
+        script.contains("[ \"$EBS_SIZE\" -le 40 ]"),
+        "aws-upgrade-instance.sh --ebs-size must refuse anything above 40 GB (Quote 73)"
     );
     assert!(
-        !script.contains("[ \"$EBS_SIZE\" -le 200 ]"),
-        "the script's old 200 GB ceiling must not come back"
+        !script.contains("[ \"$EBS_SIZE\" -le 200 ]")
+            && !script.contains("[ \"$EBS_SIZE\" -le 150 ]"),
+        "the script's old 150/200 GB ceiling must not come back"
     );
     let vars = read(VARIABLES_TF);
     assert!(
-        vars.contains("var.ebs_gp3_size_gb <= 150"),
-        "the Terraform validation must stop at 150 GB too"
+        vars.contains("var.ebs_gp3_size_gb <= 40"),
+        "the Terraform validation must stop at 40 GB too"
     );
     // Audit B2 follow-up (2026-11-13): IOPS and throughput are held at the
-    // quoted values on all three routes, like size. Quote 30 (2026-10-13)
-    // rejects IOPS above 3,000 without a fresh dated quote and Quotes 32/33
-    // (2026-10-21) set throughput to 125; the old 16000 / 1000 ceilings let
-    // one dispatch add about $100 a month at list price, past the $62 line.
+    // quoted free baselines (3,000 IOPS / 125 MiB/s) on all three routes.
     assert!(wf.contains("if [ \"$WANT_IOPS\" -lt 3000 ] || [ \"$WANT_IOPS\" -gt 3000 ]; then"));
     assert!(wf.contains("if [ \"$WANT_TP\" -lt 125 ] || [ \"$WANT_TP\" -gt 125 ]; then"));
     for wide in ["-gt 16000", "-gt 1000 ]"] {
@@ -589,30 +504,33 @@ const DOCKER_COMPOSE: &str = "deploy/docker/docker-compose.yml";
 #[test]
 fn deploy_questdb_mem_limit_tracks_locked_instance_type() {
     // The locked type per `daily-universe-scope-expansion-2026-05-27.md` §7
-    // (operator Quotes 32/33, 2026-10-21; was r8g.xlarge / 12g under Quote 13,
-    // 2026-08-08). Changing the instance REQUIRES changing
-    // this pair, which is what forces the compose + script sizing to move too.
-    const LOCKED_INSTANCE_TYPE: &str = "r8g.large";
-    const LOCKED_QDB_MEM: &str = "6g";
+    // (operator Quote 73, 2026-12-30: t4g.large 8 GiB / 3g QuestDB; was
+    // r8g.large / 6g under Quotes 32/33, 2026-10-21; r8g.xlarge / 12g under
+    // Quote 13, 2026-08-08). Changing the instance REQUIRES changing this
+    // pair, which forces the compose + script sizing to move too.
+    const LOCKED_INSTANCE_TYPE: &str = "t4g.large";
+    const LOCKED_QDB_MEM: &str = "3g";
 
-    let compose = read(DOCKER_COMPOSE);
+    let compose = code_only(&read(DOCKER_COMPOSE));
     assert!(
         compose.contains(&format!("${{QDB_MEM_LIMIT:-{LOCKED_QDB_MEM}}}")),
         "docker-compose.yml must default the QuestDB mem_limit to \
          `${{QDB_MEM_LIMIT:-{LOCKED_QDB_MEM}}}` for the locked \
-         {LOCKED_INSTANCE_TYPE} (operator Quotes 32/33, 2026-10-21): the deploy \
-         formula, 4/10 of the 16 GiB host."
+         {LOCKED_INSTANCE_TYPE} (operator Quote 73, 2026-12-30): 3g on an 8 GiB host."
     );
-    // The stale-ceiling pin: the values sized for the retired 4 GiB / 16 GiB
-    // hosts must not reappear as the DEFAULT (6g is 4/10 of 16 GiB, the deploy
-    // formula; 4g was the 2026-07 r8g.large value, under it).
-    for stale in ["${QDB_MEM_LIMIT:-1g}", "${QDB_MEM_LIMIT:-4g}"] {
+    // The stale-ceiling pin: values sized for retired 4 GiB / 16 GiB / 32 GiB
+    // hosts must not reappear as the DEFAULT (6g/12g would OOM an 8 GiB t4g.large!).
+    for stale in [
+        "${QDB_MEM_LIMIT:-1g}",
+        "${QDB_MEM_LIMIT:-4g}",
+        "${QDB_MEM_LIMIT:-6g}",
+        "${QDB_MEM_LIMIT:-12g}",
+    ] {
         assert!(
             !compose.contains(stale),
             "docker-compose.yml still defaults QuestDB to `{stale}` — that is a \
-             retired smaller-host ceiling (t4g.medium 4 GiB / the 2026-07 r8g.large 4g). \
-             On the locked {LOCKED_INSTANCE_TYPE} (16 GiB) it caps QuestDB at a \
-             fraction of the host and makes the upgrade unreachable."
+             retired host ceiling. On the locked {LOCKED_INSTANCE_TYPE} (8 GiB), \
+             QuestDB must default to {LOCKED_QDB_MEM}."
         );
     }
     let script = squish(&code_only(&read(UPGRADE_SCRIPT)));

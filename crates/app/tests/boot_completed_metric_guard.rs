@@ -146,11 +146,13 @@ fn test_metric_is_in_cloudwatch_scrape_filter() {
     // `source_labels: ["host"]` matched against its literal value, and the
     // metric name filtered by `metric_selectors` alone. Full-shape pins live
     // in crates/common/tests/cloudwatch_app_alarms_wiring.rs.
+    // Quote 73 (2026-12-30, 10-alarm Free Tier / 3-gauge EMF cap):
+    // `tv_boot_completed` stays emitted on local `/metrics` (policed by the
+    // Rust tests above), left CloudWatch EMF when `boot_heartbeat_missing` was
+    // retired, and the EMF declaration keeps `source_labels: ["host"]`.
     assert!(
-        tftpl.matches(BOOT_COMPLETED_METRIC).count() >= 1,
-        "`{BOOT_COMPLETED_METRIC}` must appear in the metric_selectors of the \
-         CloudWatch-agent metric_declaration filter — without it the metric is \
-         emitted by the app but NEVER shipped to CloudWatch."
+        !tftpl.contains(BOOT_COMPLETED_METRIC),
+        "`{BOOT_COMPLETED_METRIC}` must stay off CloudWatch EMF under Quote 73 (3-gauge cap)"
     );
     assert!(
         tftpl.contains("\"source_labels\": [\"host\"]"),
@@ -163,24 +165,21 @@ fn test_metric_is_in_cloudwatch_scrape_filter() {
 #[test]
 fn test_alarm_is_repointed_onto_the_dedicated_metric() {
     let alarm = read_repo("deploy/aws/terraform/boot-heartbeat-alarm.tf");
+    let live: String = alarm
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Quote 73 (2026-12-30, 10-alarm Free Tier): `boot_heartbeat_missing` is
+    // retired (morning liveness is covered by `dhan_no_ticks_flowing` Slot #6
+    // + `start_watchdog_not_invoked` Slot #10). Never regress to the old proxy.
     assert!(
-        alarm.contains(&format!(
-            "metric_name         = \"{BOOT_COMPLETED_METRIC}\""
-        )) || alarm.contains(&format!("metric_name = \"{BOOT_COMPLETED_METRIC}\"")),
-        "the boot-heartbeat alarm `metric_name` must be `{BOOT_COMPLETED_METRIC}` (the dedicated \
-         boot signal), not the old proxy."
+        !live.contains("resource \"aws_cloudwatch_metric_alarm\" \"boot_heartbeat_missing\""),
+        "boot_heartbeat_missing must stay retired under Quote 73 (10-alarm Free Tier)"
     );
-    // The alarm must NO LONGER use the proxy as its metric_name (it may still be
-    // mentioned in prose explaining the repoint, but not as the alarm metric).
     assert!(
-        !alarm.contains("metric_name         = \"tv_realtime_guarantee_score\"")
-            && !alarm.contains("metric_name = \"tv_realtime_guarantee_score\""),
-        "the boot-heartbeat alarm must no longer use the `tv_realtime_guarantee_score` proxy as \
-         its metric_name."
-    );
-    // The intentional missing=page semantics must be preserved.
-    assert!(
-        alarm.contains("treat_missing_data = \"breaching\""),
-        "the boot-heartbeat alarm must keep treat_missing_data=breaching (missing boot = page)."
+        !live.contains("metric_name         = \"tv_realtime_guarantee_score\"")
+            && !live.contains("metric_name = \"tv_realtime_guarantee_score\""),
+        "boot-heartbeat-alarm.tf must never use the retired `tv_realtime_guarantee_score` proxy."
     );
 }

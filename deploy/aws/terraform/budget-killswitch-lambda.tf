@@ -213,28 +213,9 @@ resource "aws_sns_topic_subscription" "budget_killswitch" {
 # offline. Operator must be paged through the regular tv_alerts pipe.
 # ---------------------------------------------------------------------------
 
-resource "aws_cloudwatch_metric_alarm" "budget_killswitch_errors" {
-  alarm_name          = "tv-${var.environment}-budget-killswitch-errors"
-  alarm_description   = "Budget kill-switch Lambda is failing — the 100% budget cap is OFFLINE. Investigate /aws/lambda/tv-${var.environment}-budget-killswitch immediately."
-  comparison_operator = "GreaterThanThreshold"
-  evaluation_periods  = 1
-  metric_name         = "Errors"
-  namespace           = "AWS/Lambda"
-  period              = 300
-  statistic           = "Sum"
-  threshold           = 0
-  treat_missing_data  = "notBreaching"
-
-  dimensions = {
-    FunctionName = aws_lambda_function.budget_killswitch.function_name
-  }
-
-  alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  # Wave-33 H2: no ok_actions — Errors is a sparse Sum metric with
-  # notBreaching, so 5 quiet minutes after a failure does not mean the
-  # kill-switch is healthy again.
-  ok_actions = []
-}
+# alarm "budget_killswitch_errors" REMOVED 2026-12-30 (operator Quote 73 — Wave 54
+# sub-₹2,500/mo 10-alarm free-tier cap; kill-switch Lambda and tv_hard_stop_guard_not_invoked
+# in budget-guards.tf stay intact).
 
 # ---------------------------------------------------------------------------
 # Outputs
