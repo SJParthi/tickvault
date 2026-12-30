@@ -4919,16 +4919,23 @@ mod sdk_loopback_tests {
                 let _portal =
                     EnvVarGuard::set("OPERATOR_PORTAL_URL", Some("https://portal.example.org/"));
 
+                let trading_before = crate::nse_calendar::is_nse_trading_day_at(Utc::now());
                 let out = handle(json!({"mode": "ping"}))
                     .await
                     .expect("ping succeeds");
+                let trading_after = crate::nse_calendar::is_nse_trading_day_at(Utc::now());
                 assert!(out.is_object(), "{out}");
                 // `handle` reads the real clock. Since 2026-11-07 the ping is
                 // silent on a weekend or NSE holiday, so on such a day the
                 // SDK path ends at the calendar check (the publish path is
-                // covered by the fake-clock ping tests above).
-                if !crate::nse_calendar::is_nse_trading_day_at(Utc::now()) {
+                // covered by the fake-clock ping tests above). Sampling before
+                // and after `handle` absorbs an IST midnight flip mid-test.
+                if !trading_before && !trading_after {
                     assert_eq!(out["skipped"], json!("non_trading_day"), "{out}");
+                    return;
+                }
+                if (!trading_before || !trading_after) && out["skipped"] == json!("non_trading_day")
+                {
                     return;
                 }
                 let ops = operations(&requests);

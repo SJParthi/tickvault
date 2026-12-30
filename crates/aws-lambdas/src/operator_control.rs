@@ -4374,7 +4374,7 @@ mod tests {
         };
         serde_json::to_vec(&MoversUniverse {
             format_version: UNIVERSE_FORMAT_VERSION,
-            trading_date_ist: ist_date_of_epoch(observed).unwrap(),
+            trading_date_ist: expected_trading_date_ist(observed, market_open).unwrap(),
             observed_at_epoch_secs: observed,
             read_at_ist_secs: observed + UNIVERSE_IST_OFFSET_SECS,
             market_open,
@@ -4426,7 +4426,10 @@ mod tests {
         let mut universe: MoversUniverse =
             serde_json::from_slice(&published_universe(now - 3, false)).unwrap();
         universe.membership.as_mut().unwrap().mtf = Some(MtfTerms {
-            observed_at_epoch_secs: now - 4,
+            // MockShell::default().now (1_780_000_000) is 2026-05-29 03:36:40 IST
+            // (< 07:30 IST rollover), so the closed universe's trading_date_ist is
+            // 2026-05-28 and the day's MTF list was observed on 2026-05-28.
+            observed_at_epoch_secs: now - 86_400,
             leverage_by_security_id: [(2, 1.0)].into(),
         });
         let shell = box_shell(Ok(serde_json::to_vec(&universe).unwrap()));

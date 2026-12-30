@@ -331,21 +331,24 @@ pub struct MtfCoverage {
 
 impl MtfCoverage {
     /// A response may only use terms known by the requested IST minute.
-    fn valid_at_cutoff(&self, captured: i64, as_of: Option<&str>) -> bool {
-        use crate::operator_movers_universe::{UNIVERSE_IST_OFFSET_SECS, ist_date_of_epoch};
-        let cutoff = match as_of {
-            None => captured,
+    fn valid_at_cutoff(&self, captured: i64, as_of: Option<&str>, market_open: bool) -> bool {
+        use crate::operator_movers_universe::{
+            UNIVERSE_IST_OFFSET_SECS, expected_trading_date_ist, ist_date_of_epoch,
+        };
+        let (cutoff, expected_day) = match as_of {
+            None => (captured, expected_trading_date_ist(captured, market_open)),
             Some(text) => {
                 let Ok(local) = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M")
                 else {
                     return false;
                 };
-                (local.and_utc().timestamp() - UNIVERSE_IST_OFFSET_SECS).min(captured)
+                let c = (local.and_utc().timestamp() - UNIVERSE_IST_OFFSET_SECS).min(captured);
+                (c, ist_date_of_epoch(c))
             }
         };
         self.observed_at_epoch_secs <= cutoff
             && ist_date_of_epoch(self.observed_at_epoch_secs)
-                .is_some_and(|day| Some(day) == ist_date_of_epoch(cutoff))
+                .is_some_and(|day| Some(day) == expected_day)
     }
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -505,7 +508,11 @@ impl Reply {
                     snapshot.filter == *filter
                         && snapshot.valid()
                         && snapshot.mtf_coverage.is_none_or(|c| {
-                            c.valid_at_cutoff(self.captured_at_epoch_secs, filter.as_of.as_deref())
+                            c.valid_at_cutoff(
+                                self.captured_at_epoch_secs,
+                                filter.as_of.as_deref(),
+                                snapshot.market_open,
+                            )
                         })
                 }
                 Outcome::Error { .. } => true,
@@ -1103,8 +1110,23 @@ mod tests {
             eligible: 1,
             observed_at_epoch_secs: captured - 10,
         };
-        assert!(!cov.valid_at_cutoff(captured, Some("2026-02-30T11:15")));
-        assert!(!cov.valid_at_cutoff(captured, Some("2026-99-99T99:99")));
+        assert!(!cov.valid_at_cutoff(captured, Some("2026-02-30T11:15"), true));
+        assert!(!cov.valid_at_cutoff(captured, Some("2026-99-99T99:99"), true));
+        // Pre-07:30 IST closed live read (2026-05-29 03:36:40 IST) expects
+        // prev_day (2026-05-28) MTF terms, whereas market_open=true expects 2026-05-29.
+        let pre_rollover = 1_780_000_000_i64;
+        let prev_day_cov = MtfCoverage {
+            observed_at_epoch_secs: pre_rollover - 86_400,
+            ..cov
+        };
+        let same_day_cov = MtfCoverage {
+            observed_at_epoch_secs: pre_rollover - 10,
+            ..cov
+        };
+        assert!(prev_day_cov.valid_at_cutoff(pre_rollover, None, false));
+        assert!(!prev_day_cov.valid_at_cutoff(pre_rollover, None, true));
+        assert!(!same_day_cov.valid_at_cutoff(pre_rollover, None, false));
+        assert!(same_day_cov.valid_at_cutoff(pre_rollover, None, true));
 
         let bad_as_of_filter = Filter {
             category: Some(MoversCategory::Mtf),

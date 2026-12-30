@@ -976,6 +976,19 @@ pub async fn get_stock_movers(
     State(state): State<SharedAppState>,
     Query(filter): Query<Filter>,
 ) -> Response {
+    get_stock_movers_at(&state, filter, LiveClock::now(), LiveClock::now).await
+}
+
+/// Clock-injected implementation of [`get_stock_movers`]. Production passes
+/// [`LiveClock::now`] before and after selection so any read straddling a
+/// session transition or reply deadline returns typed `Busy`; deterministic
+/// tests supply fixed clocks without relying on wall-clock `Utc::now()`.
+pub(crate) async fn get_stock_movers_at(
+    state: &SharedAppState,
+    filter: Filter,
+    clock: LiveClock,
+    after_clock: impl FnOnce() -> LiveClock,
+) -> Response {
     if !filter.valid() {
         return (axum::http::StatusCode::BAD_REQUEST, "Invalid movers filter").into_response();
     }
@@ -991,15 +1004,10 @@ pub async fn get_stock_movers(
             }
         },
     };
-    let clock = LiveClock::now();
     let market_open = clock.market_open;
     let now = clock.now_epoch;
     let Ok(mut slot) = state.stock_movers_cache().slot.try_lock() else {
-        return axum::Json(Reply::error(
-            BridgeError::Busy,
-            chrono::Utc::now().timestamp(),
-        ))
-        .into_response();
+        return axum::Json(Reply::error(BridgeError::Busy, now)).into_response();
     };
     let cached = slot
         .as_ref()
@@ -1045,14 +1053,10 @@ pub async fn get_stock_movers(
         (universe, "miss")
     };
     drop(slot);
+    let after = after_clock();
     let json_body = select_json(&universe, &filter).and_then(|(reply, body)| {
-        if market_open != tickvault_common::market_hours::is_trading_session_now()
-            || !reply.valid_at(chrono::Utc::now().timestamp(), &filter)
-        {
-            serde_json::to_string(&Reply::error(
-                BridgeError::Busy,
-                chrono::Utc::now().timestamp(),
-            ))
+        if market_open != after.market_open || !reply.valid_at(after.now_epoch, &filter) {
+            serde_json::to_string(&Reply::error(BridgeError::Busy, after.now_epoch))
         } else {
             Ok(body)
         }
@@ -2316,9 +2320,9 @@ mod tests {
         // Plan PR MV: the cache holds the universe, not a body, so each sort
         // is selected afresh from it and echoes its own filter.
         let state = fno_stocks::tests::mock_state(1);
-        let observed = chrono::Utc::now().timestamp();
-        let universe = cached_universe(observed);
-        seed_cache(&state, None, Arc::clone(&universe)).await;
+        let clk = LiveClock::at(utc_of("2026-10-30 11:15:30"));
+        let universe = cached_universe_at(clk);
+        seed_cache_at(&state, None, Arc::clone(&universe), clk).await;
         let filter = Filter {
             sort_by: Some(SortColumn::Volume),
             sort_order: Some(SortOrder::Desc),
@@ -2329,7 +2333,7 @@ mod tests {
             ..filter.clone()
         };
         for f in [filter, changed] {
-            let hit = get_stock_movers(State(state.clone()), Query(f.clone())).await;
+            let hit = get_stock_movers_at(&state, f.clone(), clk, || clk).await;
             assert_eq!(hit.headers()["x-tv-cache"], "hit");
             let reply = reply_of(hit).await;
             assert_eq!(reply, select(&universe, &f));
@@ -2694,8 +2698,10 @@ mod tests {
     #[tokio::test]
     async fn api_cache_answers_every_live_filter_from_one_universe_and_retains_original_clock() {
         let state = fno_stocks::tests::mock_state(1);
-        let observed = chrono::Utc::now().timestamp() - 10;
-        let mut universe = cached_universe(observed);
+        let clk = LiveClock::at(utc_of("2026-10-30 11:15:30"));
+        let observed_clk = LiveClock::at(utc_of("2026-10-30 11:15:20"));
+        let observed = observed_clk.now_epoch;
+        let mut universe = cached_universe_at(observed_clk);
         Arc::make_mut(&mut universe)
             .membership
             .as_mut()
@@ -2704,7 +2710,7 @@ mod tests {
             observed_at_epoch_secs: observed,
             leverage_by_security_id: [(1, 1.0)].into(),
         });
-        seed_cache(&state, None, universe).await;
+        seed_cache_at(&state, None, universe, observed_clk).await;
         for f in [
             Filter::default(),
             Filter {
@@ -2716,7 +2722,7 @@ mod tests {
                 ..Filter::default()
             },
         ] {
-            let response = get_stock_movers(State(state.clone()), Query(f.clone())).await;
+            let response = get_stock_movers_at(&state, f.clone(), clk, || clk).await;
             assert_eq!(response.headers()["x-tv-cache"], "hit", "{f:?}");
             let reply = reply_of(response).await;
             assert_eq!(
@@ -2730,12 +2736,14 @@ mod tests {
             assert_eq!(answer.filter, f);
         }
         // A chosen minute is a different universe: never served from the live one.
-        let response = get_stock_movers(
-            State(state),
-            Query(Filter {
+        let response = get_stock_movers_at(
+            &state,
+            Filter {
                 as_of: Some("2026-11-03T15:29".into()),
                 ..Filter::default()
-            }),
+            },
+            clk,
+            || clk,
         )
         .await;
         assert_eq!(response.headers()["x-tv-cache"], "miss");
@@ -2750,11 +2758,154 @@ mod tests {
         assert!(universe.valid(), "{universe:?}");
         assert_eq!(universe.market_open, clock.market_open);
         assert_eq!(universe.observed_at_epoch_secs, clock.now_epoch);
+        let expected_at = if clock.market_open {
+            clock.now_ist
+        } else {
+            fno_stocks::closed_read_anchor(clock.now_ist)
+        };
+        assert_eq!(universe.read_at_ist_secs, expected_at.and_utc().timestamp());
         assert_eq!(
-            universe.read_at_ist_secs - universe.observed_at_epoch_secs,
-            19_800
+            universe.trading_date_ist,
+            expected_at.format("%Y-%m-%d").to_string()
         );
         assert!(universe.fno.is_none() && universe.membership.is_none());
+    }
+    #[tokio::test]
+    async fn test_wave55_build_live_universe_all_24h_regimes_and_year_rollover() {
+        let state = fno_stocks::tests::mock_state(1);
+        let cases = [
+            // Pre-07:30 closed weekday reads anchor to prev_day 23:59:59 IST.
+            (
+                "2026-10-30 00:00:00",
+                false,
+                "2026-10-29",
+                "2026-10-29 23:59:59",
+            ),
+            (
+                "2026-10-30 06:35:20",
+                false,
+                "2026-10-29",
+                "2026-10-29 23:59:59",
+            ),
+            (
+                "2026-10-30 07:29:59",
+                false,
+                "2026-10-29",
+                "2026-10-29 23:59:59",
+            ),
+            // 07:30:00 and later stay on the new calendar day.
+            (
+                "2026-10-30 07:30:00",
+                false,
+                "2026-10-30",
+                "2026-10-30 07:30:00",
+            ),
+            (
+                "2026-10-30 08:30:00",
+                false,
+                "2026-10-30",
+                "2026-10-30 08:30:00",
+            ),
+            // Regular open session (Friday).
+            (
+                "2026-10-30 11:15:30",
+                true,
+                "2026-10-30",
+                "2026-10-30 11:15:30",
+            ),
+            // Post-close evening through midnight.
+            (
+                "2026-10-30 16:00:00",
+                false,
+                "2026-10-30",
+                "2026-10-30 16:00:00",
+            ),
+            (
+                "2026-10-30 23:59:59",
+                false,
+                "2026-10-30",
+                "2026-10-30 23:59:59",
+            ),
+            // Weekend (Saturday): pre-07:30 anchors to Friday; daytime stays closed on Saturday.
+            (
+                "2026-10-31 06:35:20",
+                false,
+                "2026-10-30",
+                "2026-10-30 23:59:59",
+            ),
+            (
+                "2026-10-31 11:15:30",
+                false,
+                "2026-10-31",
+                "2026-10-31 11:15:30",
+            ),
+            // Year rollover: 2026-12-31 23:59:59 -> 2027-01-01 00:00:00 / 07:29:59 / 07:30:00 IST.
+            (
+                "2026-12-31 23:59:59",
+                false,
+                "2026-12-31",
+                "2026-12-31 23:59:59",
+            ),
+            (
+                "2027-01-01 00:00:00",
+                false,
+                "2026-12-31",
+                "2026-12-31 23:59:59",
+            ),
+            (
+                "2027-01-01 07:29:59",
+                false,
+                "2026-12-31",
+                "2026-12-31 23:59:59",
+            ),
+            (
+                "2027-01-01 07:30:00",
+                false,
+                "2027-01-01",
+                "2027-01-01 07:30:00",
+            ),
+        ];
+        for (ist_text, expected_open, expected_date, expected_read_at) in cases {
+            let clk = LiveClock::at(utc_of(ist_text));
+            assert_eq!(clk.market_open, expected_open, "{ist_text}");
+            let universe = build_live_universe(&state, clk).await;
+            assert!(universe.valid(), "{ist_text}: {universe:?}");
+            assert_eq!(universe.market_open, expected_open, "{ist_text}");
+            assert_eq!(universe.observed_at_epoch_secs, clk.now_epoch, "{ist_text}");
+            assert_eq!(universe.trading_date_ist, expected_date, "{ist_text}");
+            assert_eq!(
+                universe.read_at_ist_secs,
+                at(expected_read_at).and_utc().timestamp(),
+                "{ist_text}"
+            );
+            assert_eq!(universe.usable_at(clk.now_epoch), Ok(()), "{ist_text}");
+        }
+    }
+    #[tokio::test]
+    async fn test_wave55_get_stock_movers_at_is_deterministic_across_boundaries() {
+        let state = fno_stocks::tests::mock_state(1);
+        // Seed at 07:29:59 IST: valid at 07:29:59, expired at 07:30:00 (returns Busy on straddle).
+        let before = LiveClock::at(utc_of("2026-10-30 07:29:59"));
+        let at_rollover = LiveClock::at(utc_of("2026-10-30 07:30:00"));
+        let universe = cached_universe_at(before);
+        seed_cache_at(&state, None, Arc::clone(&universe), before).await;
+
+        let ok_resp = get_stock_movers_at(&state, Filter::default(), before, || before).await;
+        assert_eq!(ok_resp.headers()["x-tv-cache"], "hit");
+        assert_eq!(
+            reply_of(ok_resp).await,
+            select(&universe, &Filter::default())
+        );
+
+        let straddle_resp =
+            get_stock_movers_at(&state, Filter::default(), before, || at_rollover).await;
+        assert_eq!(straddle_resp.headers()["x-tv-cache"], "hit");
+        assert_eq!(
+            reply_of(straddle_resp).await.outcome,
+            Outcome::Error {
+                code: BridgeError::Busy
+            }
+        );
     }
     #[tokio::test]
     async fn test_build_live_universe_in_reads_only_the_supplied_artifact_directory() {
@@ -2772,21 +2923,23 @@ mod tests {
             assert_eq!(u.membership.unwrap().names.len(), count);
         }
     }
-    fn cached_universe(observed: i64) -> Arc<MoversUniverse> {
-        use tickvault_common::operator_movers_universe::{
-            UNIVERSE_IST_OFFSET_SECS, ist_date_of_epoch,
-        };
+    fn cached_universe_at(clock: LiveClock) -> Arc<MoversUniverse> {
         let listed = ListedStock {
             security_id: 1,
             segment_code: EXCHANGE_SEGMENT_NSE_EQ,
             name: "STOCK001".into(),
         };
+        let anchor = if clock.market_open {
+            clock.now_ist
+        } else {
+            fno_stocks::closed_read_anchor(clock.now_ist)
+        };
         Arc::new(MoversUniverse {
             format_version: UNIVERSE_FORMAT_VERSION,
-            trading_date_ist: ist_date_of_epoch(observed).unwrap(),
-            observed_at_epoch_secs: observed,
-            read_at_ist_secs: observed + UNIVERSE_IST_OFFSET_SECS,
-            market_open: tickvault_common::market_hours::is_trading_session_now(),
+            trading_date_ist: anchor.format("%Y-%m-%d").to_string(),
+            observed_at_epoch_secs: clock.now_epoch,
+            read_at_ist_secs: anchor.and_utc().timestamp(),
+            market_open: clock.market_open,
             window_secs: UNIVERSE_DEFAULT_WINDOW_SECS,
             prices: UniversePrices::Rows { rows: Vec::new() },
             fno: Some(vec![listed.clone()]),
@@ -2803,18 +2956,16 @@ mod tests {
             }),
         })
     }
-    async fn seed_cache(
+    async fn seed_cache_at(
         state: &SharedAppState,
         as_of: Option<String>,
         universe: Arc<MoversUniverse>,
+        clock: LiveClock,
     ) {
-        *state.stock_movers_cache().slot.lock().await = Some((
-            Instant::now(),
-            as_of,
-            universe,
-            chrono::Utc::now().timestamp() + 60,
-            tickvault_common::market_hours::is_trading_session_now(),
-        ));
+        let deadline =
+            snapshot_deadline(universe.observed_at_epoch_secs).unwrap_or(clock.now_epoch + 60);
+        *state.stock_movers_cache().slot.lock().await =
+            Some((Instant::now(), as_of, universe, deadline, clock.market_open));
     }
     async fn reply_of(response: Response) -> Reply {
         let bytes = axum::body::to_bytes(response.into_body(), MAX_WIRE_BYTES)
@@ -2949,6 +3100,7 @@ mod tests {
     fn cache_deadline_stops_at_open_close_and_ist_day_boundaries() {
         let epoch = |text| at(text).and_utc().timestamp() - IST_UTC_OFFSET_SECONDS_I64;
         for (observed, expiry) in [
+            ("2026-10-30 07:29:59", "2026-10-30 07:30:00"),
             ("2026-10-30 08:59:59", "2026-10-30 09:00:00"),
             ("2026-10-30 15:44:59", "2026-10-30 15:45:00"),
             ("2026-10-30 23:59:59", "2026-10-31 00:00:00"),
@@ -3070,12 +3222,8 @@ mod tests {
         use tower::ServiceExt;
         let state = fno_stocks::tests::mock_state(1);
         state.fno_stocks_cache().put("{}".into());
-        seed_cache(
-            &state,
-            None,
-            cached_universe(chrono::Utc::now().timestamp()),
-        )
-        .await;
+        let clk = LiveClock::now();
+        seed_cache_at(&state, None, cached_universe_at(clk), clk).await;
         let auth = crate::middleware::ApiAuthConfig::from_token(SecretString::from(
             "configured-test-token".to_owned(),
         ));
@@ -3286,7 +3434,14 @@ mod tests {
     /// it after the 60 s bound (2026-12-24).
     #[tokio::test]
     async fn test_regression_route_reuses_a_settled_minute_for_a_bounded_time() {
-        let read_at = at("2026-11-03 15:29:00").and_utc().timestamp();
+        let read_at_ist = at("2026-11-03 15:29:00");
+        let read_at = read_at_ist.and_utc().timestamp();
+        let clk = LiveClock::at(utc_of("2026-11-03 18:00:00"));
+        let held_clk = LiveClock {
+            market_open: false,
+            now_ist: read_at_ist,
+            now_epoch: read_at - IST_UTC_OFFSET_SECONDS_I64,
+        };
         for (age_secs, label) in [
             (CACHE_TTL_SECONDS + 1, "hit"),
             (SETTLED_REUSE_TTL_SECONDS + 1, "miss"),
@@ -3295,8 +3450,7 @@ mod tests {
                 continue; // a host up for less than a minute cannot hold this age
             };
             let state = fno_stocks::tests::mock_state(1);
-            let mut held = cached_universe(read_at - IST_UTC_OFFSET_SECONDS_I64);
-            Arc::make_mut(&mut held).market_open = false;
+            let held = cached_universe_at(held_clk);
             let as_of = Some("2026-11-03T15:29".to_owned());
             // A passed reply deadline: only the settled path can answer.
             *state.stock_movers_cache().slot.lock().await =
@@ -3305,11 +3459,11 @@ mod tests {
                 as_of,
                 ..Filter::default()
             };
-            let before = chrono::Utc::now().timestamp();
-            let response = get_stock_movers(State(state), Query(filter)).await;
+            let response = get_stock_movers_at(&state, filter, clk, || clk).await;
             assert_eq!(response.headers()["x-tv-cache"], label, "{age_secs} s old");
-            assert!(
-                reply_of(response).await.captured_at_epoch_secs >= before,
+            assert_eq!(
+                reply_of(response).await.captured_at_epoch_secs,
+                clk.now_epoch,
                 "the reply carries this request's clock"
             );
         }
@@ -3640,7 +3794,7 @@ mod select_equivalence {
         #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn proptest_select_equals_the_per_filter_path(
-            clock_kind in 0u8..10,
+            clock_kind in 0u8..12,
             open in any::<bool>(),
             read_kind in 0u8..8,
             fno_mask in proptest::option::weighted(0.9, any::<u32>()),
@@ -3663,6 +3817,8 @@ mod select_equivalence {
             sort in proptest::option::weighted(0.4, (0u8..6, any::<bool>())),
         ) {
             let now = [
+                clock(0, 20, 0, 0),
+                clock(7, 29, 59, 0),
                 clock(8, 0, 0, 0),
                 clock(9, 10, 0, 0),
                 clock(9, 20, 0, 400),
@@ -3670,10 +3826,10 @@ mod select_equivalence {
                 clock(15, 35, 0, 0),
                 clock(16, 0, 0, 0),
             ][usize::from(match clock_kind {
-                0..=2 => clock_kind,
-                3..=6 => 3,
-                7 | 8 => 4,
-                _ => 5,
+                0..=4 => clock_kind,
+                5..=8 => 5,
+                9 | 10 => 6,
+                _ => 7,
             })];
             let read_at = [
                 None,

@@ -65,6 +65,8 @@ pub const UNIVERSE_NSE_EQ_SEGMENT_CODE: u8 = 1;
 pub const UNIVERSE_NSE_EQ_SEGMENT: &str = "NSE_EQ";
 /// IST minus UTC, seconds. Pinned to `constants::IST_UTC_OFFSET_SECONDS_I64`.
 pub const UNIVERSE_IST_OFFSET_SECS: i64 = 19_800;
+/// 07:30 IST, seconds of day. Pinned to `session_window::ARCHIVE_ROLLOVER_SECS_IST`.
+pub const UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST: i64 = 7 * 3_600 + 30 * 60;
 /// 09:00 IST, seconds of day. Pinned to `constants::TICK_PERSIST_START_SECS_OF_DAY_IST`.
 pub const UNIVERSE_SESSION_START_SECS_OF_DAY_IST: i64 = 32_400;
 /// 09:15 IST, the regular cash-market open. Pinned to `MARKET_OPEN_IST_NANOS`.
@@ -404,7 +406,9 @@ impl MoversUniverse {
         if !self.valid() {
             return Err(UniverseRefusal::Invalid);
         }
-        if ist_date_of_epoch(now_epoch).as_deref() != Some(self.trading_date_ist.as_str()) {
+        if expected_trading_date_ist(now_epoch, self.market_open).as_deref()
+            != Some(self.trading_date_ist.as_str())
+        {
             return Err(UniverseRefusal::OtherDay);
         }
         let age = now_epoch.saturating_sub(self.observed_at_epoch_secs);
@@ -421,8 +425,29 @@ impl MoversUniverse {
     }
 }
 
-/// Reply expiry: one minute after the observation, or the next 09:00, 15:40
-/// or IST midnight, whichever comes first. `None` on overflow.
+/// Expected `trading_date_ist` (`YYYY-MM-DD`) for a [`MoversUniverse`]
+/// observed or evaluated at `epoch` (UTC seconds), anchoring closed-market
+/// reads during `00:00:00..07:29:59 IST` (`< UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST`)
+/// to the previous IST calendar day (matching `closed_read_anchor`).
+/// Returns `None` on timestamp overflow. O(1) time and space.
+#[must_use]
+pub fn expected_trading_date_ist(epoch: i64, market_open: bool) -> Option<String> {
+    let pre_rollover = epoch
+        .checked_add(UNIVERSE_IST_OFFSET_SECS)
+        .is_some_and(|local| {
+            local.rem_euclid(SECONDS_PER_DAY) < UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST
+        });
+    if !market_open && pre_rollover {
+        epoch
+            .checked_sub(SECONDS_PER_DAY)
+            .and_then(ist_date_of_epoch)
+    } else {
+        ist_date_of_epoch(epoch)
+    }
+}
+
+/// Reply expiry: one minute after the observation, or the next 07:30, 09:00,
+/// 15:45 or IST midnight, whichever comes first. `None` on overflow.
 #[must_use]
 pub fn snapshot_deadline(observed: i64) -> Option<i64> {
     let local = observed.checked_add(UNIVERSE_IST_OFFSET_SECS)?;
@@ -432,6 +457,7 @@ pub fn snapshot_deadline(observed: i64) -> Option<i64> {
         .checked_sub(UNIVERSE_IST_OFFSET_SECS)?;
     let mut deadline = observed.checked_add(60)?;
     for seconds in [
+        UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST,
         UNIVERSE_SESSION_START_SECS_OF_DAY_IST,
         UNIVERSE_SESSION_END_SECS_OF_DAY_IST,
         SECONDS_PER_DAY,
@@ -2268,5 +2294,138 @@ mod tests {
             ..zero_ltp
         };
         assert!(valid_priced_fields(&pos_ltp));
+    }
+
+    #[test]
+    fn test_wave55_expected_trading_date_ist_usable_at_and_snapshot_deadline_0730_rollover() {
+        let epoch_ist = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| -> i64 {
+            chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, s)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - UNIVERSE_IST_OFFSET_SECS
+        };
+        let closed_u = |trading_date: &str, observed: i64| -> MoversUniverse {
+            let mut u = universe(vec![]);
+            u.market_open = false;
+            u.trading_date_ist = trading_date.to_owned();
+            u.observed_at_epoch_secs = observed;
+            u.read_at_ist_secs = ist(observed);
+            u
+        };
+
+        // 1. Pre-rollover closed reads (00:00:00, 06:35:20, 07:29:59 IST) expect prev_day.
+        for (h, m, s) in [(0, 0, 0), (6, 35, 20), (7, 29, 59)] {
+            let now = epoch_ist(2026, 10, 30, h, m, s);
+            assert_eq!(
+                closed_u("2026-10-29", now).usable_at(now),
+                Ok(()),
+                "{h:02}:{m:02}:{s:02} must accept prev_day"
+            );
+            assert_eq!(
+                closed_u("2026-10-30", now).usable_at(now),
+                Err(UniverseRefusal::OtherDay),
+                "{h:02}:{m:02}:{s:02} must reject today before 07:30"
+            );
+        }
+
+        // 2. Exact 07:30:00 IST flips cleanly to today.
+        let at_0730 = epoch_ist(2026, 10, 30, 7, 30, 0);
+        assert_eq!(
+            closed_u("2026-10-29", at_0730).usable_at(at_0730),
+            Err(UniverseRefusal::OtherDay)
+        );
+        assert_eq!(closed_u("2026-10-30", at_0730).usable_at(at_0730), Ok(()));
+
+        // 3. Year rollover: 2026-12-31 23:59:59 -> 2027-01-01 00:00:00 / 07:29:59 / 07:30:00 IST.
+        let dec31_235959 = epoch_ist(2026, 12, 31, 23, 59, 59);
+        assert_eq!(
+            closed_u("2026-12-31", dec31_235959).usable_at(dec31_235959),
+            Ok(())
+        );
+        for (h, m, s) in [(0, 0, 0), (7, 29, 59)] {
+            let jan1 = epoch_ist(2027, 1, 1, h, m, s);
+            assert_eq!(closed_u("2026-12-31", jan1).usable_at(jan1), Ok(()));
+            assert_eq!(
+                closed_u("2027-01-01", jan1).usable_at(jan1),
+                Err(UniverseRefusal::OtherDay)
+            );
+        }
+        let jan1_0730 = epoch_ist(2027, 1, 1, 7, 30, 0);
+        assert_eq!(
+            closed_u("2026-12-31", jan1_0730).usable_at(jan1_0730),
+            Err(UniverseRefusal::OtherDay)
+        );
+        assert_eq!(
+            closed_u("2027-01-01", jan1_0730).usable_at(jan1_0730),
+            Ok(())
+        );
+
+        // 4. Forged market_open = true during 00:00..07:29:59 IST must NOT anchor to prev_day
+        //    (kills the `!self.market_open &&` mutant at usable_at).
+        let pre_rollover = epoch_ist(2026, 10, 30, 6, 35, 20);
+        let mut forged_prev = closed_u("2026-10-29", pre_rollover);
+        forged_prev.market_open = true;
+        assert_eq!(
+            forged_prev.usable_at(pre_rollover),
+            Err(UniverseRefusal::OtherDay)
+        );
+        let mut forged_today = closed_u("2026-10-30", pre_rollover);
+        forged_today.market_open = true;
+        assert_eq!(
+            forged_today.usable_at(pre_rollover),
+            Err(UniverseRefusal::SessionChanged)
+        );
+
+        // 5. Leap-day rollover (2024-02-29 -> 2024-03-01) and negative epochs (-19_800 / -19_801).
+        let leap_pre = epoch_ist(2024, 3, 1, 7, 29, 59);
+        assert_eq!(closed_u("2024-02-29", leap_pre).usable_at(leap_pre), Ok(()));
+        assert_eq!(
+            closed_u("2024-03-01", leap_pre).usable_at(leap_pre),
+            Err(UniverseRefusal::OtherDay)
+        );
+        let leap_post = epoch_ist(2024, 3, 1, 7, 30, 0);
+        assert_eq!(
+            closed_u("2024-03-01", leap_post).usable_at(leap_post),
+            Ok(())
+        );
+        assert_eq!(closed_u("1969-12-31", -19_800).usable_at(-19_800), Ok(()));
+        assert_eq!(closed_u("1969-12-31", -19_801).usable_at(-19_801), Ok(()));
+
+        // 6. Overflow endpoints (i64::MIN, i64::MAX) never panic and return OtherDay.
+        for extreme in [i64::MIN, i64::MAX] {
+            assert_eq!(
+                closed_u("2026-10-29", OBSERVED).usable_at(extreme),
+                Err(UniverseRefusal::OtherDay)
+            );
+            assert_eq!(
+                universe(vec![]).usable_at(extreme),
+                Err(UniverseRefusal::OtherDay)
+            );
+        }
+
+        // 7. snapshot_deadline caps at 07:30:00 IST (e.g., 07:29:30 -> 07:30:00)
+        //    and expected_trading_date_ist matches the closed/open rollover directly.
+        assert_eq!(
+            expected_trading_date_ist(pre_rollover, false).as_deref(),
+            Some("2026-10-29")
+        );
+        assert_eq!(
+            expected_trading_date_ist(pre_rollover, true).as_deref(),
+            Some("2026-10-30")
+        );
+        assert_eq!(
+            expected_trading_date_ist(at_0730, false).as_deref(),
+            Some("2026-10-30")
+        );
+        assert_eq!(expected_trading_date_ist(i64::MIN, false), None);
+        assert_eq!(expected_trading_date_ist(i64::MAX, false), None);
+        let at_072930 = epoch_ist(2026, 10, 30, 7, 29, 30);
+        let at_072959 = epoch_ist(2026, 10, 30, 7, 29, 59);
+        assert_eq!(snapshot_deadline(at_072930), Some(at_0730));
+        assert_eq!(snapshot_deadline(at_072959), Some(at_0730));
+        assert_eq!(snapshot_deadline(at_0730), Some(at_0730 + 60));
     }
 }

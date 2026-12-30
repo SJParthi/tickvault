@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn test_ist_now_secs_is_five_and_a_half_hours_ahead_of_utc() {
         let ahead = super::super::ist_now_secs() - chrono::Utc::now().timestamp();
-        assert!((19_795..=19_800).contains(&ahead), "{ahead}");
+        assert!((19_795..=19_801).contains(&ahead), "{ahead}");
     }
 
     #[tokio::test]

@@ -530,12 +530,15 @@ mod tests {
         TradingCalendar::from_config(&cfg).expect("test calendar builds")
     }
 
-    fn today_ist() -> String {
-        chrono::Utc::now()
+    fn today_and_tomorrow_ist() -> [String; 2] {
+        let today = chrono::Utc::now()
             .with_timezone(&tickvault_common::trading_calendar::ist_offset())
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string()
+            .date_naive();
+        let tomorrow = today + chrono::TimeDelta::days(1);
+        [
+            today.format("%Y-%m-%d").to_string(),
+            tomorrow.format("%Y-%m-%d").to_string(),
+        ]
     }
 
     /// Installs a per-thread calendar for the life of the guard.
@@ -760,7 +763,11 @@ mod tests {
 
     #[test]
     fn test_session_secs_of_day_now_reads_the_test_calendar() {
-        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[today_ist().as_str()]));
+        let [today, tomorrow] = today_and_tomorrow_ist();
+        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[
+            today.as_str(),
+            tomorrow.as_str(),
+        ]));
         assert_eq!(session_secs_of_day_now(), NON_TRADING_DAY_SECS_OF_DAY_IST);
     }
 
@@ -771,7 +778,11 @@ mod tests {
     #[test]
     fn test_holiday_suppresses_the_silence_redial_but_not_the_ping_watchdog() {
         use crate::websocket::idle_watchdog::IDLE_RECONNECT_TIMEOUT_SECS;
-        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[today_ist().as_str()]));
+        let [today, tomorrow] = today_and_tomorrow_ist();
+        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[
+            today.as_str(),
+            tomorrow.as_str(),
+        ]));
         for (endpoint, global_index) in [
             (DhanEndpointType::MainFeed, 0_u8),
             (DhanEndpointType::Depth200, 10_u8),
@@ -864,7 +875,11 @@ mod tests {
                 TEST_STREAMING.with(|s| s.set(false));
             }
         }
-        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[today_ist().as_str()]));
+        let [today, tomorrow] = today_and_tomorrow_ist();
+        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[
+            today.as_str(),
+            tomorrow.as_str(),
+        ]));
         let _streaming = StreamingGuard;
         TEST_STREAMING.with(|s| s.set(true));
         let before = ist_day_and_secs_from_unix(chrono::Utc::now().timestamp()).1;
@@ -878,7 +893,11 @@ mod tests {
 
     #[test]
     fn test_holiday_leaves_close_code_handling_unchanged() {
-        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[today_ist().as_str()]));
+        let [today, tomorrow] = today_and_tomorrow_ist();
+        let _guard = TestCalendarGuard::install(calendar_with_holidays(&[
+            today.as_str(),
+            tomorrow.as_str(),
+        ]));
         let (mut s, now) = live_supervisor(DhanEndpointType::MainFeed, 1);
         assert!(
             matches!(

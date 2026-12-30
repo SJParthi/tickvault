@@ -121,14 +121,93 @@ fn stand_in_for_the_app_when_systemd_starts_this_program() {
     }
 }
 
+/// Evaluates all four throwaway-machine preconditions from observed values and
+/// returns every failing check together with what was actually seen.
+fn check_throwaway_preconditions(
+    github_actions: Option<&str>,
+    uid: Result<u32, &str>,
+    systemd_is_dir: bool,
+    existing_paths: &[&str],
+) -> Result<(), String> {
+    let mut reasons = Vec::new();
+    match github_actions {
+        Some("true") => {}
+        Some(value) => reasons.push(format!("GITHUB_ACTIONS={value:?} (expected \"true\")")),
+        None => reasons.push("GITHUB_ACTIONS=<unset> (expected \"true\")".to_owned()),
+    }
+    match uid {
+        Ok(0) => {}
+        Ok(actual) => reasons.push(format!("uid={actual} (expected 0)")),
+        Err(err) => reasons.push(format!("/proc/self metadata error: {err} (expected uid=0)")),
+    }
+    if !systemd_is_dir {
+        reasons.push("/run/systemd/system is not a directory".to_owned());
+    }
+    for path in existing_paths {
+        reasons.push(format!("path already exists: {path}"));
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join("; "))
+    }
+}
+
 /// A fresh GitHub runner with nothing of ours on it, as root.
-fn throwaway_machine() -> bool {
-    std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
-        && fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0)
-        && Path::new("/run/systemd/system").is_dir()
-        && [APP, UNIT, HELPER, BACKUPS]
-            .iter()
-            .all(|path| !Path::new(path).exists())
+fn throwaway_machine() -> Result<(), String> {
+    let github_actions = std::env::var("GITHUB_ACTIONS").ok();
+    let uid_err;
+    let uid = match fs::metadata("/proc/self") {
+        Ok(me) => Ok(me.uid()),
+        Err(err) => {
+            uid_err = err.to_string();
+            Err(uid_err.as_str())
+        }
+    };
+    let systemd_is_dir = Path::new("/run/systemd/system").is_dir();
+    let existing_paths: Vec<&str> = [APP, UNIT, HELPER, BACKUPS]
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    check_throwaway_preconditions(
+        github_actions.as_deref(),
+        uid,
+        systemd_is_dir,
+        &existing_paths,
+    )
+}
+
+#[test]
+fn throwaway_machine_reports_every_failing_precondition() {
+    assert_eq!(
+        check_throwaway_preconditions(Some("true"), Ok(0), true, &[]),
+        Ok(())
+    );
+    let err = check_throwaway_preconditions(Some("false"), Ok(1000), false, &[APP, BACKUPS])
+        .expect_err("must fail when preconditions fail");
+    assert!(err.contains("GITHUB_ACTIONS=\"false\""), "{err}");
+    assert!(err.contains("uid=1000"), "{err}");
+    assert!(
+        err.contains("/run/systemd/system is not a directory"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("path already exists: {APP}")),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("path already exists: {BACKUPS}")),
+        "{err}"
+    );
+    assert_eq!(err.matches("; ").count(), 4, "all 5 failures joined: {err}");
+
+    let unset = check_throwaway_preconditions(None, Err("permission denied"), true, &[])
+        .expect_err("unset env and metadata error must fail");
+    assert!(unset.contains("GITHUB_ACTIONS=<unset>"), "{unset}");
+    assert!(
+        unset.contains("/proc/self metadata error: permission denied"),
+        "{unset}"
+    );
 }
 
 /// Put in place the way the deploy does it, by rename.
@@ -248,11 +327,12 @@ impl Drop for StopAtTheEnd {
 #[test]
 #[ignore = "needs a throwaway machine with a real systemd, as root; chaos-nightly.yml runs it"]
 fn crash_loop_is_ended_by_the_deploy_and_later_by_the_helper_on_a_real_systemd() {
-    assert!(
-        throwaway_machine(),
-        "refused: this writes to /opt, /etc and /var/lib and starts services; it runs only on \
-         a fresh GitHub runner, as root"
-    );
+    if let Err(why) = throwaway_machine() {
+        panic!(
+            "refused: this writes to /opt, /etc and /var/lib and starts services; it runs only on \
+             a fresh GitHub runner, as root ({why})"
+        );
+    }
     for directory in ["/opt/tickvault/bin", "/opt/tickvault/config", LOGS] {
         fs::create_dir_all(directory).expect(directory);
     }

@@ -1502,14 +1502,15 @@ mod tests {
         use chrono::Datelike;
         let today = (chrono::Utc::now() + chrono::TimeDelta::seconds(IST_UTC_OFFSET_SECONDS_I64))
             .date_naive();
-        let holidays = if matches!(today.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-            vec![]
-        } else {
-            vec![NseHolidayEntry {
-                date: today.format("%Y-%m-%d").to_string(),
+        let tomorrow = today + chrono::TimeDelta::days(1);
+        let holidays: Vec<NseHolidayEntry> = [today, tomorrow]
+            .into_iter()
+            .filter(|d| !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun))
+            .map(|d| NseHolidayEntry {
+                date: d.format("%Y-%m-%d").to_string(),
                 name: "Injected test holiday".to_string(),
-            }]
-        };
+            })
+            .collect();
         let wiring = test_wiring(true, holidays);
         assert!(
             !wiring.calendar.is_trading_day_today(),

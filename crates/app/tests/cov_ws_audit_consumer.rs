@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tickvault_app::ws_audit_consumer::{
     spawn_live_feed_lifecycle_audit, spawn_ws_event_audit_consumer,
+    spawn_ws_event_audit_consumer_with_retry_secs,
 };
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
@@ -63,6 +64,16 @@ fn bypass_proxy_for_loopback() {
     });
 }
 
+/// Serializes tests that read or clean the shared process-wide
+/// `data/spill/audit/ws_event_audit/` directory so cleanup at test boundaries
+/// can never delete another concurrent test's spill files.
+async fn spill_dir_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
 /// One request the stub received.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -93,6 +104,31 @@ struct StallGate {
     /// Released by the test; `notify_one` keeps a permit, so a release that
     /// lands before the stub waits is not lost.
     release: Notify,
+}
+
+/// Owns an in-process QuestDB HTTP stub thread. Dropping it signals the accept
+/// loop to exit, aborts open connection tasks, and joins the OS thread so tests
+/// never leak stub threads across the binary under TSan.
+struct StubServer {
+    port: u16,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    gate: Arc<StallGate>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StubServer {
+    fn drop(&mut self) {
+        // Release any held stall gate first so a connection task blocked on
+        // `gate.release.notified()` cannot delay teardown.
+        self.gate.release.notify_waiters();
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -126,19 +162,22 @@ const SETTINGS_BODY: &str = r#"{"config":{"release.type":"OSS","release.version"
 
 /// Starts the stub on its OWN OS thread and runtime, so the consumers'
 /// blocking ILP calls (the sender's `/settings` probe runs synchronously on
-/// a runtime worker) can never starve it. Returns its port and the request log.
-async fn start_stub(mode: WriteMode) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+/// a runtime worker) can never starve it. Returns a [`StubServer`] whose drop
+/// cleanly stops and joins the stub thread.
+async fn start_stub(mode: WriteMode) -> StubServer {
     start_stub_gated(mode, Arc::new(StallGate::default())).await
 }
 
 /// [`start_stub`] with the test holding the [`StallGate`] for a
 /// [`WriteMode::StallFirst`] stub.
-async fn start_stub_gated(mode: WriteMode, gate: Arc<StallGate>) -> (u16, Arc<Mutex<Vec<Seen>>>) {
+async fn start_stub_gated(mode: WriteMode, gate: Arc<StallGate>) -> StubServer {
     bypass_proxy_for_loopback();
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
+    let thread_gate = Arc::clone(&gate);
     let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
-    std::thread::spawn(move || {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -147,11 +186,17 @@ async fn start_stub_gated(mode: WriteMode, gate: Arc<StallGate>) -> (u16, Arc<Mu
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
             let port = listener.local_addr().expect("addr").port();
             port_tx.send(port).expect("report port");
-            serve(listener, mode, log, gate).await;
+            serve(listener, mode, log, thread_gate, shutdown_rx).await;
         });
     });
     let port = port_rx.recv().expect("stub port");
-    (port, seen)
+    StubServer {
+        port,
+        seen,
+        gate,
+        shutdown: Some(shutdown_tx),
+        thread: Some(thread),
+    }
 }
 
 async fn serve(
@@ -159,103 +204,111 @@ async fn serve(
     mode: WriteMode,
     log: Arc<Mutex<Vec<Seen>>>,
     gate: Arc<StallGate>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
-    {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                return;
-            };
-            let log = Arc::clone(&log);
-            let gate = Arc::clone(&gate);
-            tokio::spawn(async move {
-                let mut buf: Vec<u8> = Vec::new();
-                let mut chunk = [0u8; 8192];
-                loop {
-                    // Parse as many complete requests as the buffer holds.
-                    while let Some(head_end) = find_subslice(&buf, b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                        let mut lines = head.lines();
-                        let request_line = lines.next().unwrap_or_default().to_owned();
-                        let mut parts = request_line.split_whitespace();
-                        let method = parts.next().unwrap_or_default().to_owned();
-                        let target = parts.next().unwrap_or_default().to_owned();
-                        let mut content_length = 0usize;
-                        let mut chunked = false;
-                        for line in lines {
-                            let lower = line.to_ascii_lowercase();
-                            if let Some(v) = lower.strip_prefix("content-length:") {
-                                content_length = v.trim().parse().unwrap_or(0);
-                            }
-                            if lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-                            {
-                                chunked = true;
-                            }
-                        }
-                        let body_start = head_end + 4;
-                        let (body, consumed) = if chunked {
-                            match decode_chunked(&buf[body_start..]) {
-                                Some((b, used)) => (b, body_start + used),
-                                None => break,
-                            }
-                        } else {
-                            if buf.len() < body_start + content_length {
-                                break;
-                            }
-                            (
-                                buf[body_start..body_start + content_length].to_vec(),
-                                body_start + content_length,
-                            )
-                        };
-                        buf.drain(..consumed);
-                        let is_write = method == "POST";
-                        log.lock().expect("log").push(Seen {
-                            method: method.clone(),
-                            target: target.clone(),
-                            body: String::from_utf8_lossy(&body).to_string(),
-                        });
-                        if is_write
-                            && matches!(mode, WriteMode::StallFirst)
-                            && !gate.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
-                        {
-                            gate.release.notified().await;
-                        }
-                        let response = if is_write {
-                            match mode {
-                                WriteMode::Accept | WriteMode::StallFirst => {
-                                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
-                                        .to_owned()
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let Ok((mut sock, _)) = accepted else {
+                    break;
+                };
+                let log = Arc::clone(&log);
+                let gate = Arc::clone(&gate);
+                conns.spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        // Parse as many complete requests as the buffer holds.
+                        while let Some(head_end) = find_subslice(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                            let mut lines = head.lines();
+                            let request_line = lines.next().unwrap_or_default().to_owned();
+                            let mut parts = request_line.split_whitespace();
+                            let method = parts.next().unwrap_or_default().to_owned();
+                            let target = parts.next().unwrap_or_default().to_owned();
+                            let mut content_length = 0usize;
+                            let mut chunked = false;
+                            for line in lines {
+                                let lower = line.to_ascii_lowercase();
+                                if let Some(v) = lower.strip_prefix("content-length:") {
+                                    content_length = v.trim().parse().unwrap_or(0);
                                 }
-                                WriteMode::Refuse => {
-                                    let b = r#"{"code":"invalid","message":"refused by stub","line":1,"errorId":"stub-1"}"#;
-                                    format!(
-                                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
-                                        b.len()
-                                    )
+                                if lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+                                {
+                                    chunked = true;
                                 }
                             }
-                        } else {
-                            let b = if target.starts_with("/settings") {
-                                SETTINGS_BODY
+                            let body_start = head_end + 4;
+                            let (body, consumed) = if chunked {
+                                match decode_chunked(&buf[body_start..]) {
+                                    Some((b, used)) => (b, body_start + used),
+                                    None => break,
+                                }
                             } else {
-                                r#"{"ddl":"OK"}"#
+                                if buf.len() < body_start + content_length {
+                                    break;
+                                }
+                                (
+                                    buf[body_start..body_start + content_length].to_vec(),
+                                    body_start + content_length,
+                                )
                             };
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
-                                b.len()
-                            )
-                        };
-                        if sock.write_all(response.as_bytes()).await.is_err() {
-                            return;
+                            buf.drain(..consumed);
+                            let is_write = method == "POST";
+                            log.lock().expect("log").push(Seen {
+                                method: method.clone(),
+                                target: target.clone(),
+                                body: String::from_utf8_lossy(&body).to_string(),
+                            });
+                            if is_write
+                                && matches!(mode, WriteMode::StallFirst)
+                                && !gate.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                gate.release.notified().await;
+                            }
+                            let response = if is_write {
+                                match mode {
+                                    WriteMode::Accept | WriteMode::StallFirst => {
+                                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+                                            .to_owned()
+                                    }
+                                    WriteMode::Refuse => {
+                                        let b = r#"{"code":"invalid","message":"refused by stub","line":1,"errorId":"stub-1"}"#;
+                                        format!(
+                                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                                            b.len()
+                                        )
+                                    }
+                                }
+                            } else {
+                                let b = if target.starts_with("/settings") {
+                                    SETTINGS_BODY
+                                } else {
+                                    r#"{"ddl":"OK"}"#
+                                };
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                                    b.len()
+                                )
+                            };
+                            if sock.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
                         }
                     }
-                    match sock.read(&mut chunk).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
-                }
-            });
+                });
+            }
         }
     }
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
 }
 
 fn cfg_for(port: u16) -> QuestDbConfig {
@@ -433,8 +486,10 @@ fn flushes_kept(handle: &metrics_exporter_prometheus::PrometheusHandle) -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_rows_reach_ilp_write() {
+    let _spill_guard = spill_dir_lock().await;
     bypass_proxy_for_loopback();
-    let (port, seen) = start_stub(WriteMode::Accept).await;
+    let stub = start_stub(WriteMode::Accept).await;
+    let (port, seen) = (stub.port, Arc::clone(&stub.seen));
     let tx = spawn_ws_event_audit_consumer(cfg_for(port));
     tx.send(audit_row(WsEventKind::Connected, 2))
         .await
@@ -443,7 +498,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_rows_reach_ilp_wri
         .await
         .expect("send row 2");
 
-    let landed = wait_until(Duration::from_secs(4), || {
+    let landed = wait_until(Duration::from_secs(20), || {
         writes_containing(&seen, "ws_event_audit").len() >= 2
     })
     .await;
@@ -481,6 +536,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_rows_reach_ilp_wri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keeps_consuming() {
     bypass_proxy_for_loopback();
+    let _spill_guard = spill_dir_lock().await;
     let (cap, metrics_handle) = global_observers();
     // This test's own marker: no other test writes an order-update row or
     // uses these connection indices.
@@ -497,15 +553,23 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     let flush_errors_before = flush_errors(metrics_handle);
     let kept_before = flushes_kept(metrics_handle);
     let spill_dir = AuditSpillTable::WsEventAudit.default_dir();
-    // Snapshot pre-existing spill files left by earlier tests in this binary
-    // (notably `stalled_writer`, which overflows ~176+ files under TSan's
-    // `--test-threads=1`). Scanning those unrelated files on every poll under
-    // 15x TSan overhead can consume the entire 5 s retry backoff before 9_003
-    // is sent (#2421).
+    // Clean up any leftover `.ilp` spill files from earlier tests before
+    // starting the consumer so `list_spill_files(&spill_dir)` starts at 0
+    // files (O(1) scan under 15-20x ASan/TSan slowdown; #2421/#2423/#2424).
+    for path in list_spill_files(&spill_dir) {
+        let _ = std::fs::remove_file(&path);
+    }
+    // Keep a belt-and-suspenders snapshot of any remaining pre-existing files.
     let preexisting: std::collections::HashSet<std::path::PathBuf> =
         list_spill_files(&spill_dir).into_iter().collect();
-    let (port, seen) = start_stub(WriteMode::Refuse).await;
-    let tx = spawn_ws_event_audit_consumer(cfg_for(port));
+    let stub = start_stub(WriteMode::Refuse).await;
+    let (port, seen) = (stub.port, Arc::clone(&stub.seen));
+    let retry_secs = if std::env::var_os("TV_SKIP_PERF_ASSERTIONS").is_some() {
+        15
+    } else {
+        5
+    };
+    let tx = spawn_ws_event_audit_consumer_with_retry_secs(cfg_for(port), retry_secs);
     let order_row = |kind, index| {
         let mut row = audit_row(kind, index);
         row.ws_type = WsType::OrderUpdate;
@@ -558,15 +622,16 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     })
     .await;
     assert!(kept, "both refused rows are on disk, once each: {seen:?}");
-    // A row inside the 5 s wait goes to disk without another request.
-    // The consumer re-anchors the 5 s backoff AFTER `spill_pending()` returns,
-    // so under 10-20x ASan/TSan slowdown row 9_003 still arrives inside the
-    // wait window and has generous headroom to reach disk.
+    // A row inside the backoff wait goes to disk without another request.
+    // The consumer re-anchors the backoff AFTER `spill_pending()` returns,
+    // and sanitizer runs widen `retry_secs` to 15 s, so under 15-20x ASan/TSan
+    // slowdown row 9_003 still arrives inside the wait window with generous
+    // headroom even if 9_001 and 9_002 split across two batches.
     tx.send(order_row(WsEventKind::Connected, 9_003))
         .await
         .expect("send row 3");
     assert!(
-        wait_until(Duration::from_secs(15), || on_disk(9_003) == 1).await,
+        wait_until(Duration::from_secs(20), || on_disk(9_003) == 1).await,
         "a row that arrives during the wait is on disk too"
     );
     assert!(
@@ -576,7 +641,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
 
     // The consumer keeps consuming: a row after the wait is a new request,
     // and it carries only itself (the saved rows are the drain's to put back).
-    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    tokio::time::sleep(Duration::from_secs(retry_secs + 1)).await;
     tx.send(order_row(WsEventKind::Connected, 9_004))
         .await
         .expect("send row 4");
@@ -588,7 +653,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         "the database is asked again after the wait: {seen:?}"
     );
     assert!(
-        wait_until(Duration::from_secs(15), || on_disk(9_004) == 1).await,
+        wait_until(Duration::from_secs(20), || on_disk(9_004) == 1).await,
         "the refused row is on disk"
     );
     let final_counts = on_disk_counts(&[9_001, 9_002, 9_003, 9_004]);
@@ -605,7 +670,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     }
 
     let code = ErrorCode::AuditWs01EventWriteFailed.code_str();
-    let logged = wait_until(Duration::from_secs(15), || {
+    let logged = wait_until(Duration::from_secs(20), || {
         !cap.lines_with(&["ws_event_audit: flush failed", code, "on local disk"])
             .is_empty()
     })
@@ -617,7 +682,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     );
     // ... counted as kept on disk, not on the counter that pages: both refused
     // batches are on disk (2026-12-25, noise lock §2.26 row 4) ...
-    let counted = wait_until(Duration::from_secs(15), || {
+    let counted = wait_until(Duration::from_secs(20), || {
         flushes_kept(metrics_handle) >= kept_before + 2.0
     })
     .await;
@@ -638,7 +703,21 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         "a refused row is not counted as written:\n{}",
         metrics_handle.render()
     );
+    let exited_before = cap
+        .lines_with(&["ws_event_audit consumer: all producers dropped"])
+        .len();
     drop(tx);
+    let _ = wait_until(Duration::from_secs(10), || {
+        cap.lines_with(&["ws_event_audit consumer: all producers dropped"])
+            .len()
+            > exited_before
+    })
+    .await;
+    for path in list_spill_files(&spill_dir) {
+        if !preexisting.contains(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// 2026-12-24: the record of which contract a deep socket held survives the
@@ -648,6 +727,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
 async fn test_regression_a_swap_row_survives_a_dead_database_and_an_app_stop() {
     use tickvault_common::types::ExchangeSegment;
     bypass_proxy_for_loopback();
+    let _spill_guard = spill_dir_lock().await;
     const MARKER: &str = "connection_index=9101i";
     let files = || -> Vec<std::path::PathBuf> {
         list_spill_files(&AuditSpillTable::WsEventAudit.default_dir())
@@ -684,7 +764,8 @@ async fn test_regression_a_swap_row_survives_a_dead_database_and_an_app_stop() {
     let own = std::path::PathBuf::from("own-spill");
     std::fs::create_dir_all(&own).expect("own folder");
     std::fs::rename(&file, own.join(file.file_name().expect("name"))).expect("move");
-    let (live_port, seen) = start_stub(WriteMode::Accept).await;
+    let stub = start_stub(WriteMode::Accept).await;
+    let (live_port, seen) = (stub.port, Arc::clone(&stub.seen));
     let client = tickvault_storage::http_client::build_probe_client(5).expect("client");
     let outcome = drain_audit_spill_dir(
         &own,
@@ -714,8 +795,10 @@ async fn test_regression_a_swap_row_survives_a_dead_database_and_an_app_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_gaps_close_on_connect_and_shutdown()
 {
+    let _spill_guard = spill_dir_lock().await;
     bypass_proxy_for_loopback();
-    let (port, seen) = start_stub(WriteMode::Accept).await;
+    let stub = start_stub(WriteMode::Accept).await;
+    let (port, seen) = (stub.port, Arc::clone(&stub.seen));
     let tx = spawn_live_feed_lifecycle_audit(cfg_for(port));
 
     // Slot 3 (depth-20): goes dark with an 805, one failed dial, then connects.
@@ -777,12 +860,12 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_gaps_close_on_co
     .await
     .expect("send");
 
-    let gaps_landed = wait_until(Duration::from_secs(5), || {
+    let gaps_landed = wait_until(Duration::from_secs(20), || {
         writes_containing(&seen, "feed_gap_audit").len() >= 2
     })
     .await;
     assert!(gaps_landed, "two gaps must be written: {seen:?}");
-    let rows_landed = wait_until(Duration::from_secs(5), || {
+    let rows_landed = wait_until(Duration::from_secs(20), || {
         writes_containing(&seen, "ws_event_audit").len() >= 6
     })
     .await;
@@ -828,8 +911,10 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_gaps_close_on_co
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_drop_closes_open_gaps() {
+    let _spill_guard = spill_dir_lock().await;
     bypass_proxy_for_loopback();
-    let (port, seen) = start_stub(WriteMode::Accept).await;
+    let stub = start_stub(WriteMode::Accept).await;
+    let (port, seen) = (stub.port, Arc::clone(&stub.seen));
     let tx = spawn_live_feed_lifecycle_audit(cfg_for(port));
     tx.send(lifecycle(
         DhanEndpointType::MainFeed,
@@ -842,14 +927,14 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_drop_closes_open
     .expect("send");
     // Wait for the row so the forwarder has processed the disconnect.
     assert!(
-        wait_until(Duration::from_secs(5), || {
+        wait_until(Duration::from_secs(20), || {
             !writes_containing(&seen, "ws_event_audit").is_empty()
         })
         .await
     );
     // Every producer is gone: the open gap is written closed, not lost.
     drop(tx);
-    let closed = wait_until(Duration::from_secs(5), || {
+    let closed = wait_until(Duration::from_secs(20), || {
         writes_containing(&seen, "feed_gap_audit")
             .iter()
             .any(|l| l.contains("connection_index=1i") && l.contains("open_at_shutdown=t"))
@@ -875,11 +960,13 @@ const FLOOD_ROWS: usize = 1_200;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_regression_spawn_live_feed_lifecycle_audit_stalled_writer_loses_no_row() {
     bypass_proxy_for_loopback();
+    let _spill_guard = spill_dir_lock().await;
     let (cap, metrics_handle) = global_observers();
     let marker = format!("connection_index={STALL_TEST_SLOT}");
     let dropped_before = dropped_rows(metrics_handle);
     let gate = Arc::new(StallGate::default());
-    let (port, seen) = start_stub_gated(WriteMode::StallFirst, Arc::clone(&gate)).await;
+    let stub = start_stub_gated(WriteMode::StallFirst, Arc::clone(&gate)).await;
+    let (port, seen) = (stub.port, Arc::clone(&stub.seen));
     let tx = spawn_live_feed_lifecycle_audit(cfg_for(port));
 
     // The first row's flush is held by the stub until this test releases it.
@@ -909,7 +996,7 @@ async fn test_regression_spawn_live_feed_lifecycle_audit_stalled_writer_loses_no
         .await
         .expect("send");
     }
-    let on_disk = wait_until(Duration::from_secs(10), || {
+    let on_disk = wait_until(Duration::from_secs(20), || {
         !rows_on_disk("flood_row").is_empty()
     })
     .await;
@@ -942,5 +1029,25 @@ async fn test_regression_spawn_live_feed_lifecycle_audit_stalled_writer_loses_no
             .is_empty(),
         "the full channel is still said"
     );
+    let exited_before = cap
+        .lines_with(&["ws_event_audit consumer: all producers dropped"])
+        .len();
     drop(tx);
+    let _ = wait_until(Duration::from_secs(10), || {
+        cap.lines_with(&["ws_event_audit consumer: all producers dropped"])
+            .len()
+            > exited_before
+    })
+    .await;
+    // Remove the flood spill `.ilp` files created by this test so subsequent
+    // tests in this binary do not inherit 176+ unrelated files in the shared
+    // `data/spill/audit/ws_event_audit/` directory (#2423/#2424).
+    let spill_dir = AuditSpillTable::WsEventAudit.default_dir();
+    for path in list_spill_files(&spill_dir) {
+        if std::fs::read_to_string(&path)
+            .is_ok_and(|body| body.contains("flood_row") || body.contains(&marker))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

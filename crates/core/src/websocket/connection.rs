@@ -5090,4 +5090,120 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn test_wave55_build_message_subscribe_vs_unsubscribe_error_reasons_and_dispatch() {
+        use crate::test_support::metric_totals::MetricTotals;
+
+        // 1. Depth200 overfull batch (non-empty error path for BOTH Subscribe and Unsubscribe):
+        //    asserts SubscribeFailedReason::Payload vs SubscribeFailedReason::UnsubscribePayload,
+        //    killing `if kind == WireWriteKind::Unsubscribe` -> `!=` at L2093.
+        let depth200_socket = DhanFeedSocketImpl::new(
+            DhanSocketParams::new(
+                DhanEndpointType::Depth200,
+                String::from(DHAN_TWO_HUNDRED_DEPTH_WS_BASE_URL),
+                fake_client_id(),
+            ),
+            || None,
+        );
+        let overfull = [
+            instrument(SecurityId::from(13u32), ExchangeSegment::IdxI),
+            instrument(SecurityId::from(25u32), ExchangeSegment::IdxI),
+        ];
+
+        let sub_totals = MetricTotals::default();
+        metrics::with_local_recorder(&sub_totals, || {
+            assert!(
+                depth200_socket
+                    .build_message(WireWriteKind::Subscribe, &overfull, FeedMode::Quote)
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            sub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth200.as_str(),
+                SubscribeFailedReason::Payload.as_str(),
+            )),
+            Some(1),
+            "Subscribe error must increment reason=payload"
+        );
+        assert_eq!(
+            sub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth200.as_str(),
+                SubscribeFailedReason::UnsubscribePayload.as_str(),
+            )),
+            None,
+            "Subscribe error must NOT increment reason=unsubscribe_payload"
+        );
+
+        let unsub_totals = MetricTotals::default();
+        metrics::with_local_recorder(&unsub_totals, || {
+            assert!(
+                depth200_socket
+                    .build_message(WireWriteKind::Unsubscribe, &overfull, FeedMode::Quote)
+                    .is_none()
+            );
+        });
+        assert_eq!(
+            unsub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth200.as_str(),
+                SubscribeFailedReason::UnsubscribePayload.as_str(),
+            )),
+            Some(1),
+            "Unsubscribe error must increment reason=unsubscribe_payload"
+        );
+        assert_eq!(
+            unsub_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth200.as_str(),
+                SubscribeFailedReason::Payload.as_str(),
+            )),
+            None,
+            "Unsubscribe error must NOT increment reason=payload"
+        );
+
+        // 2. Depth20 BSE_FNO asymmetry (Subscribe refuses -> Payload error; Unsubscribe succeeds -> Some):
+        //    also kills `if kind == WireWriteKind::Unsubscribe` -> `!=` at payload builder dispatch (L2085).
+        let depth20_socket = DhanFeedSocketImpl::new(
+            DhanSocketParams::new(
+                DhanEndpointType::Depth20,
+                String::from(DHAN_TWENTY_DEPTH_WS_BASE_URL),
+                fake_client_id(),
+            ),
+            || None,
+        );
+        let bse_one = [instrument(SecurityId::from(13u32), ExchangeSegment::BseFno)];
+
+        let depth20_totals = MetricTotals::default();
+        metrics::with_local_recorder(&depth20_totals, || {
+            assert!(
+                depth20_socket
+                    .build_message(WireWriteKind::Subscribe, &bse_one, FeedMode::Full)
+                    .is_none()
+            );
+            assert!(matches!(
+                depth20_socket.build_message(WireWriteKind::Unsubscribe, &bse_one, FeedMode::Full),
+                Some(Message::Text(_))
+            ));
+        });
+        assert_eq!(
+            depth20_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth20.as_str(),
+                SubscribeFailedReason::Payload.as_str(),
+            )),
+            Some(1)
+        );
+        assert_eq!(
+            depth20_totals.counter(&format!(
+                "{SUBSCRIBE_FAILED_METRIC}{{endpoint={},reason={}}}",
+                DhanEndpointType::Depth20.as_str(),
+                SubscribeFailedReason::UnsubscribePayload.as_str(),
+            )),
+            None
+        );
+    }
 }

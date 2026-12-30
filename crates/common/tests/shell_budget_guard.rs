@@ -1133,10 +1133,13 @@ const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
 /// 2026-12-25: `deploy-aws.yml` 85 / 11,574 → 82 / 11,525 (lowered with the
 /// owner's yes): the clean-up lines of the retired sidecar went, and the time
 /// limits and the server's own clock check came in.
+/// 2026-12-30 (Wave 55): `downsize-instance.yml` 3,417 → 3,416 bytes:
+/// scoped `tv-questdb` Compose retry with bounded timeouts, `planned-restart.marker`,
+/// and 750 s restart poll fit inside 29 elements with 1 byte less shell.
 const SSM_WORKFLOW_SHELL_BUDGET: &[(&str, usize, usize)] = &[
     (".github/workflows/aws-control.yml", 18, 1455),
     (".github/workflows/deploy-aws.yml", 82, 11525),
-    (".github/workflows/downsize-instance.yml", 29, 3417),
+    (".github/workflows/downsize-instance.yml", 29, 3416),
     (".github/workflows/grow-ebs-volume.yml", 9, 352),
 ];
 

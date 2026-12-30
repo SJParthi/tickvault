@@ -37,11 +37,29 @@ const WS_EVENT_AUDIT_CHANNEL_CAPACITY: usize = 1024;
 pub fn spawn_ws_event_audit_consumer(
     questdb_cfg: tickvault_common::config::QuestDbConfig,
 ) -> tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow> {
+    spawn_ws_event_audit_consumer_with_retry_secs(questdb_cfg, AUDIT_FLUSH_RETRY_FIRST_SECS)
+}
+
+/// Test-only seam for sanitizer runs (ASan/TSan): identical to
+/// [`spawn_ws_event_audit_consumer`], except the consumer's initial flush-retry
+/// backoff starts at `first_retry_secs.max(1)` instead of
+/// [`AUDIT_FLUSH_RETRY_FIRST_SECS`].
+#[doc(hidden)]
+#[must_use]
+pub fn spawn_ws_event_audit_consumer_with_retry_secs(
+    questdb_cfg: tickvault_common::config::QuestDbConfig,
+    first_retry_secs: u64,
+) -> tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow> {
     let (tx, rx) = tokio::sync::mpsc::channel::<tickvault_common::ws_event_types::WsEventAuditRow>(
         WS_EVENT_AUDIT_CHANNEL_CAPACITY,
     );
+    let first_retry_secs = first_retry_secs.max(1);
     tokio::spawn(async move {
-        run_ws_event_audit_consumer(rx, questdb_cfg).await;
+        if first_retry_secs == AUDIT_FLUSH_RETRY_FIRST_SECS {
+            run_ws_event_audit_consumer(rx, questdb_cfg).await;
+        } else {
+            run_ws_event_audit_consumer_with_retry_secs(rx, questdb_cfg, first_retry_secs).await;
+        }
     });
     tx
 }
@@ -834,8 +852,17 @@ fn lifecycle_row(
 /// leaves rows in memory.
 /// Exits cleanly when all producers (the pool connections) drop their senders.
 async fn run_ws_event_audit_consumer(
+    rx: tokio::sync::mpsc::Receiver<tickvault_common::ws_event_types::WsEventAuditRow>,
+    questdb_cfg: tickvault_common::config::QuestDbConfig,
+) {
+    run_ws_event_audit_consumer_with_retry_secs(rx, questdb_cfg, AUDIT_FLUSH_RETRY_FIRST_SECS)
+        .await;
+}
+
+async fn run_ws_event_audit_consumer_with_retry_secs(
     mut rx: tokio::sync::mpsc::Receiver<tickvault_common::ws_event_types::WsEventAuditRow>,
     questdb_cfg: tickvault_common::config::QuestDbConfig,
+    first_retry_secs: u64,
 ) {
     use tickvault_common::error_code::ErrorCode;
     use tickvault_storage::ws_event_audit_persistence::{
@@ -848,7 +875,7 @@ async fn run_ws_event_audit_consumer(
     }
     let mut writer = WsEventAuditWriter::new(&questdb_cfg);
     metrics::counter!("tv_ws_event_audit_flush_kept_total").increment(0);
-    let mut backoff = FlushBackoff::new();
+    let mut backoff = FlushBackoff::with_first_retry_secs(first_retry_secs);
     // Cleared when the disk refuses a batch, so a full disk is asked again
     // after the next failed flush, not once per event.
     let mut disk_ok = true;
@@ -982,14 +1009,25 @@ const AUDIT_FLUSH_RETRY_MAX_SECS: u64 = 60;
 #[derive(Debug)]
 struct FlushBackoff {
     retry_at: Option<std::time::Instant>,
+    first_delay_secs: u64,
     delay_secs: u64,
 }
 
 impl FlushBackoff {
     const fn new() -> Self {
+        Self::with_first_retry_secs(AUDIT_FLUSH_RETRY_FIRST_SECS)
+    }
+
+    const fn with_first_retry_secs(first_retry_secs: u64) -> Self {
+        let first = if first_retry_secs == 0 {
+            1
+        } else {
+            first_retry_secs
+        };
         Self {
             retry_at: None,
-            delay_secs: AUDIT_FLUSH_RETRY_FIRST_SECS,
+            first_delay_secs: first,
+            delay_secs: first,
         }
     }
 
@@ -1008,7 +1046,9 @@ impl FlushBackoff {
     fn on_failure(&mut self, now: std::time::Instant) -> u64 {
         let wait = self.delay_secs;
         self.retry_at = Some(now + std::time::Duration::from_secs(wait));
-        self.delay_secs = wait.saturating_mul(2).min(AUDIT_FLUSH_RETRY_MAX_SECS);
+        self.delay_secs = wait
+            .saturating_mul(2)
+            .min(AUDIT_FLUSH_RETRY_MAX_SECS.max(self.first_delay_secs));
         wait
     }
 
@@ -1021,7 +1061,7 @@ impl FlushBackoff {
 
     fn on_success(&mut self) {
         self.retry_at = None;
-        self.delay_secs = AUDIT_FLUSH_RETRY_FIRST_SECS;
+        self.delay_secs = self.first_delay_secs;
     }
 }
 
@@ -1372,6 +1412,35 @@ mod tests {
             "max_capacity is the bound itself and must not drift from the \
              constant"
         );
+    }
+
+    #[tokio::test]
+    async fn test_spawn_ws_event_audit_consumer_with_retry_secs_sets_initial_backoff() {
+        let t0 = std::time::Instant::now();
+        let mut clamped = FlushBackoff::with_first_retry_secs(0);
+        assert_eq!(clamped.on_failure(t0), 1, "zero initial retry clamps to 1s");
+        assert_eq!(clamped.on_failure(t0), 2);
+        clamped.on_success();
+        assert_eq!(clamped.on_failure(t0), 1);
+
+        let mut custom = FlushBackoff::with_first_retry_secs(15);
+        let waits: Vec<u64> = (0..4).map(|_| custom.on_failure(t0)).collect();
+        assert_eq!(waits, [15, 30, 60, 60]);
+        custom.on_success();
+        assert_eq!(
+            custom.on_failure(t0),
+            15,
+            "success resets backoff to the configured initial retry"
+        );
+
+        let mut wide = FlushBackoff::with_first_retry_secs(90);
+        assert_eq!(wide.on_failure(t0), 90);
+        assert_eq!(wide.on_failure(t0), 90);
+
+        let tx = spawn_ws_event_audit_consumer_with_retry_secs(unreachable_questdb(), 15);
+        assert_eq!(tx.capacity(), WS_EVENT_AUDIT_CHANNEL_CAPACITY);
+        assert_eq!(tx.max_capacity(), WS_EVENT_AUDIT_CHANNEL_CAPACITY);
+        drop(tx);
     }
 
     /// A producer must never be blocked by this channel while it has room.
