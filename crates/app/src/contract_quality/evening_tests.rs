@@ -57,6 +57,59 @@ fn test_may_start_run_never_reaches_the_session_or_the_scheduled_stop() {
 }
 
 #[test]
+fn test_wave56_may_start_run_boundaries_against_quote73_1630_stop() {
+    // Quote 73: active scheduled stop is 16:30 IST (59_400), stop window [16:25, 16:45) = [59_100, 60_300).
+    const { assert!(SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST == 59_400) };
+    const { assert!(SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST == 59_100) };
+    const { assert!(SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST == 60_300) };
+    const { assert!(MARK_FROM_SECS_OF_DAY == 57_720) };
+    const {
+        assert!(
+            MARK_FROM_SECS_OF_DAY + RUN_BUDGET_SECS < SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST
+        );
+    };
+
+    let last_pre_stop_start = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - RUN_BUDGET_SECS - 1;
+    let first_blocked_start = SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - RUN_BUDGET_SECS;
+    assert_eq!(last_pre_stop_start, 58_199); // 16:09:59 IST -> finishes 16:24:59 < 16:25:00
+    assert_eq!(first_blocked_start, 58_200); // 16:10:00 IST -> reaches 16:25:00 (blocked)
+
+    // Session-day launch window before the 16:30 stop: [16:02:00..=16:09:59].
+    assert!(!may_start_run(MARK_FROM_SECS_OF_DAY - 1, true));
+    assert!(may_start_run(MARK_FROM_SECS_OF_DAY, true));
+    assert!(may_start_run(last_pre_stop_start, true));
+    assert!(may_start_run(last_pre_stop_start, false));
+
+    // Blocked across [16:10:00..=16:44:59] on both session and non-session days.
+    for blocked in [
+        first_blocked_start,
+        SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST - 1,
+        SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
+        SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST,
+        SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST - 1,
+    ] {
+        assert!(
+            !may_start_run(blocked, true),
+            "session day must not start at {blocked}s near 16:30 stop"
+        );
+        assert!(
+            !may_start_run(blocked, false),
+            "non-session day must not start at {blocked}s near 16:30 stop"
+        );
+    }
+
+    // Re-opens at 16:45:00 IST (post stop window).
+    assert!(may_start_run(
+        SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
+        true
+    ));
+    assert!(may_start_run(
+        SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
+        false
+    ));
+}
+
+#[test]
 fn test_session_of_a_trading_day_a_muhurat_day_and_a_holiday() {
     let c = calendar();
     let regular = session_of(&c, d(11, 9)).expect("a Monday");

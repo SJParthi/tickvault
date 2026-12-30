@@ -97,6 +97,9 @@ pub(super) fn reset(path: &Path) {
             && ended.stopped_for(status)
             && group_of(file) == key
         {
+            state.uncredited_landed_bytes = state
+                .uncredited_landed_bytes
+                .saturating_add(pending.landed_this_round);
             state.pending_quarantine = None;
         }
     }
@@ -135,7 +138,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::super::tests::{spawn_flip_server, test_spill_view};
-    use super::super::{QUARANTINE_DIR, SpillReplayOutcome, replay_spill_dir};
+    use super::super::{
+        FileAckState, PendingQuarantine, QUARANTINE_DIR, SpillReplayOutcome, replay_spill_dir,
+    };
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -201,6 +206,79 @@ mod tests {
         assert!(!pauses.note_kept(one));
         assert!(pauses.is_paused(one));
         assert!(!pauses.is_paused(quotes));
+    }
+
+    /// Wave 56 P1 accounting fix: when a non-CAS refusal streak resets while a
+    /// file in that group has a deferred quarantine with `landed_this_round > 0`,
+    /// `reset` must carry those already-accepted bytes into
+    /// `uncredited_landed_bytes` before clearing `pending_quarantine`.
+    #[test]
+    fn test_reset_carries_pending_quarantine_landed_bytes_into_uncredited_landed_bytes() {
+        let dir = PathBuf::from(format!("/refusal-unit-carry-{}", std::process::id()));
+        let file = dir.join("ticks-dhan-1.ilp");
+        let other_group = dir.join("depth-dhan-1.ilp");
+
+        assert_eq!(record(&file, 400), (false, 1));
+        assert_eq!(record(&file, 400), (false, 2));
+        assert_eq!(record(&file, 400), (true, 3));
+        assert!(stopped_for(&file, 400));
+
+        {
+            let mut stamps = ack_stamps().lock().expect("ack_stamps lock");
+            stamps.insert(
+                file.clone(),
+                FileAckState {
+                    uncredited_landed_bytes: 500,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 400 },
+                        resume_from: 1024,
+                        accepted_this_round: 1024,
+                        landed_this_round: 768,
+                        file_len_at_start: 2048,
+                    }),
+                    ..FileAckState::default()
+                },
+            );
+            stamps.insert(
+                other_group.clone(),
+                FileAckState {
+                    uncredited_landed_bytes: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 400 },
+                        resume_from: 512,
+                        accepted_this_round: 512,
+                        landed_this_round: 333,
+                        file_len_at_start: 1024,
+                    }),
+                    ..FileAckState::default()
+                },
+            );
+        }
+
+        reset(&file);
+        assert!(!stopped_for(&file, 400));
+
+        let (file_state, other_state) = {
+            let mut stamps = ack_stamps().lock().expect("ack_stamps lock");
+            (stamps.remove(&file), stamps.remove(&other_group))
+        };
+
+        let file_state = file_state.expect("file ack state must remain after reset");
+        assert!(
+            file_state.pending_quarantine.is_none(),
+            "reset must clear pending_quarantine for the stopped group"
+        );
+        assert_eq!(
+            file_state.uncredited_landed_bytes, 1268,
+            "reset must carry pending.landed_this_round (768) into uncredited_landed_bytes (500)"
+        );
+
+        let other_state = other_state.expect("other group ack state must remain after reset");
+        assert!(
+            other_state.pending_quarantine.is_some(),
+            "reset on ticks must leave another group's pending_quarantine untouched"
+        );
+        assert_eq!(other_state.uncredited_landed_bytes, 0);
     }
 
     /// The defect: the streak started at zero every round, so a table-wide

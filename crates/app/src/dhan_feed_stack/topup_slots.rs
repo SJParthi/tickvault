@@ -549,36 +549,124 @@ pub const fn should_skip_nse_depth_after_close(now_ist: u32, is_special_clock: b
 /// `step_seed` mark them `far_expiry` in `TickGapDetector` with strictly zero
 /// hot-path allocations (DHAT `dhat_idle_seed_step` verified: empty reads only
 /// perform one `AtomicBool::load(Acquire)` and never touch `OnceLock`/`ArcSwap`).
+#[cfg(not(test))]
 static FAR_EXPIRY_OPTION_KEYS_NON_EMPTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
 static FAR_EXPIRY_OPTION_KEYS: std::sync::OnceLock<arc_swap::ArcSwap<HashSet<(u64, u8)>>> =
     std::sync::OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static FAR_EXPIRY_OPTION_KEYS_NON_EMPTY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAR_EXPIRY_OPTION_KEYS: arc_swap::ArcSwap<HashSet<(u64, u8)>> =
+        arc_swap::ArcSwap::from_pointee(HashSet::new());
+}
+
 pub(crate) fn set_far_expiry_option_keys(keys: &[SubscribeInstrument]) {
     let non_empty = !keys.is_empty();
-    if non_empty || FAR_EXPIRY_OPTION_KEYS.get().is_some() {
-        let set = keys
+    #[cfg(not(test))]
+    {
+        if non_empty || FAR_EXPIRY_OPTION_KEYS.get().is_some() {
+            let set = keys
+                .iter()
+                .map(|k| (k.security_id, k.segment.binary_code()))
+                .collect();
+            FAR_EXPIRY_OPTION_KEYS
+                .get_or_init(|| arc_swap::ArcSwap::from_pointee(HashSet::new()))
+                .store(Arc::new(set));
+        }
+        FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.store(non_empty, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(test)]
+    {
+        let set: HashSet<(u64, u8)> = keys
             .iter()
             .map(|k| (k.security_id, k.segment.binary_code()))
             .collect();
-        FAR_EXPIRY_OPTION_KEYS
-            .get_or_init(|| arc_swap::ArcSwap::from_pointee(HashSet::new()))
-            .store(Arc::new(set));
+        FAR_EXPIRY_OPTION_KEYS.with(|slot| slot.store(Arc::new(set)));
+        FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.with(|flag| flag.set(non_empty));
     }
-    FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.store(non_empty, std::sync::atomic::Ordering::Release);
 }
 
 #[must_use]
 pub(crate) fn far_expiry_option_keys() -> Option<arc_swap::Guard<Arc<HashSet<(u64, u8)>>>> {
-    if !FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
+    #[cfg(not(test))]
+    {
+        if !FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        FAR_EXPIRY_OPTION_KEYS.get().map(arc_swap::ArcSwapAny::load)
     }
-    FAR_EXPIRY_OPTION_KEYS.get().map(arc_swap::ArcSwapAny::load)
+    #[cfg(test)]
+    {
+        if !FAR_EXPIRY_OPTION_KEYS_NON_EMPTY.with(std::cell::Cell::get) {
+            return None;
+        }
+        Some(FAR_EXPIRY_OPTION_KEYS.with(arc_swap::ArcSwapAny::load))
+    }
 }
 
 #[must_use]
 pub(crate) fn is_far_expiry_option_key(security_id: u64, segment_code: u8) -> bool {
     far_expiry_option_keys().is_some_and(|keys| keys.contains(&(security_id, segment_code)))
+}
+
+/// Lock-free set of subscribed active MCX `FUTCOM` security IDs whose live
+/// `MCX_COMM` ticks feed `SpotPriceStore` for Tier-4 MCX `OPTFUT` ATM ±25
+/// selection and option-chain Greeks. `OPTFUT` option legs are strictly
+/// excluded so option premiums never price a commodity underlying.
+#[cfg(not(test))]
+static MCX_FUTCOM_SPOT_IDS: std::sync::LazyLock<
+    arc_swap::ArcSwap<std::collections::HashSet<u64, ahash::RandomState>>,
+> = std::sync::LazyLock::new(|| {
+    arc_swap::ArcSwap::from_pointee(std::collections::HashSet::with_hasher(
+        ahash::RandomState::default(),
+    ))
+});
+
+#[cfg(test)]
+thread_local! {
+    static MCX_FUTCOM_SPOT_IDS: arc_swap::ArcSwap<
+        std::collections::HashSet<u64, ahash::RandomState>,
+    > = arc_swap::ArcSwap::from_pointee(std::collections::HashSet::with_hasher(
+        ahash::RandomState::default(),
+    ));
+}
+
+/// Publishes the active subscribed MCX `FUTCOM` security IDs into the
+/// lock-free hot-path spot-recording set. Filters out zero IDs. Cold path,
+/// O(ids).
+pub(crate) fn set_mcx_futcom_spot_ids(ids: &[u64]) {
+    let mut set = std::collections::HashSet::with_capacity_and_hasher(
+        ids.len(),
+        ahash::RandomState::default(),
+    );
+    for &id in ids {
+        if id != 0 {
+            set.insert(id);
+        }
+    }
+    #[cfg(not(test))]
+    MCX_FUTCOM_SPOT_IDS.store(Arc::new(set));
+    #[cfg(test)]
+    MCX_FUTCOM_SPOT_IDS.with(|slot| slot.store(Arc::new(set)));
+}
+
+/// True iff `security_id` is a subscribed active MCX `FUTCOM` contract whose
+/// `MCX_COMM` LTP updates `SpotPriceStore`. Lock-free O(1) lookup, zero heap
+/// allocations on the hot tick drain path.
+#[inline]
+pub(super) fn is_mcx_futcom_spot_id(security_id: u64) -> bool {
+    #[cfg(not(test))]
+    {
+        security_id != 0 && MCX_FUTCOM_SPOT_IDS.load().contains(&security_id)
+    }
+    #[cfg(test)]
+    {
+        security_id != 0 && MCX_FUTCOM_SPOT_IDS.with(|slot| slot.load().contains(&security_id))
+    }
 }
 
 /// How long the attach sleeps before its next attempt.

@@ -1709,6 +1709,60 @@ mod tests {
         assert_eq!(d200_sup.held_instruments, 0);
     }
 
+    #[tokio::test]
+    async fn test_wave56_note_held_cleared_clears_registers_and_guards_depth200() {
+        use crate::websocket::held_set_audit::{
+            LIVE_MCX_MASK_TEST_LOCK, LiveMcxSocketGuard, any_live_mcx_contract_socket,
+        };
+        const SLOT: u8 = 23;
+        struct ResetSlot;
+        impl Drop for ResetSlot {
+            fn drop(&mut self) {
+                publish_depth200_held(SLOT, None, 0);
+            }
+        }
+        let _mcx_lock = LIVE_MCX_MASK_TEST_LOCK.lock().await;
+        let _reset = ResetSlot;
+        let mk = |endpoint, pool_index| ConnectionSlot {
+            account: crate::websocket::pool_budget::DhanAccount::Primary,
+            endpoint,
+            pool_index,
+            global_index: SLOT,
+        };
+        let inst = |security_id, segment| SubscribeInstrument {
+            security_id,
+            segment,
+        };
+        let d200 = inst(52_023, ExchangeSegment::NseFno);
+        let mcx = inst(51_023, ExchangeSegment::McxComm);
+        let seeded = Some((52_023, ExchangeSegment::NseFno, 12_345));
+
+        // Non-Depth200 slot: clears MCX mask + held_instruments without touching Depth200.
+        let main_slot = mk(DhanEndpointType::MainFeed, 1);
+        let _mcx_drop = LiveMcxSocketGuard::new(main_slot);
+        let mut main_sup = ConnectionSupervisor::new(main_slot, Instant::now());
+        let mcx_g = SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![mcx]).expect("ok");
+        publish_depth200_held(SLOT, Some(d200), 12_345);
+        note_held_set(&mut main_sup, &mcx_g);
+        assert!(any_live_mcx_contract_socket() && main_sup.held_instruments == 1);
+        assert_eq!(depth200_held(SLOT), seeded);
+        note_held_cleared(&mut main_sup);
+        assert!(!any_live_mcx_contract_socket() && main_sup.held_instruments == 0);
+        assert_eq!(depth200_held(SLOT), seeded);
+
+        // Depth200 slot: clears held_instruments AND depth200_held register.
+        publish_depth200_held(SLOT, None, 0);
+        let mut d200_sup =
+            ConnectionSupervisor::new(mk(DhanEndpointType::Depth200, 0), Instant::now());
+        let d200_g = SubscribeGuard::try_new(DhanEndpointType::Depth200, vec![d200]).expect("ok");
+        note_held_set(&mut d200_sup, &d200_g);
+        assert_eq!(d200_sup.held_instruments, 1);
+        assert!(matches!(depth200_held(SLOT), Some((52_023, ExchangeSegment::NseFno, s)) if s > 0));
+        note_held_cleared(&mut d200_sup);
+        assert_eq!(d200_sup.held_instruments, 0);
+        assert_eq!(depth200_held(SLOT), None);
+    }
+
     #[test]
     fn test_wave50_report_overflow_probe_outcome_all_arms() {
         let cases = [

@@ -36,7 +36,8 @@ use super::report::{
 };
 use super::socket_log::{SOCKET_LOG_DIR, read_socket_log};
 use crate::shutdown_class::{
-    SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST, SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
+    SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST, SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST,
+    SCHEDULED_STOP_WINDOW_LEAD_SECS, SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST,
 };
 use crate::trade_safety::ist_day_of_ist_nanos;
 
@@ -74,10 +75,15 @@ const QUERY_TIMEOUT_SECS: u64 = 60;
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
+// Quote 73 (2026-12-30): pin against the active scheduled daily stop
+// (`SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST = 16:30 IST = 59_400`, lead 300 s ->
+// stop window opens at `16:25 IST = 59_100`). `MARK_FROM_SECS_OF_DAY` stays
+// pinned at `16:02 IST` (`57_720`), so a full `RUN_BUDGET_SECS` (900 s) run
+// started at `16:02` finishes by `16:17` (`58_620 < 59_100`), leaving an
+// 8-minute launch window (`[16:02:00..=16:09:59]`) strictly clear of `16:25`.
 const _: () = assert!(
     MARK_FROM_SECS_OF_DAY + RUN_BUDGET_SECS
-        < tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
-            - crate::shutdown_class::SCHEDULED_STOP_WINDOW_LEAD_SECS,
+        < SCHEDULED_DAILY_STOP_SECS_OF_DAY_IST - SCHEDULED_STOP_WINDOW_LEAD_SECS,
     "one run fits before the scheduled stop"
 );
 
