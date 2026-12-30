@@ -471,16 +471,12 @@ jobs:
         id: rec
         run: |
           set -euo pipefail
-          read -r CUR_TYPE STATE AZ <<<"$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-            --query 'Reservations[0].Instances[0].[InstanceType,State.Name,Placement.AvailabilityZone]' --output text)"
-          ROOT_DEV=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-            --query 'Reservations[0].Instances[0].RootDeviceName' --output text)
-          VOL_ID=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-            --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='${ROOT_DEV}'].Ebs.VolumeId | [0]" --output text)
+          read -r CUR_TYPE STATE AZ LAUNCH <<<"$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].[InstanceType,State.Name,Placement.AvailabilityZone,LaunchTime]' --output text)"
+          ROOT_DEV=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].RootDeviceName' --output text)
+          VOL_ID=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='${ROOT_DEV}'].Ebs.VolumeId | [0]" --output text)
           VOL_SIZE=$(aws ec2 describe-volumes --region "$REGION" --volume-ids "$VOL_ID" --query 'Volumes[0].Size' --output text)
-          EIP=$(aws ec2 describe-addresses --region "$REGION" --filters "Name=instance-id,Values=$IID" \
-            --query 'Addresses[0].PublicIp' --output text)
-          echo "type=$CUR_TYPE state=$STATE az=$AZ root=$ROOT_DEV vol=$VOL_ID size=${VOL_SIZE}GB eip=$EIP"
+          EIP=$(aws ec2 describe-addresses --region "$REGION" --filters "Name=instance-id,Values=$IID" --query 'Addresses[0].PublicIp' --output text)
+          echo "type=$CUR_TYPE state=$STATE az=$AZ launch=$LAUNCH root=$ROOT_DEV vol=$VOL_ID size=${VOL_SIZE}GB eip=$EIP"
           if [ "$CUR_TYPE" = "$FROM_TYPE" ]; then MODE=full
           elif [ "$CUR_TYPE" = "$TO_TYPE" ]; then MODE=retune_only; echo "box is ALREADY $TO_TYPE — continuing in RETUNE-ONLY mode (start + QDB retune + verify; no snapshot/stop/modify)"
           else echo "::error::expected $FROM_TYPE or $TO_TYPE, found $CUR_TYPE — refusing (unknown state; investigate manually)"; exit 1; fi
@@ -490,7 +486,7 @@ jobs:
             running|stopped) echo "initial power state: $STATE (both tolerated)";;
             *) echo "::error::instance is mid-transition ($STATE) — re-dispatch once it settles"; exit 1;;
           esac
-          { echo "vol_id=$VOL_ID"; echo "az=$AZ"; echo "vol_size=$VOL_SIZE"; echo "initial_state=$STATE"; echo "mode=$MODE"; } >> "$GITHUB_OUTPUT"
+          { echo "vol_id=$VOL_ID"; echo "az=$AZ"; echo "vol_size=$VOL_SIZE"; echo "initial_state=$STATE"; echo "launch_time=$LAUNCH"; echo "mode=$MODE"; } >> "$GITHUB_OUTPUT"
 
       # ── STEP 3: stop FIRST (clear stop-protection — aws-upgrade-instance.sh
       # pattern); full mode only. Review round 6: the stop now PRECEDES the
@@ -504,12 +500,8 @@ jobs:
         if: steps.rec.outputs.mode == 'full'
         run: |
           set -euo pipefail
-          CUR=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-            --query 'Reservations[0].Instances[0].State.Name' --output text)
-          if [ "$CUR" = "stopped" ]; then
-            echo "already stopped — snapshot proceeds immediately on the clean stopped volume"
-            exit 0
-          fi
+          CUR=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" --query 'Reservations[0].Instances[0].State.Name' --output text)
+          if [ "$CUR" = "stopped" ]; then echo "already stopped — snapshot proceeds immediately on the clean stopped volume"; exit 0; fi
           aws ec2 modify-instance-attribute --region "$REGION" --instance-id "$IID" --no-disable-api-stop
           aws ec2 stop-instances --region "$REGION" --instance-ids "$IID" >/dev/null
           aws ec2 wait instance-stopped --region "$REGION" --instance-ids "$IID"
@@ -519,26 +511,35 @@ jobs:
       # ⚠ NO auto-delete exists: the snapshot costs ~$2.5/mo on 50 GB until the
       # operator deletes it manually after the rollback window (tagged
       # tv-delete-after=<creation+7d> as the reminder).
+      # Wave 57: when the box was ALREADY stopped at start, reuse any recent
+      # (<=6h AND strictly after LaunchTime) completed or pending
+      # tv-prod-pre-downsize-rollback snapshot of the exact same root volume
+      # instead of stacking duplicate snapshots on retry.
       - name: Snapshot stopped root volume + wait completed + tag
         id: snap
         if: steps.rec.outputs.mode == 'full'
         run: |
           set -euo pipefail
-          DELETE_AFTER=$(date -u -d "+7 days" +%F)
-          SNAP_ID=$(aws ec2 create-snapshot --region "$REGION" \
-            --volume-id "${{ steps.rec.outputs.vol_id }}" \
-            --description "tickvault pre-downsize rollback $(date -u +%F) run=${{ github.run_id }}" \
-            --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=tv-prod-pre-downsize-rollback},{Key=tv-rollback,Value=keep-1-week},{Key=tv-delete-after,Value=$DELETE_AFTER},{Key=tv-run,Value=${{ github.run_id }}}]" \
-            --query SnapshotId --output text)
+          VOL="${{ steps.rec.outputs.vol_id }}"; LAUNCH="${{ steps.rec.outputs.launch_time }}"
+          DELETE_AFTER=$(date -u -d "+7 days" +%F); SINCE=$(date -u -d "6 hours ago" +%FT%TZ); SNAP_ID=""
+          if [ -n "$LAUNCH" ] && [ "$LAUNCH" != "None" ] && [ "$LAUNCH" \> "$SINCE" ]; then SINCE="$LAUNCH"; fi
+          if [ "${{ steps.rec.outputs.initial_state }}" = "stopped" ]; then
+            for st in completed pending; do
+              CAND=$(aws ec2 describe-snapshots --region "$REGION" --owner-ids self --filters "Name=volume-id,Values=$VOL" "Name=tag:Name,Values=tv-prod-pre-downsize-rollback" "Name=status,Values=$st" --query "reverse(sort_by(Snapshots[?StartTime>='$SINCE'], &StartTime))[0].SnapshotId" --output text)
+              if [ -n "$CAND" ] && [ "$CAND" != "None" ]; then SNAP_ID="$CAND"; echo "reusing recent $st rollback snapshot: $SNAP_ID (since $SINCE)"; break; fi
+            done
+          fi
+          [ -n "$SNAP_ID" ] || SNAP_ID=$(aws ec2 create-snapshot --region "$REGION" --volume-id "$VOL" --description "tickvault pre-downsize rollback $(date -u +%F) run=${{ github.run_id }}" --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=tv-prod-pre-downsize-rollback},{Key=tv-rollback,Value=keep-1-week},{Key=tv-delete-after,Value=$DELETE_AFTER},{Key=tv-run,Value=${{ github.run_id }}}]" --query SnapshotId --output text)
           # Record the id IMMEDIATELY (before the wait) so a wait-timeout still
           # leaves the snapshot id in the run outputs + failure Telegram.
           echo "snap_id=$SNAP_ID" >> "$GITHUB_OUTPUT"
           echo "snapshot: $SNAP_ID (delete-after $DELETE_AFTER, manual) — waiting for completed (can take many minutes on ${{ steps.rec.outputs.vol_size }} GB)"
-          # aws ec2 wait snapshot-completed budget = 40 polls x 15s = 10 min; loop it up to 6x (~60 min).
-          for i in 1 2 3 4 5 6; do
+          # aws ec2 wait snapshot-completed budget = 40 polls x 15s = 10 min; loop up to 8x (~80 min).
+          for i in 1 2 3 4 5 6 7 8; do
             if aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"; then echo done; break; fi
-            [ "$i" = 6 ] && { echo "::error::snapshot not completed within ~60 min — aborting BEFORE the type change (the box is stopped — benign/reversible; step 9b reports/restores the power state; the type is unchanged)"; exit 1; }
-            echo "…still snapshotting (round $i)"
+            PROG=$(aws ec2 describe-snapshots --region "$REGION" --snapshot-ids "$SNAP_ID" --query 'Snapshots[0].[State,Progress]' --output text 2>/dev/null || echo unknown)
+            [ "$i" = 8 ] && { echo "::error::snapshot $SNAP_ID not completed within ~80 min (status=$PROG) — aborting BEFORE the type change (the box is stopped — benign/reversible; step 9b reports/restores the power state; the type is unchanged)"; exit 1; }
+            echo "…still snapshotting $SNAP_ID (round $i/8, status=$PROG)"
           done
 
       - name: Telegram — snapshot done
