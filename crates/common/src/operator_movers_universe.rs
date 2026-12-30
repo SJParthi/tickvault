@@ -434,9 +434,13 @@ impl MoversUniverse {
 pub fn expected_trading_date_ist(epoch: i64, market_open: bool) -> Option<String> {
     let pre_rollover = epoch
         .checked_add(UNIVERSE_IST_OFFSET_SECS)
-        .is_some_and(|local| local.rem_euclid(SECONDS_PER_DAY) < UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST);
+        .is_some_and(|local| {
+            local.rem_euclid(SECONDS_PER_DAY) < UNIVERSE_ARCHIVE_ROLLOVER_SECS_IST
+        });
     if !market_open && pre_rollover {
-        epoch.checked_sub(SECONDS_PER_DAY).and_then(ist_date_of_epoch)
+        epoch
+            .checked_sub(SECONDS_PER_DAY)
+            .and_then(ist_date_of_epoch)
     } else {
         ist_date_of_epoch(epoch)
     }
