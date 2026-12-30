@@ -288,25 +288,26 @@ async fn wait_ready(
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(READY_WAIT_SECS);
     if today {
-        let readiness = if wait_for_mcx_seal {
-            crate::dhan_live_crossverify_boot::live_side_readiness_with_clock_for_pass(
-                exec_url,
-                date,
-                day_start_ist_nanos(date),
-                deadline,
-                &|| chrono::Utc::now().timestamp(),
-                true,
-            )
-            .await
-        } else {
-            crate::dhan_live_crossverify_boot::live_side_readiness(
-                exec_url,
-                date,
-                day_start_ist_nanos(date),
-                deadline,
-            )
-            .await
-        };
+        let readiness =
+            if wait_for_mcx_seal && tickvault_common::market_hours::mcx_subscription_enabled() {
+                crate::dhan_live_crossverify_boot::live_side_readiness_with_clock_for_pass(
+                    exec_url,
+                    date,
+                    day_start_ist_nanos(date),
+                    deadline,
+                    &|| chrono::Utc::now().timestamp(),
+                    true,
+                )
+                .await
+            } else {
+                crate::dhan_live_crossverify_boot::live_side_readiness(
+                    exec_url,
+                    date,
+                    day_start_ist_nanos(date),
+                    deadline,
+                )
+                .await
+            };
         if let Some(reason) = crate::expiry_scope_check::readiness_reason(readiness) {
             return Err(reason.to_owned());
         }

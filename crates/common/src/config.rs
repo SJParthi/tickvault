@@ -1895,6 +1895,85 @@ pub struct DhanUniverseConfig {
     /// reported by name and used as it came. It only ever adds names.
     #[serde(default)]
     pub short_spot_list_uses_last_good: bool,
+
+    /// Subscribe NSE cash equities (`NSE_EQ`) on the live MainFeed.
+    /// Default `true` (legacy Wave 52 behaviour); set `false` in production
+    /// per Quote 73 (2026-12-30) to pause cash equities while retaining zero-deletion rollback.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_nse_equities: bool,
+
+    /// Subscribe non-NIFTY/BANKNIFTY index futures (`FINNIFTY`, `MIDCPNIFTY`,
+    /// `NIFTYNXT50`, `SENSEX`). Default `true`; set `false` per Quote 73.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_other_index_futures: bool,
+
+    /// Subscribe NSE F&O stock futures. Default `true`; set `false` per Quote 73.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_stock_futures: bool,
+
+    /// Subscribe NSE F&O stock options. Default `true`; set `false` per Quote 73.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_stock_options: bool,
+
+    /// Subscribe BSE SENSEX options (`BSE_FNO`). Default `true`; set `false` per Quote 73.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_sensex_options: bool,
+
+    /// Subscribe MCX commodity futures and options (`MCX_COMM`) and keep Choice B
+    /// evening hours (`15:45..23:30/23:55 IST`) active. Default `true`; set `false` per Quote 73.
+    #[serde(default = "default_dhan_universe_subscribe_true")]
+    pub subscribe_mcx: bool,
+
+    /// Subscribe ALL available expiries of NIFTY and BANKNIFTY index options
+    /// instead of current expiry only. Default `false`; set `true` per Quote 73.
+    #[serde(default)]
+    pub index_options_all_expiries: bool,
+}
+
+/// Subscription cohort selection policy derived from `[dhan_universe]` pause
+/// flags (Quote 73, 2026-12-30).
+///
+/// Defaults preserve the legacy Wave 52 full-universe behaviour
+/// (`subscribe_* = true`, `index_options_all_expiries = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniverseSelectionPolicy {
+    pub subscribe_nse_equities: bool,
+    pub subscribe_other_index_futures: bool,
+    pub subscribe_stock_futures: bool,
+    pub subscribe_stock_options: bool,
+    pub subscribe_sensex_options: bool,
+    pub subscribe_mcx: bool,
+    pub index_options_all_expiries: bool,
+}
+
+impl Default for UniverseSelectionPolicy {
+    fn default() -> Self {
+        Self {
+            subscribe_nse_equities: true,
+            subscribe_other_index_futures: true,
+            subscribe_stock_futures: true,
+            subscribe_stock_options: true,
+            subscribe_sensex_options: true,
+            subscribe_mcx: true,
+            index_options_all_expiries: false,
+        }
+    }
+}
+
+impl UniverseSelectionPolicy {
+    /// Returns `true` iff every field equals the legacy Wave 52 default
+    /// (all `subscribe_* == true` and `index_options_all_expiries == false`).
+    /// Pure, O(1), zero allocation.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.subscribe_nse_equities
+            && self.subscribe_other_index_futures
+            && self.subscribe_stock_futures
+            && self.subscribe_stock_options
+            && self.subscribe_sensex_options
+            && self.subscribe_mcx
+            && !self.index_options_all_expiries
+    }
 }
 
 /// Default and starting value of `depth200_silent_swap_resubscribe_secs`.
@@ -2005,6 +2084,10 @@ const fn default_dhan_universe_backoff_cap_secs() -> u64 {
     300
 }
 
+const fn default_dhan_universe_subscribe_true() -> bool {
+    true
+}
+
 impl Default for DhanUniverseConfig {
     fn default() -> Self {
         Self {
@@ -2021,6 +2104,13 @@ impl Default for DhanUniverseConfig {
             subscribe_reconcile_auto_resubscribe: false,
             cas_feed_enabled: false,
             short_spot_list_uses_last_good: false,
+            subscribe_nse_equities: true,
+            subscribe_other_index_futures: true,
+            subscribe_stock_futures: true,
+            subscribe_stock_options: true,
+            subscribe_sensex_options: true,
+            subscribe_mcx: true,
+            index_options_all_expiries: false,
         }
     }
 }
@@ -7373,5 +7463,112 @@ mod tests {
             after.contains(&"sandbox_only_until_configured"),
             "cutoff < today_ist must expire: {after:?}"
         );
+    }
+
+    #[test]
+    fn test_universe_selection_policy_is_default() {
+        let base = UniverseSelectionPolicy::default();
+        assert!(base.is_default());
+        assert!(base.subscribe_nse_equities);
+        assert!(base.subscribe_other_index_futures);
+        assert!(base.subscribe_stock_futures);
+        assert!(base.subscribe_stock_options);
+        assert!(base.subscribe_sensex_options);
+        assert!(base.subscribe_mcx);
+        assert!(!base.index_options_all_expiries);
+
+        // Flipping any single field away from default must make is_default() return false.
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_nse_equities: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_other_index_futures: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_stock_futures: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_stock_options: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_sensex_options: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                subscribe_mcx: false,
+                ..base
+            }
+            .is_default()
+        );
+        assert!(
+            !UniverseSelectionPolicy {
+                index_options_all_expiries: true,
+                ..base
+            }
+            .is_default()
+        );
+    }
+
+    #[test]
+    fn test_dhan_universe_config_quote73_defaults_and_serde() {
+        let def = DhanUniverseConfig::default();
+        assert!(def.subscribe_nse_equities);
+        assert!(def.subscribe_other_index_futures);
+        assert!(def.subscribe_stock_futures);
+        assert!(def.subscribe_stock_options);
+        assert!(def.subscribe_sensex_options);
+        assert!(def.subscribe_mcx);
+        assert!(!def.index_options_all_expiries);
+
+        // Empty TOML table preserves legacy Wave 52 defaults.
+        let empty: DhanUniverseConfig = toml::from_str("").expect("empty dhan_universe parses");
+        assert!(empty.subscribe_nse_equities);
+        assert!(empty.subscribe_other_index_futures);
+        assert!(empty.subscribe_stock_futures);
+        assert!(empty.subscribe_stock_options);
+        assert!(empty.subscribe_sensex_options);
+        assert!(empty.subscribe_mcx);
+        assert!(!empty.index_options_all_expiries);
+
+        // Explicit Quote 73 pause/expiry overrides deserialize cleanly.
+        let paused: DhanUniverseConfig = toml::from_str(
+            r#"
+            subscribe_nse_equities = false
+            subscribe_other_index_futures = false
+            subscribe_stock_futures = false
+            subscribe_stock_options = false
+            subscribe_sensex_options = false
+            subscribe_mcx = false
+            index_options_all_expiries = true
+            "#,
+        )
+        .expect("quote73 dhan_universe parses");
+        assert!(!paused.subscribe_nse_equities);
+        assert!(!paused.subscribe_other_index_futures);
+        assert!(!paused.subscribe_stock_futures);
+        assert!(!paused.subscribe_stock_options);
+        assert!(!paused.subscribe_sensex_options);
+        assert!(!paused.subscribe_mcx);
+        assert!(paused.index_options_all_expiries);
     }
 }

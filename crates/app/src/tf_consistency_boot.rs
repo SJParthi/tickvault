@@ -372,7 +372,8 @@ pub fn decide_mcx_tf_verify_plan(
 ) -> Vec<McxTfVerifyStep> {
     use chrono::Datelike;
     let is_regular_mcx_day = |d: NaiveDate| {
-        calendar.is_trading_day(d)
+        tickvault_common::market_hours::mcx_subscription_enabled()
+            && calendar.is_trading_day(d)
             && !calendar.is_muhurat_trading_day(d)
             && !matches!(d.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun)
     };
@@ -640,7 +641,8 @@ pub fn exclude_mcx_from_pass(
     now_ist_date: NaiveDate,
     now_ist_secs: u32,
 ) -> bool {
-    now_ist_date == pass_date
+    tickvault_common::market_hours::mcx_subscription_enabled()
+        && now_ist_date == pass_date
         && now_ist_secs
             < tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(pass_date)
 }

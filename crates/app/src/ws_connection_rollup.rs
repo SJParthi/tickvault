@@ -411,7 +411,7 @@ pub fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64
         .ok()
         .and_then(chrono::NaiveDate::from_epoch_days)
         .is_some_and(tickvault_common::market_hours::is_weekend_date);
-    let close_secs = if is_weekend {
+    let close_secs = if !tickvault_common::market_hours::mcx_subscription_enabled() || is_weekend {
         regular_close_secs
     } else {
         i64::from(tickvault_common::session_window::mcx_close_secs_for_ist_day(ist_day))

@@ -207,6 +207,18 @@ pub fn dhan_intraday_instrument_for(segment: ExchangeSegment) -> Option<&'static
     }
 }
 
+fn crossverify_instrument_for(i: &SubscribeInstrument) -> Option<(&'static str, i64)> {
+    if i.segment == ExchangeSegment::IdxI
+        && i.security_id == tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID
+    {
+        return None;
+    }
+    Some((
+        dhan_intraday_instrument_for(i.segment)?,
+        i64::try_from(i.security_id).ok()?,
+    ))
+}
+
 /// Builds the target list from the subscribed main-feed set, so the check can
 /// never verify a different universe than the lane captured. Returns the
 /// targets and the count that cannot be targeted.
@@ -217,10 +229,7 @@ pub fn crossverify_targets_with_skipped(
     let mut targets = Vec::with_capacity(main_feed.len());
     let mut skipped = 0_usize;
     for i in main_feed {
-        let (Some(instrument), Ok(security_id)) = (
-            dhan_intraday_instrument_for(i.segment),
-            i64::try_from(i.security_id),
-        ) else {
+        let Some((instrument, security_id)) = crossverify_instrument_for(i) else {
             skipped = skipped.saturating_add(1);
             continue;
         };
@@ -271,10 +280,7 @@ pub fn targets_from_day_record(
     let mut planned = 0_i64;
     let mut covered = 0_i64;
     for (instrument, first_secs) in recorded {
-        let (Some(label), Ok(security_id)) = (
-            dhan_intraday_instrument_for(instrument.segment),
-            i64::try_from(instrument.security_id),
-        ) else {
+        let Some((label, security_id)) = crossverify_instrument_for(&instrument) else {
             skipped = skipped.saturating_add(1);
             continue;
         };
@@ -375,6 +381,29 @@ pub const fn run_is_complete(
         && !live_truncated
         && rest_failures.saturating_mul(100)
             <= targets.saturating_mul(MAX_MARKER_REST_FAILURE_PERCENT)
+}
+
+fn effective_completeness_counts(
+    report: &RunReport,
+    targets: &[XverifyTarget],
+    nse_equities_enabled: bool,
+) -> (usize, usize) {
+    let raw_failures = report.rest_failures.saturating_add(report.rest_short_tapes);
+    if nse_equities_enabled
+        || report.comparison.is_vacuous()
+        || !targets.iter().all(|t| t.segment == "IDX_I")
+    {
+        return (raw_failures, targets.len());
+    }
+    let eod_empty = report
+        .rest_no_candles_without_live
+        .min(report.rest_failures)
+        .min(targets.len());
+    let effective_targets = targets.len().saturating_sub(eod_empty);
+    if effective_targets == 0 {
+        return (raw_failures, targets.len());
+    }
+    (raw_failures.saturating_sub(eod_empty), effective_targets)
 }
 
 /// Whether the divergence page fires: more than half of the compared price
@@ -3207,13 +3236,18 @@ async fn run_once_with<E: RunOnceEnv>(
                 "Dhan 1-minute cross-verification finished"
             );
             env.ensure_tables(deadline).await;
+            let (effective_failures, effective_targets) = effective_completeness_counts(
+                &report,
+                targets,
+                tickvault_common::market_hours::nse_equities_subscription_enabled(),
+            );
             let complete = run_is_complete(
                 report.budget_elapsed,
                 report.live_truncated,
                 // 2026-12-24: an answer that stops part-way through the day
                 // leaves the instrument as unchecked as no answer.
-                report.rest_failures.saturating_add(report.rest_short_tapes),
-                targets.len(),
+                effective_failures,
+                effective_targets,
             );
             // §12.15.9 review: one wall-clock reading per attempt, written on
             // its daily row and every cell, so a reader can order the writes.
@@ -5073,6 +5107,7 @@ mod tests {
             rest_failures: 0,
             rest_short_tapes: 0,
             rest_failure_breakdown: Default::default(),
+            rest_no_candles_without_live: 0,
             degraded: false,
             malformed_rows: 0,
             rest_rows_skipped: 0,
@@ -5106,6 +5141,7 @@ mod tests {
             rest_failures: 0,
             rest_short_tapes: 0,
             rest_failure_breakdown: Default::default(),
+            rest_no_candles_without_live: 0,
             degraded: false,
             malformed_rows: 0,
             rest_rows_skipped: 0,
@@ -9501,6 +9537,7 @@ mod tests {
             rest_failures: 0,
             rest_short_tapes: 0,
             rest_failure_breakdown: Default::default(),
+            rest_no_candles_without_live: 0,
             degraded: false,
             malformed_rows: 0,
             rest_rows_skipped: 0,
@@ -9509,6 +9546,24 @@ mod tests {
             live_truncated: false,
             rest_tape: Vec::new(),
         }
+    }
+
+    #[test]
+    fn test_effective_completeness_counts_no_cross_subtraction_and_fail_closed() {
+        let f = effective_completeness_counts;
+        let t = vec![
+            XverifyTarget {
+                security_id: 1,
+                segment: "IDX_I".into(),
+                instrument: "I".into()
+            };
+            10
+        ];
+        let mut r = clean_report(DhanLiveXverifyOutcome::Partial, 100, 0);
+        (r.rest_failures, r.rest_no_candles_without_live) = (4, 1);
+        assert_eq!((f(&r, &t, false), f(&r, &t, true)), ((3, 9), (4, 10)));
+        (r.rest_failures, r.rest_no_candles_without_live) = (10, 10);
+        assert_eq!(f(&r, &t, false), (10, 10));
     }
 
     fn full_coverage() -> XverifyCoverage {

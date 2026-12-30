@@ -531,7 +531,7 @@ pub fn replay_quiesce_wait_on(
         return Some(WRITER_QUIESCE_WAIT);
     }
     let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
-    let regular_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    let regular_end = tickvault_common::market_hours::effective_session_persist_end_secs_ist(date);
     let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..regular_end).contains(&secs);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
@@ -570,7 +570,8 @@ fn replay_quiesce_wait_for_installed_date(
     secs: u32,
     gate_weekend_without_calendar: bool,
 ) -> Option<Duration> {
-    let regular_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(today_ist);
+    let regular_end =
+        tickvault_common::market_hours::effective_session_persist_end_secs_ist(today_ist);
     let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..regular_end).contains(&secs);
     let in_default_muhurat = (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
         ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
@@ -630,8 +631,8 @@ pub fn replay_quiesce_wait_at_unix(utc_secs: i64) -> Option<Duration> {
     let secs = u32::try_from(ist_secs.rem_euclid(day_secs)).unwrap_or(0);
     let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
     else {
-        let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-            + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+        let fallback_end =
+            tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
         let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..fallback_end).contains(&secs);
         return (!in_regular).then_some(WRITER_QUIESCE_WAIT);
     };
@@ -651,8 +652,7 @@ pub fn replay_quiesce_wait(now_secs_of_day_ist: u64) -> Option<Duration> {
         return Some(WRITER_QUIESCE_WAIT);
     }
     let secs = u32::try_from(now_secs_of_day_ist).unwrap_or(0);
-    let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+    let fallback_end = tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
     let in_regular = (TICK_PERSIST_START_SECS_OF_DAY_IST..fallback_end).contains(&secs);
     let Some(ist_secs) = chrono::Utc::now()
         .timestamp()

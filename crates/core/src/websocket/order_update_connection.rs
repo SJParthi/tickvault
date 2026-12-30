@@ -1416,8 +1416,9 @@ fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
 
 /// Pure function: returns `true` if `now_utc` falls inside an active NSE or
 /// MCX Choice B trading session (regular weekday `09:00..23:30` IST summer /
-/// `09:00..23:55` IST winter, weekend `FullDay` capped at `15:45` IST, or
-/// configured Muhurat/special session).
+/// `09:00..23:55` IST winter when MCX subscriptions are enabled, or
+/// `09:00..15:45` IST when MCX subscriptions are disabled; weekend `FullDay`
+/// capped at `15:45` IST; or configured Muhurat/special session).
 fn is_within_market_hours_at(calendar: &TradingCalendar, now_utc: chrono::DateTime<Utc>) -> bool {
     tickvault_common::market_hours::is_trading_or_mcx_session_with_calendar(
         Some(calendar),

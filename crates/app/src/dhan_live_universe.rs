@@ -1132,8 +1132,13 @@ pub fn read_todays_live_universe(
     source: &TodaysUniverseSource,
     date_ist: &str,
 ) -> Option<(LiveUniverseSelection, &'static str)> {
-    let (master, bse_ids) =
+    let (mut master, bse_ids) =
         todays_master_with_bse(&source.cfg, date_ist, read_master_artifact_with_bse)?;
+    if !source.cfg.subscribe_nse_equities {
+        master.entries.retain(|entry| {
+            ExchangeSegment::from_byte(entry.exchange_segment_code) == Some(ExchangeSegment::IdxI)
+        });
+    }
     let mut selection = select_live_universe(
         &source.index_universe,
         Some(&master.entries),
@@ -1539,7 +1544,7 @@ pub fn resolve_live_universe(
 
     // Which day's list the session actually runs on. Today's in every normal
     // boot; an earlier day's when today's cannot be read (audit D3, below).
-    let (master, bse_ids, artifact_date, spot_universe_label) = match master {
+    let (mut master, bse_ids, artifact_date, spot_universe_label) = match master {
         Some(m) => (
             m.entries,
             m.bse_index_ids,
@@ -1699,6 +1704,12 @@ pub fn resolve_live_universe(
             }
         }
     };
+
+    if !cfg.subscribe_nse_equities {
+        master.retain(|entry| {
+            ExchangeSegment::from_byte(entry.exchange_segment_code) == Some(ExchangeSegment::IdxI)
+        });
+    }
 
     let mut selection = select_live_universe(&index_universe, Some(&master), capacity);
     merge_bse_index_ids(&mut selection.bse_index_ids, &bse_ids);

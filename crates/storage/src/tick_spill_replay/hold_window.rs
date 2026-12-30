@@ -50,7 +50,7 @@ pub const TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES: u64 =
 /// with live NSE/BSE daytime or MCX Choice B evening capture. Pure, O(1).
 #[must_use]
 pub fn trading_day_replay_hold_end_secs_ist(date: chrono::NaiveDate) -> u32 {
-    tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date)
+    tickvault_common::market_hours::effective_session_persist_end_secs_ist(date)
 }
 
 #[inline]
@@ -190,8 +190,8 @@ pub fn depth_replay_held_at_unix(utc_secs: i64) -> bool {
     let secs_of_day_ist = u32::try_from(ist_secs.rem_euclid(day_secs)).unwrap_or(0);
     let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
     else {
-        let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-            + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+        let fallback_end =
+            tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
         return (DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST..fallback_end).contains(&secs_of_day_ist);
     };
     let ist_day = u32::try_from(ist_secs.div_euclid(day_secs)).ok();
@@ -219,8 +219,7 @@ pub fn depth_replay_held_at_unix(utc_secs: i64) -> bool {
 /// only the depth directory is. O(1).
 #[must_use]
 pub fn depth_replay_held_at(secs_of_day_ist: u32) -> bool {
-    let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+    let fallback_end = tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
     let in_fallback =
         (DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST..fallback_end).contains(&secs_of_day_ist);
     let Some(ist_secs) = chrono::Utc::now()
@@ -357,8 +356,8 @@ pub(super) fn tick_replay_window_at_unix(utc_secs: i64) -> bool {
     let secs_of_day_ist = u32::try_from(ist_secs.rem_euclid(day_secs)).unwrap_or(0);
     let Some(today_ist) = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive())
     else {
-        let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-            + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+        let fallback_end =
+            tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
         return (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..fallback_end).contains(&secs_of_day_ist);
     };
     let ist_day = u32::try_from(ist_secs.div_euclid(day_secs)).ok();
@@ -371,8 +370,7 @@ pub(super) fn tick_replay_window_at_unix(utc_secs: i64) -> bool {
 /// IST on weekdays in uncovered years, or when no calendar is installed). O(1).
 #[must_use]
 pub fn tick_replay_window_at(secs_of_day_ist: u32) -> bool {
-    let fallback_end = tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
-        + tickvault_common::constants::MCX_ARRIVAL_GRACE_SECS;
+    let fallback_end = tickvault_common::market_hours::effective_fallback_persist_end_secs_ist();
     let in_fallback =
         (TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST..fallback_end).contains(&secs_of_day_ist);
     let Some(ist_secs) = chrono::Utc::now()

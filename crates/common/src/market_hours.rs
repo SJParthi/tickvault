@@ -70,6 +70,117 @@ pub(crate) fn installed_session_calendar() -> Option<&'static TradingCalendar> {
     SESSION_CALENDAR.get().map(Arc::as_ref)
 }
 
+/// Process-wide switch controlling whether MCX Choice B evening sessions
+/// (`15:45..23:30/23:55 IST`) are active. Default `true` (legacy Wave 52
+/// behaviour); boot wires this from `[dhan_universe].subscribe_mcx`.
+static MCX_SUBSCRIPTION_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Process-wide switch controlling whether NSE cash equities (`NSE_EQ`) are
+/// subscribed on the live MainFeed. Default `true` (legacy Wave 52 behaviour);
+/// boot wires this from `[dhan_universe].subscribe_nse_equities`.
+static NSE_EQUITIES_SUBSCRIPTION_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MCX_SUBSCRIPTION_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static TEST_NSE_EQUITIES_SUBSCRIPTION_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_mcx_subscription_override(override_val: Option<bool>) {
+    TEST_MCX_SUBSCRIPTION_OVERRIDE.with(|flag| flag.set(override_val));
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_nse_equities_subscription_override(override_val: Option<bool>) {
+    TEST_NSE_EQUITIES_SUBSCRIPTION_OVERRIDE.with(|flag| flag.set(override_val));
+}
+
+/// Sets whether MCX Choice B evening sessions are active for this process
+/// (wired once at boot from `[dhan_universe].subscribe_mcx`). O(1), wait-free.
+#[inline]
+pub fn set_mcx_subscription_enabled(enabled: bool) {
+    MCX_SUBSCRIPTION_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `true` when MCX Choice B evening sessions are enabled for this
+/// process (default `true`). O(1), wait-free.
+#[inline]
+#[must_use]
+pub fn mcx_subscription_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_MCX_SUBSCRIPTION_OVERRIDE.with(Cell::get) {
+        return override_val;
+    }
+    MCX_SUBSCRIPTION_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets whether NSE cash equities (`NSE_EQ`) are subscribed on the live
+/// MainFeed for this process (wired once at boot from
+/// `[dhan_universe].subscribe_nse_equities`). O(1), wait-free.
+#[inline]
+pub fn set_nse_equities_subscription_enabled(enabled: bool) {
+    NSE_EQUITIES_SUBSCRIPTION_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns `true` when NSE cash equities (`NSE_EQ`) are subscribed on the
+/// live MainFeed for this process (default `true`). O(1), wait-free.
+#[inline]
+#[must_use]
+pub fn nse_equities_subscription_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_NSE_EQUITIES_SUBSCRIPTION_OVERRIDE.with(Cell::get) {
+        return override_val;
+    }
+    NSE_EQUITIES_SUBSCRIPTION_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Effective end of the daily capture persistence window in IST seconds of day
+/// (exclusive): `mcx_persist_end_secs_of_day_ist(date)` (`23:34`/`23:59 IST`)
+/// when [`mcx_subscription_enabled`] is `true`, otherwise
+/// [`TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`). O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn effective_session_persist_end_secs_ist(date: chrono::NaiveDate) -> u32 {
+    if mcx_subscription_enabled() {
+        crate::session_window::mcx_persist_end_secs_of_day_ist(date)
+    } else {
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    }
+}
+
+/// Effective end of live market trading in IST seconds of day (exclusive):
+/// `mcx_close_secs_of_day_ist(date)` (`23:30`/`23:55 IST`) when
+/// [`mcx_subscription_enabled`] is `true`, otherwise
+/// [`TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`). O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn effective_session_close_secs_ist(date: chrono::NaiveDate) -> u32 {
+    if mcx_subscription_enabled() {
+        crate::session_window::mcx_close_secs_of_day_ist(date)
+    } else {
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    }
+}
+
+/// Fallback capture persistence end in IST seconds of day when an input
+/// timestamp cannot be mapped to a calendar date: winter MCX persist close
+/// (`MCX_CLOSE_WINTER_SECS_OF_DAY_IST + MCX_ARRIVAL_GRACE_SECS`, `23:59 IST`)
+/// when [`mcx_subscription_enabled`] is `true`, otherwise
+/// [`TICK_PERSIST_END_SECS_OF_DAY_IST`] (`15:45 IST`). O(1), zero allocation.
+#[inline]
+#[must_use]
+pub fn effective_fallback_persist_end_secs_ist() -> u32 {
+    if mcx_subscription_enabled() {
+        crate::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+            + crate::constants::MCX_ARRIVAL_GRACE_SECS
+    } else {
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    }
+}
+
 /// Pure single-timestamp evaluator for [`is_trading_session_now`] and
 /// [`is_trading_session_at`].
 ///
@@ -180,6 +291,9 @@ pub fn is_within_mcx_session_with_calendar(
     utc_secs: i64,
     force_in_market_hours: bool,
 ) -> bool {
+    if !mcx_subscription_enabled() {
+        return false;
+    }
     let Some(ist) = utc_secs
         .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
         .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
@@ -252,9 +366,10 @@ pub fn is_weekend_date(date: chrono::NaiveDate) -> bool {
 }
 
 /// Returns `true` when `date` runs a regular MCX Choice B evening session:
-/// a regular weekday trading day that is neither a weekend (`FullDay`, e.g.
-/// Union Budget Saturday/Sunday when US COMEX/NYMEX is closed), a Muhurat day,
-/// nor a day with a custom replacing `own_session`. O(1), zero allocation.
+/// MCX subscriptions are enabled and `date` is a regular weekday trading day
+/// that is neither a weekend (`FullDay`, e.g. Union Budget Saturday/Sunday when
+/// US COMEX/NYMEX is closed), a Muhurat day, nor a day with a custom replacing
+/// `own_session`. O(1), zero allocation.
 #[inline]
 #[must_use]
 pub fn has_mcx_evening_session_on(
@@ -263,12 +378,17 @@ pub fn has_mcx_evening_session_on(
     is_muhurat: bool,
     has_own_session: bool,
 ) -> bool {
-    trading && !is_weekend_date(date) && !is_muhurat && !has_own_session
+    mcx_subscription_enabled()
+        && trading
+        && !is_weekend_date(date)
+        && !is_muhurat
+        && !has_own_session
 }
 
 /// Whether `date` runs a regular MCX Choice B evening session according to the
 /// installed process-wide [`TradingCalendar`]; when no calendar is installed,
-/// falls back to `!is_weekend_date(date)`. O(1), zero allocation.
+/// falls back to `mcx_subscription_enabled() && !is_weekend_date(date)`. O(1),
+/// zero allocation.
 #[inline]
 #[must_use]
 pub fn installed_has_mcx_evening_session(date: chrono::NaiveDate) -> bool {
@@ -279,7 +399,7 @@ pub fn installed_has_mcx_evening_session(date: chrono::NaiveDate) -> bool {
             cal.is_muhurat_trading_day(date),
             cal.own_session_secs(date).is_some(),
         ),
-        None => !is_weekend_date(date),
+        None => mcx_subscription_enabled() && !is_weekend_date(date),
     }
 }
 
@@ -288,7 +408,8 @@ pub fn installed_has_mcx_evening_session(date: chrono::NaiveDate) -> bool {
 ///
 /// On regular MCX evening weekdays ([`has_mcx_evening_session_on`]), uses
 /// [`crate::session_window::mcx_close_secs_of_day_ist`] (`23:30` summer / `23:55` winter);
-/// otherwise returns `default_close` (e.g. `15:30` NSE / Budget Saturday / Muhurat / holiday).
+/// otherwise (including when MCX subscriptions are paused) returns `default_close`
+/// (e.g. `15:30` NSE / Budget Saturday / Muhurat / holiday).
 /// Fails closed to `default_close` on out-of-range timestamps. O(1), zero allocation.
 #[must_use]
 pub fn ist_secs_and_mcx_recovery_close_at(
@@ -297,6 +418,9 @@ pub fn ist_secs_and_mcx_recovery_close_at(
     default_close: u32,
 ) -> (u32, u32) {
     let sod = ist_secs_of_day_at(utc_secs);
+    if !mcx_subscription_enabled() {
+        return (sod, default_close);
+    }
     let Some(ist) = utc_secs
         .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
         .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
@@ -1046,7 +1170,7 @@ fn secs_until_next_weekday_mcx_open_at(utc_secs: i64) -> u64 {
     let date = ist.date_naive();
     let open = TICK_PERSIST_START_SECS_OF_DAY_IST;
     if !is_weekend_date(date) {
-        let close = crate::session_window::mcx_close_secs_of_day_ist(date);
+        let close = effective_session_close_secs_ist(date);
         if secs_today < close {
             return u64::from(open.saturating_sub(secs_today));
         }
@@ -3417,4 +3541,244 @@ fn test_secs_until_next_trading_or_mcx_open_ist() {
     set_test_force_outside_market_hours(false);
     assert_eq!(outside, u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST));
     let _ = secs_until_next_trading_or_mcx_open_ist();
+}
+
+#[cfg(test)]
+#[test]
+fn test_set_mcx_subscription_enabled_mcx_subscription_enabled_and_set_test_mcx_subscription_override()
+ {
+    struct ResetMcx;
+    impl Drop for ResetMcx {
+        fn drop(&mut self) {
+            set_test_mcx_subscription_override(None);
+        }
+    }
+    let _guard = ResetMcx;
+    // Idempotent global store of default `true` never races parallel tests.
+    set_mcx_subscription_enabled(true);
+    assert!(mcx_subscription_enabled());
+
+    set_test_mcx_subscription_override(Some(false));
+    assert!(!mcx_subscription_enabled());
+    set_test_mcx_subscription_override(Some(true));
+    assert!(mcx_subscription_enabled());
+    set_test_mcx_subscription_override(None);
+    assert!(mcx_subscription_enabled());
+}
+
+#[cfg(test)]
+#[test]
+fn test_set_nse_equities_subscription_enabled_nse_equities_subscription_enabled_and_set_test_nse_equities_subscription_override()
+ {
+    struct ResetEquities;
+    impl Drop for ResetEquities {
+        fn drop(&mut self) {
+            set_test_nse_equities_subscription_override(None);
+        }
+    }
+    let _guard = ResetEquities;
+    set_nse_equities_subscription_enabled(true);
+    assert!(nse_equities_subscription_enabled());
+
+    set_test_nse_equities_subscription_override(Some(false));
+    assert!(!nse_equities_subscription_enabled());
+    set_test_nse_equities_subscription_override(Some(true));
+    assert!(nse_equities_subscription_enabled());
+    set_test_nse_equities_subscription_override(None);
+    assert!(nse_equities_subscription_enabled());
+}
+
+#[cfg(test)]
+#[test]
+fn test_effective_session_persist_end_secs_ist() {
+    struct ResetMcx;
+    impl Drop for ResetMcx {
+        fn drop(&mut self) {
+            set_test_mcx_subscription_override(None);
+        }
+    }
+    let _guard = ResetMcx;
+    let summer = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("summer");
+    let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+
+    set_test_mcx_subscription_override(Some(true));
+    assert_eq!(
+        effective_session_persist_end_secs_ist(summer),
+        crate::session_window::mcx_persist_end_secs_of_day_ist(summer)
+    );
+    assert_eq!(
+        effective_session_persist_end_secs_ist(winter),
+        crate::session_window::mcx_persist_end_secs_of_day_ist(winter)
+    );
+
+    set_test_mcx_subscription_override(Some(false));
+    assert_eq!(
+        effective_session_persist_end_secs_ist(summer),
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    );
+    assert_eq!(
+        effective_session_persist_end_secs_ist(winter),
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn test_effective_session_close_secs_ist() {
+    struct ResetMcx;
+    impl Drop for ResetMcx {
+        fn drop(&mut self) {
+            set_test_mcx_subscription_override(None);
+        }
+    }
+    let _guard = ResetMcx;
+    let summer = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("summer");
+    let winter = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).expect("winter");
+
+    set_test_mcx_subscription_override(Some(true));
+    assert_eq!(
+        effective_session_close_secs_ist(summer),
+        crate::session_window::mcx_close_secs_of_day_ist(summer)
+    );
+    assert_eq!(
+        effective_session_close_secs_ist(winter),
+        crate::session_window::mcx_close_secs_of_day_ist(winter)
+    );
+
+    set_test_mcx_subscription_override(Some(false));
+    assert_eq!(
+        effective_session_close_secs_ist(summer),
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    );
+    assert_eq!(
+        effective_session_close_secs_ist(winter),
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn test_effective_fallback_persist_end_secs_ist() {
+    struct ResetMcx;
+    impl Drop for ResetMcx {
+        fn drop(&mut self) {
+            set_test_mcx_subscription_override(None);
+        }
+    }
+    let _guard = ResetMcx;
+
+    set_test_mcx_subscription_override(Some(true));
+    assert_eq!(
+        effective_fallback_persist_end_secs_ist(),
+        crate::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST
+            + crate::constants::MCX_ARRIVAL_GRACE_SECS
+    );
+
+    set_test_mcx_subscription_override(Some(false));
+    assert_eq!(
+        effective_fallback_persist_end_secs_ist(),
+        TICK_PERSIST_END_SECS_OF_DAY_IST
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn test_wave53_mcx_paused_gates_all_five_market_hours_helpers() {
+    struct ResetMcx;
+    impl Drop for ResetMcx {
+        fn drop(&mut self) {
+            set_test_mcx_subscription_override(None);
+        }
+    }
+    let _guard = ResetMcx;
+    set_test_mcx_subscription_override(Some(false));
+
+    let cfg = crate::config::TradingConfig {
+        market_open_time: "09:00:00".to_owned(),
+        market_close_time: "15:45:00".to_owned(),
+        order_cutoff_time: "15:29:00".to_owned(),
+        data_collection_start: "09:00:00".to_owned(),
+        data_collection_end: "15:45:00".to_owned(),
+        timezone: "Asia/Kolkata".to_owned(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+    let wed = chrono::NaiveDate::from_ymd_opt(2026, 6, 17).expect("wed");
+    let ist_unix = |y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32| -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(hh, mm, ss)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+    let wed_1100 = ist_unix(2026, 6, 17, 11, 0, 0);
+    let wed_1544_59 = ist_unix(2026, 6, 17, 15, 44, 59);
+    let wed_1545_00 = ist_unix(2026, 6, 17, 15, 45, 0);
+    let wed_1800 = ist_unix(2026, 6, 17, 18, 0, 0);
+
+    // 1. has_mcx_evening_session_on & 2. installed_has_mcx_evening_session return false.
+    assert!(!has_mcx_evening_session_on(wed, true, false, false));
+    assert!(!installed_has_mcx_evening_session(wed));
+
+    // 3. ist_secs_and_mcx_recovery_close_at returns (sod, default_close) for both Some & None calendar.
+    let nse_close = 15 * 3_600 + 30 * 60;
+    assert_eq!(
+        ist_secs_and_mcx_recovery_close_at(Some(&cal), wed_1800, nse_close),
+        (18 * 3_600, nse_close)
+    );
+    assert_eq!(
+        ist_secs_and_mcx_recovery_close_at(None, wed_1800, nse_close),
+        (18 * 3_600, nse_close)
+    );
+
+    // 4. is_within_mcx_session_with_calendar returns false even during daytime or force_in.
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        wed_1100,
+        false
+    ));
+    assert!(!is_within_mcx_session_with_calendar(
+        Some(&cal),
+        wed_1800,
+        true
+    ));
+    assert!(!is_within_mcx_session_with_calendar(None, wed_1800, true));
+
+    // Combined is_trading_or_mcx_session_with_calendar stays open for NSE [09:00, 15:45), closed at 15:45.
+    assert!(is_trading_or_mcx_session_with_calendar(
+        Some(&cal),
+        wed_1544_59,
+        false
+    ));
+    assert!(!is_trading_or_mcx_session_with_calendar(
+        Some(&cal),
+        wed_1545_00,
+        false
+    ));
+    assert!(!is_trading_or_mcx_session_with_calendar(
+        Some(&cal),
+        wed_1800,
+        false
+    ));
+
+    // 5. secs_until_next_weekday_mcx_open_at (and secs_until_next_trading_or_mcx_open_with)
+    //    closes at 15:45 IST instead of 23:30/23:55 IST when MCX is paused.
+    assert_eq!(secs_until_next_weekday_mcx_open_at(wed_1544_59), 0);
+    assert_eq!(
+        secs_until_next_weekday_mcx_open_at(wed_1545_00),
+        17 * 3_600 + 15 * 60
+    );
+    assert_eq!(
+        secs_until_next_trading_or_mcx_open_with(Some(&cal), wed_1544_59),
+        0
+    );
+    assert_eq!(
+        secs_until_next_trading_or_mcx_open_with(Some(&cal), wed_1545_00),
+        17 * 3_600 + 15 * 60
+    );
 }

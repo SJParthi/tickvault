@@ -315,6 +315,9 @@ pub fn secs_until_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -
 fn mcx_after_close_start_secs(date_ist: chrono::NaiveDate) -> u32 {
     use tickvault_common::market_hours as mh;
     let fallback = u32::try_from(AFTER_CLOSE_DEPTH_START_SECS_IST).unwrap_or(57_000);
+    if !mh::mcx_subscription_enabled() {
+        return fallback;
+    }
     let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date_ist);
     match mh::installed_calendar_session_day(date_ist) {
         Some(info) => {
@@ -348,7 +351,7 @@ pub fn in_after_close_window_for_mcx(date_ist: chrono::NaiveDate, secs_ist: u32)
         let day = tickvault_common::session_window::archive_session_day(date_ist, secs_ist);
         let ssecs =
             tickvault_common::session_window::session_secs_since_trading_day_midnight(secs_ist);
-        let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day);
+        let mcx_end = tickvault_common::market_hours::effective_session_persist_end_secs_ist(day);
         let window_end = tickvault_common::constants::SECONDS_PER_DAY.saturating_add(stop_morning);
         return ssecs >= mcx_end && ssecs < window_end;
     }

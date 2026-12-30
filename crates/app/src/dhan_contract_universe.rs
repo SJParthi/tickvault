@@ -54,8 +54,9 @@
 mod symbol_map_fallback;
 pub(crate) use symbol_map_fallback::attached_stock_symbols;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use tickvault_common::config::{DhanUniverseConfig, UniverseSelectionPolicy};
 use tickvault_common::constants::{
     BSE_SENSEX_INDEX_SECURITY_ID, CSV_EXCHANGE_MCX, CSV_INSTRUMENT_FUTCOM, CSV_INSTRUMENT_FUTIDX,
     CSV_INSTRUMENT_FUTSTK, CSV_INSTRUMENT_OPTFUT, CSV_INSTRUMENT_OPTIDX, CSV_INSTRUMENT_OPTSTK,
@@ -480,6 +481,20 @@ pub const BSE_OPTION_INDEX_UNDERLYINGS: [&str; 1] = ["SENSEX"];
 /// index options (Wave 52 Quote 72: ATM ± 25 strikes = up to 51 strikes × 2
 /// legs = 102 contracts).
 pub const SENSEX_OPTION_ATM_STRIKES_EACH_SIDE: usize = STOCK_OPTION_ATM_STRIKES_EACH_SIDE;
+
+/// Builds [`UniverseSelectionPolicy`] from [`DhanUniverseConfig`] (Wave 53 Quote 73).
+#[must_use]
+pub fn selection_policy_from_config(cfg: &DhanUniverseConfig) -> UniverseSelectionPolicy {
+    UniverseSelectionPolicy {
+        subscribe_nse_equities: cfg.subscribe_nse_equities,
+        subscribe_other_index_futures: cfg.subscribe_other_index_futures,
+        subscribe_stock_futures: cfg.subscribe_stock_futures,
+        subscribe_stock_options: cfg.subscribe_stock_options,
+        subscribe_sensex_options: cfg.subscribe_sensex_options,
+        subscribe_mcx: cfg.subscribe_mcx,
+        index_options_all_expiries: cfg.index_options_all_expiries,
+    }
+}
 
 /// Maximum distinct future expiries admitted per `(segment, underlying)`.
 ///
@@ -915,6 +930,8 @@ pub struct ContractSelection {
     /// with a real nearest-weekly expiry in the master but lacking a positive
     /// live spot price in `spot_paise` (cold boot before 09:15; fail-soft).
     pub bse_index_underlyings_without_spot: usize,
+    /// Non-nearest NIFTY/BANKNIFTY options under `index_options_all_expiries` (Quote 73).
+    pub far_expiry_option_keys: Vec<SubscribeInstrument>,
 }
 
 /// Maps a master row's `EXCH_ID` to the derivative segment we subscribe.
@@ -1249,16 +1266,36 @@ pub fn select_contract_universe(
 /// evening restarts (after `15:45 IST`) so unpriced NSE stocks do not starve
 /// all 10 MCX `OPTFUT` chains.
 #[must_use]
-#[allow(clippy::too_many_lines)]
-// APPROVED: the six selection classes are one decision each and read as a
-// single table; splitting them across helpers would hide the priority order,
-// which is the only thing about this function that is subtle.
 pub fn select_contract_universe_with_nse_reserve(
     rows: &[MasterRow],
     spot_paise: &HashMap<String, i64>,
     today_ymd: u32,
     capacity: usize,
     reserve_unpriced_nse: bool,
+) -> ContractSelection {
+    select_contract_universe_with_policy(
+        rows,
+        spot_paise,
+        today_ymd,
+        capacity,
+        reserve_unpriced_nse,
+        UniverseSelectionPolicy::default(),
+    )
+}
+
+/// [`select_contract_universe_with_nse_reserve`] with Wave 53 Quote 73 policy flags.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+// APPROVED: the six selection classes are one decision each and read as a
+// single table; splitting them across helpers would hide the priority order,
+// which is the only thing about this function that is subtle.
+pub fn select_contract_universe_with_policy(
+    rows: &[MasterRow],
+    spot_paise: &HashMap<String, i64>,
+    today_ymd: u32,
+    capacity: usize,
+    reserve_unpriced_nse: bool,
+    policy: UniverseSelectionPolicy,
 ) -> ContractSelection {
     // Starts at "nothing applied", NOT at the operator's requested 25. A
     // field that defaults to the number the operator asked for reports success
@@ -1329,6 +1366,19 @@ pub fn select_contract_universe_with_nse_reserve(
             continue;
         }
         if class.is_future() {
+            let admitted_by_policy = match class {
+                InstrumentClass::IndexFuture => {
+                    policy.subscribe_other_index_futures
+                        || (row.exch_id == "NSE"
+                            && FULL_CHAIN_INDEX_UNDERLYINGS.contains(&underlying))
+                }
+                InstrumentClass::StockFuture => policy.subscribe_stock_futures,
+                InstrumentClass::CommodityFuture => policy.subscribe_mcx,
+                _ => false,
+            };
+            if !admitted_by_policy {
+                continue;
+            }
             admit_future_row(
                 row,
                 underlying,
@@ -1390,6 +1440,9 @@ pub fn select_contract_universe_with_nse_reserve(
     // ranking (scope lock 2026-10-02). See `ContractSelection::backup_rank`.
     let mut ranked: Vec<BackupRankEntry<'_>> = Vec::new();
 
+    stock_opt.retain(|_, _| policy.subscribe_stock_options);
+    commodity_opt.retain(|_, _| policy.subscribe_mcx);
+
     // Tier 0: Index futures (NSE + BSE SENSEX), all live expiries up to
     // `MAX_EXPIRIES_PER_FUTURE_UNDERLYING` per `(segment, underlying)`.
     out.index_futures += push_futures_tier(
@@ -1432,20 +1485,25 @@ pub fn select_contract_universe_with_nse_reserve(
     out.mcx_futcom_security_ids.sort_unstable();
     out.mcx_futcom_security_ids.dedup();
 
-    // Tier 2: Index options — FULL chain, current expiry, exactly the two
-    // authorized underlyings. No spot price needed: taking every strike is
-    // what "entire options contracts" means.
+    // Tier 2: Index options — FULL chain, current expiry (or ALL active real
+    // expiries when `policy.index_options_all_expiries` is enabled, Quote 73),
+    // for the two authorized underlyings. No spot price needed.
     for underlying in FULL_CHAIN_INDEX_UNDERLYINGS {
         let Some(bucket) = index_opt.get(underlying) else {
             out.missing_index_chains.push(underlying);
             continue;
         };
-        let (expiry, skipped) = nearest_expiry(&bucket.options);
+        let (expiries, skipped) = if policy.index_options_all_expiries {
+            all_real_expiries(&bucket.options)
+        } else {
+            let (exp, sk) = nearest_expiry(&bucket.options);
+            (exp.into_iter().collect(), sk)
+        };
         out.expiries_skipped_as_stubs += skipped;
-        let Some(expiry) = expiry else {
+        if expiries.is_empty() {
             out.missing_index_chains.push(underlying);
             continue;
-        };
+        }
         // NEAREST THE MIDDLE OF THE LADDER FIRST.
         //
         // The chain is taken WHOLE — that is what "entire options contracts"
@@ -1476,30 +1534,39 @@ pub fn select_contract_universe_with_nse_reserve(
         //
         // Found by a property test asserting that reversing the master cannot
         // change the chosen set.
-        let mut chain: Vec<&Contract<'_>> = bucket
-            .options
-            .iter()
-            .filter(|c| c.expiry_ymd == expiry)
-            .collect();
-        let mut strikes: Vec<i64> = chain.iter().map(|c| c.strike_paise).collect();
-        strikes.sort_unstable();
-        strikes.dedup();
-        let centre = strikes.get(strikes.len() / 2).copied().unwrap_or(0);
-        chain.sort_unstable_by_key(|c| {
-            (
-                c.strike_paise.saturating_sub(centre).saturating_abs(),
-                c.strike_paise,
-                c.security_id,
-            )
-        });
-        for c in chain {
-            match push_contract(c, TIER_INDEX_OPTION, capacity, &mut chosen, &mut picked) {
-                PushOutcome::Added => {
-                    out.index_options += 1;
-                    ranked.push(BackupRankEntry::new(c, centre, 0));
+        for (exp_idx, expiry) in expiries.into_iter().enumerate() {
+            let is_far_expiry = exp_idx > 0;
+            let mut chain: Vec<&Contract<'_>> = bucket
+                .options
+                .iter()
+                .filter(|c| c.expiry_ymd == expiry)
+                .collect();
+            let mut strikes: Vec<i64> = chain.iter().map(|c| c.strike_paise).collect();
+            strikes.sort_unstable();
+            strikes.dedup();
+            let centre = strikes.get(strikes.len() / 2).copied().unwrap_or(0);
+            chain.sort_unstable_by_key(|c| {
+                (
+                    c.strike_paise.saturating_sub(centre).saturating_abs(),
+                    c.strike_paise,
+                    c.security_id,
+                )
+            });
+            for c in chain {
+                match push_contract(c, TIER_INDEX_OPTION, capacity, &mut chosen, &mut picked) {
+                    PushOutcome::Added => {
+                        out.index_options += 1;
+                        if is_far_expiry {
+                            out.far_expiry_option_keys.push(SubscribeInstrument {
+                                security_id: c.security_id,
+                                segment: c.segment,
+                            });
+                        }
+                        ranked.push(BackupRankEntry::new(c, centre, 0).with_far(is_far_expiry));
+                    }
+                    PushOutcome::Duplicate => out.deduped += 1,
+                    PushOutcome::NoRoom => out.dropped_for_capacity += 1,
                 }
-                PushOutcome::Duplicate => out.deduped += 1,
-                PushOutcome::NoRoom => out.dropped_for_capacity += 1,
             }
         }
     }
@@ -1507,7 +1574,12 @@ pub fn select_contract_universe_with_nse_reserve(
     // Tier 2b: BSE index options (Wave 52 Quote 72: SENSEX `BSE_FNO` nearest
     // weekly expiry ONLY, ATM ± 25 strikes CE + PE = up to 102 contracts).
     // Placed strictly ahead of Tier-3 NSE stock options and Tier-4 MCX options.
-    for underlying in BSE_OPTION_INDEX_UNDERLYINGS {
+    let bse_option_underlyings: &[&str] = if policy.subscribe_sensex_options {
+        &BSE_OPTION_INDEX_UNDERLYINGS
+    } else {
+        &[]
+    };
+    for &underlying in bse_option_underlyings {
         let Some(bucket) = bse_index_opt.get(underlying) else {
             out.missing_index_chains.push(underlying);
             continue;
@@ -1560,7 +1632,7 @@ pub fn select_contract_universe_with_nse_reserve(
     // same window for every underlying: an asymmetric selection where early
     // stocks got 25 strikes and late ones got 3 would be a silent, ordering-
     // dependent bias in what the strategy can see.
-    let unpriced_sensex_opt_reserve = if reserve_unpriced_nse {
+    let unpriced_sensex_opt_reserve = if reserve_unpriced_nse && policy.subscribe_sensex_options {
         unpriced_bse_index_opt_reserve(&bse_index_opt, spot_paise)
     } else {
         0
@@ -1687,11 +1759,13 @@ pub fn select_contract_universe_with_nse_reserve(
 /// One selected option leg with its distance from the money, for
 /// [`ContractSelection::backup_rank`].
 struct BackupRankEntry<'a> {
+    is_far_expiry: bool,
     /// `|strike - reference| / reference`, in parts per million.
     distance_ppm: u64,
     /// 0 = index option, 1 = stock option (index first on a tie).
     class: u8,
     underlying: &'a str,
+    expiry_ymd: u32,
     strike_paise: i64,
     instrument: SubscribeInstrument,
 }
@@ -1710,15 +1784,22 @@ impl<'a> BackupRankEntry<'a> {
             u64::MAX
         };
         Self {
+            is_far_expiry: false,
             distance_ppm,
             class,
             underlying: c.underlying,
+            expiry_ymd: c.expiry_ymd,
             strike_paise: c.strike_paise,
             instrument: SubscribeInstrument {
                 security_id: c.security_id,
                 segment: c.segment,
             },
         }
+    }
+
+    const fn with_far(mut self, is_far_expiry: bool) -> Self {
+        self.is_far_expiry = is_far_expiry;
+        self
     }
 }
 
@@ -1732,17 +1813,21 @@ impl<'a> BackupRankEntry<'a> {
 fn backup_rank_from(mut ranked: Vec<BackupRankEntry<'_>>) -> Vec<SubscribeInstrument> {
     ranked.sort_unstable_by(|a, b| {
         (
+            a.is_far_expiry,
             a.distance_ppm,
             a.class,
             a.underlying,
+            a.expiry_ymd,
             a.strike_paise,
             a.instrument.security_id,
             a.instrument.segment.binary_code(),
         )
             .cmp(&(
+                b.is_far_expiry,
                 b.distance_ppm,
                 b.class,
                 b.underlying,
+                b.expiry_ymd,
                 b.strike_paise,
                 b.instrument.security_id,
                 b.instrument.segment.binary_code(),
@@ -1898,6 +1983,22 @@ pub(crate) use tickvault_common::expiry_days::MIN_LEGS_FOR_A_REAL_EXPIRY;
 /// [`ListedExpiries::current`].
 fn nearest_expiry(contracts: &[Contract<'_>]) -> (Option<u32>, usize) {
     listed_expiries(contracts).current(0, DerivativeKind::Index)
+}
+
+fn all_real_expiries(contracts: &[Contract<'_>]) -> (Vec<u32>, usize) {
+    let mut seen: HashSet<(SecurityId, ExchangeSegment)> = HashSet::with_capacity(contracts.len());
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for c in contracts {
+        if seen.insert((c.security_id, c.segment)) {
+            *counts.entry(c.expiry_ymd).or_insert(0) += 1;
+        }
+    }
+    let real: Vec<u32> = counts
+        .iter()
+        .filter_map(|(&e, &n)| (n >= MIN_LEGS_FOR_A_REAL_EXPIRY).then_some(e))
+        .collect();
+    let skipped = counts.len().saturating_sub(real.len());
+    (real, skipped)
 }
 
 fn listed_expiries(contracts: &[Contract<'_>]) -> ListedExpiries {
@@ -3694,6 +3795,7 @@ pub async fn load_contract_universe(
     // on the wire never slides, and what a later selection adds is only the
     // options of underlyings that had no price before.
     dialed_spots: &HashMap<String, i64>,
+    policy: UniverseSelectionPolicy,
 ) -> ContractSelection {
     let contracts = match read_contract_artifact(date_ist) {
         Ok(c) => c,
@@ -3759,6 +3861,7 @@ pub async fn load_contract_universe(
             today_ymd,
             capacity,
             dialed_spots,
+            policy,
         })
     })
 }
@@ -3775,6 +3878,7 @@ struct PricedAttach<'a> {
     today_ymd: u32,
     capacity: usize,
     dialed_spots: &'a HashMap<String, i64>,
+    policy: UniverseSelectionPolicy,
 }
 
 /// Derives the option-only view for `ContractUnderlyingMap`, its labels, and
@@ -3898,11 +4002,17 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
         today_ymd,
         capacity,
         dialed_spots,
+        policy,
     } = attach;
     let mut spot = spot_paise_by_symbol(&symbols, &prices);
-    let used_sensex_fallback = overlay_bse_sensex_spot_fallback(&symbols, &prices, &mut spot);
+    let used_sensex_fallback = policy.subscribe_sensex_options
+        && overlay_bse_sensex_spot_fallback(&symbols, &prices, &mut spot);
     symbol_map_fallback::refuse_unproven_prices(&symbol_map_source, &mut spot, &contracts);
-    let mcx_futcom_spots = overlay_mcx_futcom_spots(&contracts, &prices, today_ymd, &mut spot);
+    let mcx_futcom_spots = if policy.subscribe_mcx {
+        overlay_mcx_futcom_spots(&contracts, &prices, today_ymd, &mut spot)
+    } else {
+        0
+    };
     hold_dialed_spots(&mut spot, dialed_spots);
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
@@ -3912,10 +4022,17 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
             attach_clock.now(),
             attach_clock.is_special(),
         );
-    let mut selection = if reserve_unpriced_nse {
+    let mut selection = if reserve_unpriced_nse && policy.is_default() {
         select_contract_universe(&rows, &spot, today_ymd, capacity)
     } else {
-        select_contract_universe_with_nse_reserve(&rows, &spot, today_ymd, capacity, false)
+        select_contract_universe_with_policy(
+            &rows,
+            &spot,
+            today_ymd,
+            capacity,
+            reserve_unpriced_nse,
+            policy,
+        )
     };
     if selection.conflicting_future_duplicates > 0 {
         tracing::warn!(
@@ -3933,11 +4050,20 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
     // O(rows) over ~120,000 rows: moved off the runtime worker (`off_worker`)
     // so the other tasks on this worker keep running while it builds.
     let expiry_scope = tickvault_storage::off_worker::off_worker(|| {
-        crate::expiry_scope_check::enforce_subscribe_expiry_scope(
-            &mut selection,
-            &contracts,
-            today_ymd,
-        )
+        if policy.is_default() {
+            crate::expiry_scope_check::enforce_subscribe_expiry_scope(
+                &mut selection,
+                &contracts,
+                today_ymd,
+            )
+        } else {
+            crate::expiry_scope_check::enforce_subscribe_expiry_scope_with_policy(
+                &mut selection,
+                &contracts,
+                today_ymd,
+                policy,
+            )
+        }
     });
     crate::expiry_scope_check::record_subscribe_expiry_scope(&expiry_scope, today_ymd);
     // Publish the surviving subscribed MCX FUTCOM security IDs into the
@@ -3958,6 +4084,9 @@ fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
     subscribed_mcx_futcom.dedup();
     selection.mcx_futcom_security_ids = subscribed_mcx_futcom;
     crate::dhan_feed_stack::set_mcx_futcom_spot_ids(&selection.mcx_futcom_security_ids);
+    crate::dhan_feed_stack::topup_slots::set_far_expiry_option_keys(
+        &selection.far_expiry_option_keys,
+    );
     // Carried on the selection rather than logged here alone, so the pure
     // classifier below can tell the two failures apart without re-reading I/O.
     selection.spot_rows_available = prices.len();
@@ -9588,5 +9717,39 @@ mod wave52_sensex_option_tests {
             kept.get("SENSEX").copied(),
             Some((999, EXCHANGE_SEGMENT_IDX_I))
         );
+    }
+
+    #[test]
+    fn test_wave53_paused_futures_skip_conflict_counting() {
+        use InstrumentClass as C;
+        let rows: Vec<MasterRow> = [
+            (10, C::IndexFuture, "NSE", "D", "NIFTY", 20_270_128),
+            (20, C::IndexFuture, "NSE", "D", "FINNIFTY", 20_270_128),
+            (20, C::IndexFuture, "NSE", "D", "MIDCPNIFTY", 20_270_225),
+            (30, C::StockFuture, "NSE", "D", "RELIANCE", 20_270_128),
+            (30, C::StockFuture, "NSE", "D", "TCS", 20_270_225),
+            (40, C::CommodityFuture, "MCX", "M", "GOLD", 20_270_128),
+            (40, C::CommodityFuture, "MCX", "M", "SILVER", 20_270_225),
+        ]
+        .into_iter()
+        .map(|(i, c, x, s, u, e)| opt_row(i, c, x, s, u, e, 0, OptionLeg::None))
+        .collect();
+        let paused = UniverseSelectionPolicy {
+            subscribe_nse_equities: false,
+            subscribe_other_index_futures: false,
+            subscribe_stock_futures: false,
+            subscribe_stock_options: false,
+            subscribe_sensex_options: false,
+            subscribe_mcx: false,
+            index_options_all_expiries: true,
+        };
+        let f = select_contract_universe_with_policy;
+        let sel = f(&rows, &HashMap::new(), 20_261_230, 99, true, paused);
+        assert_eq!(
+            (sel.index_futures, sel.conflicting_future_duplicates),
+            (1, 0)
+        );
+        let full = select_contract_universe(&rows, &HashMap::new(), 20_261_230, 99);
+        assert_eq!(full.conflicting_future_duplicates, 3);
     }
 }

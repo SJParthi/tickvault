@@ -1107,18 +1107,24 @@ fn in_watch(now: i64) -> bool {
     in_watch_with(now, None)
 }
 
-/// Both a stock and an option traded in the last few seconds (guarding
-/// backward clock steps so a trade far in the future never looks live).
+/// Both a stock and an option traded in the last few seconds when NSE cash
+/// equities are subscribed, or an option alone when NSE equities are paused
+/// (`[dhan_universe].subscribe_nse_equities = false`, Quote 73) so market-halt
+/// auto-recovery still fires (guarding backward clock steps so a trade far in
+/// the future never looks live).
 fn trading_now(inp: &HaltInputs) -> bool {
-    [inp.last_stock_trade, inp.last_option_trade]
-        .iter()
-        .all(|&t| {
-            if t <= 0 {
-                return false;
-            }
-            let delta = inp.now.saturating_sub(t);
-            (-5..=TRADING_LIVE_SECS).contains(&delta)
-        })
+    let is_live = |t: i64| -> bool {
+        if t <= 0 {
+            return false;
+        }
+        let delta = inp.now.saturating_sub(t);
+        (-5..=TRADING_LIVE_SECS).contains(&delta)
+    };
+    if crate::market_hours::nse_equities_subscription_enabled() {
+        is_live(inp.last_stock_trade) && is_live(inp.last_option_trade)
+    } else {
+        is_live(inp.last_option_trade)
+    }
 }
 
 /// Seconds since the last trade of either kind. `None` when none was seen.
@@ -1724,5 +1730,90 @@ mod wave49_tests {
             last_option_trade: 0,
         };
         assert_eq!(first_quiet_second(&same_day), Some(SECS_PER_DAY + 51));
+    }
+
+    #[test]
+    fn test_wave53_trading_now_nse_equities_subscription_toggle() {
+        struct ResetEquitiesOverride;
+        impl Drop for ResetEquitiesOverride {
+            fn drop(&mut self) {
+                crate::market_hours::set_test_nse_equities_subscription_override(None);
+            }
+        }
+        let _guard = ResetEquitiesOverride;
+
+        let now = 10_000_i64;
+        let option_only = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: now - 1,
+        };
+        let stock_only = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: now - 1,
+            last_option_trade: 0,
+        };
+        let both_live = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: now - 1,
+            last_option_trade: now - 1,
+        };
+        let stale_option = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: now - TRADING_LIVE_SECS - 1,
+        };
+        let future_option = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: now + 6,
+        };
+
+        // Branch 1: NSE equities enabled (true) -> requires BOTH stock and option trades.
+        crate::market_hours::set_test_nse_equities_subscription_override(Some(true));
+        assert!(trading_now(&both_live));
+        assert!(!trading_now(&option_only));
+        assert!(!trading_now(&stock_only));
+
+        // Branch 2: NSE equities paused (false) -> requires ONLY option trade (ignores missing stock).
+        crate::market_hours::set_test_nse_equities_subscription_override(Some(false));
+        assert!(trading_now(&option_only));
+        assert!(trading_now(&both_live));
+        assert!(!trading_now(&stock_only));
+        assert!(!trading_now(&stale_option));
+        assert!(!trading_now(&future_option));
+
+        // Exact `is_live` boundary pins under NSE-equities-paused branch:
+        // 1) `now = 1, last_option_trade = 0` -> `false` (kills `t <= 0` -> `t < 0`).
+        let zero_option_at_one = HaltInputs {
+            now: 1,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: 0,
+        };
+        assert!(!trading_now(&zero_option_at_one));
+
+        // 2) `last_option_trade = now + 5` (delta == -5) -> `true` (kills `-5` inclusive edge).
+        let exact_future_edge = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: now + 5,
+        };
+        assert!(trading_now(&exact_future_edge));
+
+        // 3) `last_option_trade = now - TRADING_LIVE_SECS` -> `true` (kills `..=` -> `..`).
+        let exact_stale_edge = HaltInputs {
+            now,
+            indices: [None, None],
+            last_stock_trade: 0,
+            last_option_trade: now - TRADING_LIVE_SECS,
+        };
+        assert!(trading_now(&exact_stale_edge));
     }
 }

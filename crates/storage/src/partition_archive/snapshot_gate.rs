@@ -166,6 +166,24 @@ pub(crate) fn hour_frame_seq_span(partition: &str) -> Option<HourFrameSpan> {
     })
 }
 
+/// Pure per-session cutoff in IST seconds of day for [`last_depth_arrival_ist`].
+///
+/// When `mcx_enabled` is `true`, `mcx_persist_end_secs_of_day_ist` ALREADY
+/// includes `MCX_ARRIVAL_GRACE_SECS` (`23:34` summer / `23:59` winter); never
+/// double-add `ARRIVAL_GRACE_TAIL_SECS`. When `mcx_enabled` is `false`
+/// (NSE-only `15:45 IST` persist end), add `ARRIVAL_GRACE_TAIL_SECS` (`15:49
+/// IST`) so the cutoff matches `arrival_row_is_in_an_open_window`. Pure, O(1).
+#[must_use]
+fn last_depth_arrival_ist_with_mcx(session_date: chrono::NaiveDate, mcx_enabled: bool) -> i64 {
+    use tickvault_common::constants::{ARRIVAL_GRACE_TAIL_SECS, TICK_PERSIST_END_SECS_OF_DAY_IST};
+    use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
+    if mcx_enabled {
+        i64::from(mcx_persist_end_secs_of_day_ist(session_date))
+    } else {
+        i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) + i64::from(ARRIVAL_GRACE_TAIL_SECS)
+    }
+}
+
 /// The latest IST instant a depth row can be received before the next
 /// regular session opens at 09:00 IST (PR AA review finding 12, Wave 48
 /// Choice B MCX parity, RT2 #1): `mcx_persist_end_secs_of_day_ist(session_date)`
@@ -186,7 +204,7 @@ pub(crate) fn last_depth_arrival_ist(
         ARRIVAL_GRACE_TAIL_SECS, MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
         TICK_PERSIST_START_SECS_OF_DAY_IST,
     };
-    use tickvault_common::session_window::mcx_persist_end_secs_of_day_ist;
+    use tickvault_common::market_hours::mcx_subscription_enabled;
     let midnight = now_ist.date().and_time(chrono::NaiveTime::MIN);
     let since_midnight = now_ist - midnight;
     let before_open =
@@ -197,21 +215,19 @@ pub(crate) fn last_depth_arrival_ist(
     } else {
         (midnight, now_ist.date())
     };
-    // `mcx_persist_end_secs_of_day_ist` already includes `MCX_ARRIVAL_GRACE_SECS`
-    // (23:34 summer / 23:59 winter); never double-add `ARRIVAL_GRACE_TAIL_SECS`.
-    let mcx_last = i64::from(mcx_persist_end_secs_of_day_ist(session_date));
+    let session_last = last_depth_arrival_ist_with_mcx(session_date, mcx_subscription_enabled());
     let muhurat_last =
         i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + i64::from(ARRIVAL_GRACE_TAIL_SECS);
     let last_secs = if before_open {
         if muhurat_yesterday == Some(false) {
-            mcx_last
+            session_last
         } else {
-            mcx_last.max(muhurat_last)
+            session_last.max(muhurat_last)
         }
     } else if muhurat_active {
-        mcx_last.max(muhurat_last)
+        session_last.max(muhurat_last)
     } else {
-        mcx_last
+        session_last
     };
     day_start + chrono::TimeDelta::seconds(last_secs)
 }
@@ -2111,6 +2127,37 @@ mod tests {
         assert_eq!(
             last_depth_arrival_ist(at_open, false, None),
             ist(2026, 7, 16, 23, 34, 0)
+        );
+    }
+
+    #[test]
+    fn test_last_depth_arrival_ist_with_mcx_enabled_and_disabled() {
+        let summer = chrono::NaiveDate::from_ymd_opt(2026, 7, 15).expect("valid summer date");
+        let winter = chrono::NaiveDate::from_ymd_opt(2026, 11, 9).expect("valid winter date");
+
+        // MCX enabled: 23:34 IST summer / 23:59 IST winter (no double ARRIVAL_GRACE_TAIL_SECS).
+        assert_eq!(
+            last_depth_arrival_ist_with_mcx(summer, true),
+            23 * 3_600 + 34 * 60
+        );
+        assert_eq!(
+            last_depth_arrival_ist_with_mcx(winter, true),
+            23 * 3_600 + 59 * 60
+        );
+
+        // MCX disabled: NSE 15:45 + ARRIVAL_GRACE_TAIL_SECS (4 min) = 15:49 IST on both seasons.
+        let nse_graced_end = i64::from(
+            tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST
+                + tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS,
+        );
+        assert_eq!(nse_graced_end, 15 * 3_600 + 49 * 60);
+        assert_eq!(
+            last_depth_arrival_ist_with_mcx(summer, false),
+            nse_graced_end
+        );
+        assert_eq!(
+            last_depth_arrival_ist_with_mcx(winter, false),
+            nse_graced_end
         );
     }
 

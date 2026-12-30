@@ -141,7 +141,9 @@ fn is_nse_cas_eligible_index_with(
     if !matches!(inst.segment, ExchangeSegment::IdxI) || inst.security_id == 0 {
         return false;
     }
-    if BSE_ONLY_INDEX_IDS.contains(&inst.security_id) {
+    if BSE_ONLY_INDEX_IDS.contains(&inst.security_id)
+        || inst.security_id == tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID
+    {
         return false;
     }
     // O(1) EXEMPT: HashSet::contains on cold CAS universe publish / 15:30 cohort build
@@ -149,14 +151,17 @@ fn is_nse_cas_eligible_index_with(
 }
 
 /// True iff `inst` is eligible for NSE CAS `RequestCode 23`: an NSE-eligible
-/// `IDX_I` index or a non-zero `NSE_EQ` cash equity. O(1).
+/// `IDX_I` index or (when NSE equities are subscribed) a non-zero `NSE_EQ`
+/// cash equity. O(1).
 #[must_use]
 fn is_nse_cas_eligible_with(
     inst: SubscribeInstrument,
     dynamic_bse: &HashSet<(ExchangeSegment, u64)>,
 ) -> bool {
     is_nse_cas_eligible_index_with(inst, dynamic_bse)
-        || (matches!(inst.segment, ExchangeSegment::NseEquity) && inst.security_id != 0)
+        || (cas_include_nse_equities()
+            && matches!(inst.segment, ExchangeSegment::NseEquity)
+            && inst.security_id != 0)
 }
 
 /// Regular-day CAS subscribe time: `15:30:00 IST` (strictly after `15:29:59`
@@ -390,6 +395,11 @@ where
 /// Process-wide enable flag populated from `[dhan_universe] cas_feed_enabled`.
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Process-wide flag populated from `[dhan_universe] subscribe_nse_equities`
+/// (Wave 53 Quote 73). Default `true`; when `false`, CAS subscribes only
+/// NSE-eligible `IDX_I` indices and skips loading F&O equity artifacts.
+static CAS_INCLUDE_NSE_EQUITIES: AtomicBool = AtomicBool::new(true);
+
 /// Lock-free, dynamically updated MainFeed instrument snapshot so
 /// `widen_running_session` refreshes the full eligible CAS universe at runtime
 /// (keeping ALL eligible `IDX_I` + `NSE_EQ` un-truncated so `15:30:00 IST`
@@ -445,6 +455,26 @@ pub fn cas_feed_enabled() -> bool {
     CAS_FEED_ENABLED.load(Ordering::Acquire)
 }
 
+/// Sets whether NSE cash equities (`NSE_EQ`) are included in the CAS cohort
+/// (wired at boot from `[dhan_universe] subscribe_nse_equities`). O(1).
+pub fn set_cas_include_nse_equities(enabled: bool) {
+    CAS_INCLUDE_NSE_EQUITIES.store(enabled, Ordering::Release);
+}
+
+/// Reads whether NSE cash equities (`NSE_EQ`) are included in the CAS cohort.
+/// O(1).
+#[must_use]
+#[inline]
+pub fn cas_include_nse_equities() -> bool {
+    #[cfg(test)]
+    if let Some(override_val) =
+        tests::TEST_CAS_INCLUDE_NSE_EQUITIES_OVERRIDE.with(std::cell::Cell::get)
+    {
+        return override_val;
+    }
+    CAS_INCLUDE_NSE_EQUITIES.load(Ordering::Acquire)
+}
+
 /// Captures Socket 0's command channel BEFORE `.filter(*spare > 0).max_by_key`
 /// and reserves [`CAS_RESERVED_SLOTS`] on Socket 0 when CAS is enabled.
 ///
@@ -491,10 +521,13 @@ pub struct CasCohortSelection {
 /// Builds the CAS cohort with deterministic 4-tier priority inside `max_slots`:
 /// 1. Core NSE `IDX_I` indices (`CORE_NSE_INDEX_IDS`).
 /// 2. All `NSE_EQ` F&O underlyings (100% of SEBI CAS 2.0 Phase-1 equities —
-///    never truncated by alphabetical NTM ordering).
+///    never truncated by alphabetical NTM ordering), when
+///    [`cas_include_nse_equities`] is `true`.
 /// 3. Remaining NSE-eligible `IDX_I` indices (excluding static
-///    [`BSE_ONLY_INDEX_IDS`] and dynamically published `"BSE_INDEX"` IDs).
-/// 4. Remaining `NSE_EQ` equities from `main_feed_instruments`.
+///    [`BSE_ONLY_INDEX_IDS`], `GIFTNIFTY`, and dynamically published
+///    `"BSE_INDEX"` IDs).
+/// 4. Remaining `NSE_EQ` equities from `main_feed_instruments`, when
+///    [`cas_include_nse_equities`] is `true`.
 ///
 /// Deduplicates by composite `(ExchangeSegment, u64)` (I-P1-11). O(N).
 #[must_use]
@@ -504,11 +537,17 @@ pub fn build_cas_cohort_prioritized(
     max_slots: usize,
 ) -> CasCohortSelection {
     let dynamic_bse = DYNAMIC_BSE_ONLY_INDEX_IDS.load();
-    let mut fno_set: HashSet<(ExchangeSegment, u64)> =
-        HashSet::with_capacity(fno_underlyings.len());
-    for &inst in fno_underlyings {
-        if inst.segment == ExchangeSegment::NseEquity && inst.security_id != 0 {
-            fno_set.insert((inst.segment, inst.security_id));
+    let include_equities = cas_include_nse_equities();
+    let mut fno_set: HashSet<(ExchangeSegment, u64)> = if include_equities {
+        HashSet::with_capacity(fno_underlyings.len())
+    } else {
+        HashSet::new()
+    };
+    if include_equities {
+        for &inst in fno_underlyings {
+            if inst.segment == ExchangeSegment::NseEquity && inst.security_id != 0 {
+                fno_set.insert((inst.segment, inst.security_id));
+            }
         }
     }
 
@@ -544,31 +583,33 @@ pub fn build_cas_cohort_prioritized(
 
     // Tier 2: ALL NSE_EQ F&O underlyings (first those present in main_feed_instruments,
     // then any additional F&O underlying from today's artifact).
-    for &inst in main_feed_instruments {
-        if out.len() >= max_slots {
-            break;
+    if include_equities {
+        for &inst in main_feed_instruments {
+            if out.len() >= max_slots {
+                break;
+            }
+            let key = (inst.segment, inst.security_id);
+            // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:30:00 cohort build
+            if inst.segment == ExchangeSegment::NseEquity
+                && inst.security_id != 0
+                && fno_set.contains(&key)
+                && seen.insert(key)
+            {
+                out.push(inst);
+                fno_included = fno_included.saturating_add(1);
+            }
         }
-        let key = (inst.segment, inst.security_id);
-        // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:30:00 cohort build
-        if inst.segment == ExchangeSegment::NseEquity
-            && inst.security_id != 0
-            && fno_set.contains(&key)
-            && seen.insert(key)
-        {
-            out.push(inst);
-            fno_included = fno_included.saturating_add(1);
-        }
-    }
-    for &inst in fno_underlyings {
-        if out.len() >= max_slots {
-            break;
-        }
-        if inst.segment == ExchangeSegment::NseEquity
-            && inst.security_id != 0
-            && seen.insert((inst.segment, inst.security_id))
-        {
-            out.push(inst);
-            fno_included = fno_included.saturating_add(1);
+        for &inst in fno_underlyings {
+            if out.len() >= max_slots {
+                break;
+            }
+            if inst.segment == ExchangeSegment::NseEquity
+                && inst.security_id != 0
+                && seen.insert((inst.segment, inst.security_id))
+            {
+                out.push(inst);
+                fno_included = fno_included.saturating_add(1);
+            }
         }
     }
 
@@ -585,15 +626,17 @@ pub fn build_cas_cohort_prioritized(
     }
 
     // Tier 4: Remaining NSE_EQ equities.
-    for &inst in main_feed_instruments {
-        if out.len() >= max_slots {
-            break;
-        }
-        if inst.segment == ExchangeSegment::NseEquity
-            && inst.security_id != 0
-            && seen.insert((inst.segment, inst.security_id))
-        {
-            out.push(inst);
+    if include_equities {
+        for &inst in main_feed_instruments {
+            if out.len() >= max_slots {
+                break;
+            }
+            if inst.segment == ExchangeSegment::NseEquity
+                && inst.security_id != 0
+                && seen.insert((inst.segment, inst.security_id))
+            {
+                out.push(inst);
+            }
         }
     }
 
@@ -1347,34 +1390,39 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // reads today's (or up to 7d prior cached) F&O underlying artifact
         // off-worker so 100% of SEBI CAS 2.0 Phase-1 F&O stocks + Core NSE
         // indices always land first inside Socket 0's available headroom.
-        let (fno_spots, fno_date_loaded) = tokio::task::spawn_blocking(move || {
-            load_fno_spot_instruments_with_fallback(
-                today,
-                crate::depth20_static::read_fno_spot_instruments,
-            )
-        })
-        .await
-        .unwrap_or_else(|_| (Vec::new(), None));
-        match fno_date_loaded.as_deref() {
-            Some(loaded) if loaded == ist_date_str => {}
-            Some(loaded) => {
-                warn!(
-                    today = %ist_date_str,
-                    fallback_date = loaded,
-                    fno_count = fno_spots.len(),
-                    "CAS scheduler: today's F&O underlying artifact missing; using prior cached F&O artifact for Tier-2 prioritization"
-                );
+        let fno_spots = if cas_include_nse_equities() {
+            let (fno_spots, fno_date_loaded) = tokio::task::spawn_blocking(move || {
+                load_fno_spot_instruments_with_fallback(
+                    today,
+                    crate::depth20_static::read_fno_spot_instruments,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), None));
+            match fno_date_loaded.as_deref() {
+                Some(loaded) if loaded == ist_date_str => {}
+                Some(loaded) => {
+                    warn!(
+                        today = %ist_date_str,
+                        fallback_date = loaded,
+                        fno_count = fno_spots.len(),
+                        "CAS scheduler: today's F&O underlying artifact missing; using prior cached F&O artifact for Tier-2 prioritization"
+                    );
+                }
+                None => {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_fno_cache_missing",
+                        date = %ist_date_str,
+                        "CAS-CAPTURE-01: no F&O underlying artifact readable in last 7 days; falling back to live universe order"
+                    );
+                }
             }
-            None => {
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "cas_fno_cache_missing",
-                    date = %ist_date_str,
-                    "CAS-CAPTURE-01: no F&O underlying artifact readable in last 7 days; falling back to live universe order"
-                );
-            }
-        }
+            fno_spots
+        } else {
+            Vec::new()
+        };
         let socket_cap =
             usize::try_from(DhanEndpointType::MainFeed.max_instruments_per_connection())
                 .unwrap_or(5_000);
@@ -2661,6 +2709,11 @@ mod tests {
 
     static CAS_APP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    thread_local! {
+        pub(super) static TEST_CAS_INCLUDE_NSE_EQUITIES_OVERRIDE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     fn inst(seg: ExchangeSegment, id: u64) -> SubscribeInstrument {
         SubscribeInstrument {
             segment: seg,
@@ -2680,6 +2733,37 @@ mod tests {
 
         let d = NaiveDate::from_ymd_opt(2026, 12, 8).expect("valid date");
         assert_eq!(yyyymmdd(d), 20_261_208);
+    }
+
+    #[test]
+    fn test_set_cas_include_nse_equities_and_cas_include_nse_equities_and_giftnifty_exclusion() {
+        struct ResetOverride;
+        impl Drop for ResetOverride {
+            fn drop(&mut self) {
+                TEST_CAS_INCLUDE_NSE_EQUITIES_OVERRIDE.with(|c| c.set(None));
+            }
+        }
+        let _reset = ResetOverride;
+        // Exercise the global setter safely with its default (`true`) so
+        // parallel CAS tests never observe `false`.
+        set_cas_include_nse_equities(true);
+        assert!(cas_include_nse_equities());
+        TEST_CAS_INCLUDE_NSE_EQUITIES_OVERRIDE.with(|c| c.set(Some(false)));
+        assert!(!cas_include_nse_equities());
+        let main = vec![
+            inst(ExchangeSegment::IdxI, 13),
+            inst(
+                ExchangeSegment::IdxI,
+                tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID,
+            ),
+            inst(ExchangeSegment::NseEquity, 2885),
+        ];
+        let fno = vec![inst(ExchangeSegment::NseEquity, 2885)];
+        let sel = build_cas_cohort_prioritized(&main, &fno, 100);
+        assert_eq!(sel.instruments, vec![inst(ExchangeSegment::IdxI, 13)]);
+        assert_eq!(sel.fno_included, 0);
+        TEST_CAS_INCLUDE_NSE_EQUITIES_OVERRIDE.with(|c| c.set(None));
+        assert!(cas_include_nse_equities());
     }
 
     #[test]

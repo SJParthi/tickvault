@@ -702,6 +702,12 @@ impl SilenceReport {
 struct InstrumentState {
     key: InstrumentKey,
     used: bool,
+    /// Wave 53 (Quote 73): `true` for seeded far-expiry LEAP option contracts
+    /// (e.g. 2027–2031 NIFTY expiries) that may legitimately sit untraded for
+    /// whole sessions. Keeps raw `verdict == NeverTicked` for class rollup
+    /// while setting `alarm_sparse = true` so single-contract `RISK-GAP-03`
+    /// Telegram pages never fire on untraded LEAPs.
+    far_expiry_option: bool,
     /// `None` until the first real tick.
     last_ltt: Option<u32>,
     last_volume: Option<u32>,
@@ -729,6 +735,7 @@ impl InstrumentState {
         attached_millis: None,
         key: (0, ExchangeSegment::IdxI),
         used: false,
+        far_expiry_option: false,
         last_ltt: None,
         last_volume: None,
         last_oi: None,
@@ -806,6 +813,17 @@ impl TickGapDetector {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Marks an already-seeded instrument as a far-expiry LEAP option
+    /// (`far_expiry_option = true`), so it stays raw `NeverTicked` for class
+    /// rollup while suppressing false single-contract `RISK-GAP-03` pages.
+    ///
+    /// O(1) average, allocation-free; no-op when `key` is not seeded.
+    pub fn mark_far_expiry(&mut self, key: InstrumentKey) {
+        if let Some(&slot) = self.index.get(&key) {
+            self.slots[slot as usize].far_expiry_option = true;
         }
     }
 
@@ -1028,6 +1046,7 @@ impl TickGapDetector {
             // as a 3 s instrument that went silent. A never-ticked contract
             // keeps the raw flag, so a dead stream still counts.
             let alarm_sparse = sparse
+                || state.far_expiry_option
                 || (state.last_ltt.is_some()
                     && judged_cadence >= self.config.sparse_baseline_millis);
             sink(
@@ -1076,9 +1095,11 @@ impl TickGapDetector {
                 continue;
             }
             let key = slot.key;
+            let far_expiry_option = slot.far_expiry_option;
             *slot = InstrumentState::EMPTY;
             slot.key = key;
             slot.used = true;
+            slot.far_expiry_option = far_expiry_option;
             slot.last_seen_millis = now_millis;
             slot.attached_millis = Some(now_millis);
         }
@@ -3191,5 +3212,61 @@ mod tests {
             assert!(!r.alarm_sparse);
             assert!(r.counts_toward_alarm());
         }
+    }
+
+    #[test]
+    fn test_wave53_mark_far_expiry_suppresses_alarm_while_keeping_never_ticked_verdict() {
+        const LEAP_OPTION: InstrumentKey = (700_001, ExchangeSegment::NseFno);
+        const NEAR_OPTION: InstrumentKey = (700_002, ExchangeSegment::NseFno);
+        const UNSEEDED: InstrumentKey = (700_999, ExchangeSegment::NseFno);
+
+        let mut d = TickGapDetector::with_capacity(4, DetectorConfig::live_lane());
+        let attach = 1_000_000;
+        assert!(d.seed(LEAP_OPTION, attach));
+        assert!(d.seed(NEAR_OPTION, attach));
+
+        // Marking an unseeded instrument is a safe O(1) no-op.
+        d.mark_far_expiry(UNSEEDED);
+        assert_eq!(d.tracked_instruments(), 2);
+        assert_eq!(d.refused_count(), 0);
+
+        // Mark only the far-expiry LEAP option.
+        d.mark_far_expiry(LEAP_OPTION);
+
+        // Past the 10-minute attach warmup, the untraded LEAP retains its raw
+        // `NeverTicked` verdict for class rollup, while `alarm_sparse = true`
+        // prevents single-contract RISK-GAP-03 Telegram pages.
+        let past_warmup = attach + LIVE_ATTACH_WARMUP_MILLIS + 1;
+        let leap = verdict_of(&d, LEAP_OPTION, past_warmup).expect("leap tracked");
+        assert_eq!(leap.verdict, SilenceVerdict::NeverTicked);
+        assert!(!leap.warming_up);
+        assert!(!leap.sparse);
+        assert!(leap.alarm_sparse);
+        assert!(!leap.counts_toward_alarm());
+
+        // The unmarked near-expiry option still counts toward RISK-GAP-03.
+        let near = verdict_of(&d, NEAR_OPTION, past_warmup).expect("near tracked");
+        assert_eq!(near.verdict, SilenceVerdict::NeverTicked);
+        assert!(!near.warming_up);
+        assert!(!near.alarm_sparse);
+        assert!(near.counts_toward_alarm());
+
+        // `reset_session_keep_seeded` / `forget_replayed_ticks` preserves the flag.
+        let rollover = past_warmup + 10_000;
+        d.forget_replayed_ticks(rollover);
+        let leap_after_rollover =
+            verdict_of(&d, LEAP_OPTION, rollover + LIVE_ATTACH_WARMUP_MILLIS + 1)
+                .expect("leap still tracked");
+        assert_eq!(leap_after_rollover.verdict, SilenceVerdict::NeverTicked);
+        assert!(leap_after_rollover.alarm_sparse);
+        assert!(!leap_after_rollover.counts_toward_alarm());
+
+        // Full `reset_session` clears slots and `far_expiry_option`.
+        d.reset_session();
+        assert!(d.seed(LEAP_OPTION, rollover));
+        let leap_fresh = verdict_of(&d, LEAP_OPTION, rollover + LIVE_ATTACH_WARMUP_MILLIS + 1)
+            .expect("re-seeded leap");
+        assert!(!leap_fresh.alarm_sparse);
+        assert!(leap_fresh.counts_toward_alarm());
     }
 }

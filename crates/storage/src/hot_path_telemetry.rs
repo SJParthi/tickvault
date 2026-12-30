@@ -1895,7 +1895,7 @@ pub fn is_in_session_secs_of_day(secs_of_day: u32) -> bool {
 /// `23:59` winter) on `date`. Pure, O(1).
 #[must_use]
 pub fn is_in_session_secs_of_day_on(date: chrono::NaiveDate, secs_of_day: u32) -> bool {
-    let end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(date);
+    let end = tickvault_common::market_hours::effective_session_persist_end_secs_ist(date);
     (tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST..end).contains(&secs_of_day)
 }
 

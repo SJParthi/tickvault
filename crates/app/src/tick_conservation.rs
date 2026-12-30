@@ -348,7 +348,9 @@ pub fn conservation_check_secs_for_day(calendar: &TradingCalendar, day: NaiveDat
             .max(end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS));
     }
     if calendar.is_trading_day(day) {
-        let mcx_check = if tickvault_common::market_hours::is_weekend_date(day) {
+        let mcx_check = if !tickvault_common::market_hours::mcx_subscription_enabled()
+            || tickvault_common::market_hours::is_weekend_date(day)
+        {
             0
         } else {
             tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(day)
@@ -425,7 +427,9 @@ pub fn session_window_nanos(calendar: &TradingCalendar, day: NaiveDate) -> Optio
         ));
     }
     if calendar.is_trading_day(day) {
-        let close_nanos = if tickvault_common::market_hours::is_weekend_date(day) {
+        let close_nanos = if !tickvault_common::market_hours::mcx_subscription_enabled()
+            || tickvault_common::market_hours::is_weekend_date(day)
+        {
             MARKET_CLOSE_IST_NANOS
         } else {
             let mcx_close_nanos = i64::from(

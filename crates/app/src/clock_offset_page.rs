@@ -138,9 +138,10 @@ impl ClockOffsetEpisode {
         ist_secs_of_day: u32,
         sample: ClockOffsetSample,
     ) -> ClockOffsetVerdict {
-        let in_mcx = (tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
-            ..tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST)
-            .contains(&ist_secs_of_day);
+        let in_mcx = tickvault_common::market_hours::mcx_subscription_enabled()
+            && (tickvault_common::constants::MCX_OPEN_SECS_OF_DAY_IST
+                ..tickvault_common::constants::MCX_CLOSE_WINTER_SECS_OF_DAY_IST)
+                .contains(&ist_secs_of_day);
         self.observe_in_session(
             unix_minute,
             is_in_session_secs_of_day(ist_secs_of_day) || in_mcx,

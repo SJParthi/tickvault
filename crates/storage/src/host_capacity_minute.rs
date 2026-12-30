@@ -1483,6 +1483,7 @@ impl DayVerdict {
     fn reset(&mut self, day: i64) {
         let mut plan = SessionPlan::for_day(self.calendar.as_deref(), day);
         if self.mcx_choice_b
+            && tickvault_common::market_hours::mcx_subscription_enabled()
             && let SessionPlan::Open { start, end, due } = plan
             && start == SESSION_START_SECS_OF_DAY_IST
             && end == SESSION_END_SECS_OF_DAY_IST

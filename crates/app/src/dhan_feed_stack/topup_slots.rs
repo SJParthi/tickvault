@@ -529,7 +529,7 @@ pub(super) fn effective_contract_hard_stop_ist_secs(
     clock: AttachClock,
     date: chrono::NaiveDate,
 ) -> u32 {
-    if clock.is_special() {
+    if clock.is_special() || !tickvault_common::market_hours::mcx_subscription_enabled() {
         DEPTH_ATTACH_HARD_STOP_IST_SECS
     } else {
         DEPTH_ATTACH_HARD_STOP_IST_SECS.max(mcx_attach_hard_stop_ist_secs(date))
@@ -542,6 +542,33 @@ pub(super) fn effective_contract_hard_stop_ist_secs(
 /// (Wave 47 RT2-F4). Pure, O(1).
 pub const fn should_skip_nse_depth_after_close(now_ist: u32, is_special_clock: bool) -> bool {
     !is_special_clock && now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS
+}
+
+/// Lock-free set of non-nearest NIFTY/BANKNIFTY option keys published by the
+/// latest contract selection (Wave 53 Quote 73) so `LiveIngest::seed` and
+/// `step_seed` mark them `far_expiry` in `TickGapDetector` with zero hot-path
+/// allocations.
+static FAR_EXPIRY_OPTION_KEYS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<(u64, u8)>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+
+pub(crate) fn set_far_expiry_option_keys(keys: &[SubscribeInstrument]) {
+    let set = keys
+        .iter()
+        .map(|k| (k.security_id, k.segment.binary_code()))
+        .collect();
+    FAR_EXPIRY_OPTION_KEYS.store(Arc::new(set));
+}
+
+#[must_use]
+pub(crate) fn far_expiry_option_keys() -> arc_swap::Guard<Arc<HashSet<(u64, u8)>>> {
+    FAR_EXPIRY_OPTION_KEYS.load()
+}
+
+#[must_use]
+pub(crate) fn is_far_expiry_option_key(security_id: u64, segment_code: u8) -> bool {
+    FAR_EXPIRY_OPTION_KEYS
+        .load()
+        .contains(&(security_id, segment_code))
 }
 
 /// How long the attach sleeps before its next attempt.
@@ -1699,5 +1726,46 @@ mod tests {
             without_unopened.lines().any(|l| l == one_line),
             "true contract-pool exhaustion (unopened_room == 0) MUST increment no_slot:\n{without_unopened}"
         );
+    }
+
+    #[test]
+    fn test_set_far_expiry_option_keys_and_is_far_expiry_option_key() {
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                set_far_expiry_option_keys(&[]);
+            }
+        }
+        let _clear = ClearGuard;
+        let far_key = SubscribeInstrument {
+            security_id: 9_999_001,
+            segment: ExchangeSegment::NseFno,
+        };
+        let near_key = SubscribeInstrument {
+            security_id: 9_999_002,
+            segment: ExchangeSegment::NseFno,
+        };
+        set_far_expiry_option_keys(&[far_key]);
+        assert!(is_far_expiry_option_key(
+            far_key.security_id,
+            far_key.segment.binary_code()
+        ));
+        assert!(!is_far_expiry_option_key(
+            near_key.security_id,
+            near_key.segment.binary_code()
+        ));
+        // Composite key check: same security_id on a different segment does not match.
+        assert!(!is_far_expiry_option_key(
+            far_key.security_id,
+            ExchangeSegment::BseFno.binary_code()
+        ));
+        let guard = far_expiry_option_keys();
+        assert!(guard.contains(&(far_key.security_id, far_key.segment.binary_code())));
+        assert!(!guard.contains(&(near_key.security_id, near_key.segment.binary_code())));
+        set_far_expiry_option_keys(&[]);
+        assert!(!is_far_expiry_option_key(
+            far_key.security_id,
+            far_key.segment.binary_code()
+        ));
     }
 }

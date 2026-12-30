@@ -52,7 +52,8 @@ pub fn withheld_bars_day_total_after_secs_on(
     is_muhurat_day: bool,
     own_session_end: Option<u32>,
 ) -> u32 {
-    let mcx_end = tickvault_common::session_window::mcx_persist_end_secs_of_day_ist(session_date);
+    let mcx_end =
+        tickvault_common::market_hours::effective_session_persist_end_secs_ist(session_date);
     let base_end = if let Some(own_end) = own_session_end {
         own_end
     } else if is_trading_day {
