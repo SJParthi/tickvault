@@ -303,12 +303,36 @@ pub struct StagedBatch {
     cas_stock: u32,
     cas_index_id: u32,
     cas_index_name: u32,
+    /// O(1) count of staged `feed_aux_packets` rows in `extras` (not yet
+    /// refused). Keeps `tick_conservation_ledger::not_landed` scoped strictly
+    /// to `TICK_COUNT_TABLES` (`ticks`, `tick_quotes`).
+    aux_count: u32,
 }
 
 impl Default for StagedBatch {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncodedRowClass {
+    TickOrQuote,
+    Aux,
+    Cas,
+}
+
+/// Exact encoded-row counts split by telemetry/ledger ownership.
+///
+/// `feed_aux_packets` rows continue to increment `tv_ticks_dropped_total` and
+/// `tv_ticks_spilled_total` on rescue/encode failure, while only `ticks` and
+/// `tick_quotes` (`TICK_COUNT_TABLES`) increment
+/// `tick_conservation_ledger::not_landed_rows` (TICK-CONSERVE-01).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EncodedRowCounts {
+    pub(crate) tick_quote: usize,
+    pub(crate) aux: usize,
+    pub(crate) cas: usize,
 }
 
 /// The table a row with no valid pin reads: unreachable (every staged row's
@@ -331,6 +355,7 @@ impl StagedBatch {
             cas_stock: 0,
             cas_index_id: 0,
             cas_index_name: 0,
+            aux_count: 0,
         }
     }
 
@@ -480,6 +505,7 @@ impl StagedBatch {
             return false;
         };
         match &extra {
+            ExtraRow::Aux(_) => self.aux_count = self.aux_count.saturating_add(1),
             ExtraRow::CasStock(_) => self.cas_stock = self.cas_stock.saturating_add(1),
             ExtraRow::CasIndex(row) => match row.kind {
                 crate::cas_persistence::CasRowKind::IndexCasId => {
@@ -534,6 +560,7 @@ impl StagedBatch {
         self.cas_stock = 0;
         self.cas_index_id = 0;
         self.cas_index_name = 0;
+        self.aux_count = 0;
     }
 
     /// Empties the rows but KEEPS the name pins and the capacity (review
@@ -552,6 +579,7 @@ impl StagedBatch {
         self.cas_stock = 0;
         self.cas_index_id = 0;
         self.cas_index_name = 0;
+        self.aux_count = 0;
     }
 
     /// Read-only slice of staged side rows (used by cold-path Tier-3 CAS DLQ). O(1).
@@ -576,6 +604,12 @@ impl StagedBatch {
         (self.cas_stock as usize)
             .saturating_add(self.cas_index_id as usize)
             .saturating_add(self.cas_index_name as usize)
+    }
+
+    /// O(1) total staged `feed_aux_packets` rows not yet marked `Refused`.
+    #[must_use]
+    pub(crate) const fn aux_total(&self) -> usize {
+        self.aux_count as usize
     }
 
     /// O(1) count of non-CAS staged rows (`ticks` + `tick_quotes` + `feed_aux_packets`).
@@ -768,8 +802,13 @@ impl StagedBatch {
                         Err(err) => {
                             let capture_seq = self.extra_capture_seq(j);
                             let mut is_cas = false;
+                            let mut is_aux = false;
                             if let Some(slot) = self.extras.get_mut(j) {
                                 match slot {
+                                    ExtraRow::Aux(_) => {
+                                        is_aux = true;
+                                        self.aux_count = self.aux_count.saturating_sub(1);
+                                    }
                                     ExtraRow::CasStock(_) => {
                                         is_cas = true;
                                         self.cas_stock = self.cas_stock.saturating_sub(1);
@@ -798,7 +837,7 @@ impl StagedBatch {
                             if is_cas {
                                 note_cas_encode_failure(feed, capture_seq, &err);
                             } else {
-                                note_encode_failure(feed, capture_seq, &err);
+                                note_encode_failure(feed, capture_seq, !is_aux, &err);
                             }
                         }
                     }
@@ -810,7 +849,7 @@ impl StagedBatch {
                 Ok(false) => {}
                 Err(err) => {
                     let capture_seq = row_capture_seq(&row);
-                    note_encode_failure(feed, capture_seq, &err);
+                    note_encode_failure(feed, capture_seq, true, &err);
                     if let Some(slot) = self.rows.get_mut(i) {
                         *slot = StagedRow::Refused { capture_seq };
                         self.refused += 1;
@@ -822,77 +861,93 @@ impl StagedBatch {
     }
 
     /// Every row in order, without marking: `on_err` gets each refused row's
-    /// capture sequence and whether it belonged to `cas_snapshots`. Returns
-    /// `(encoded_non_cas, encoded_cas)`. O(row bytes) per row.
-    fn encode_each_split(
+    /// capture sequence and row class (`TickOrQuote`, `Aux`, or `Cas`). Returns
+    /// exact [`EncodedRowCounts`]. O(row bytes) per row.
+    fn encode_each_by_class(
         &self,
         feed: Feed,
         out: &mut TickRowBuffer,
-        mut on_err: impl FnMut(i64, bool, &anyhow::Error),
-    ) -> (usize, usize) {
-        let mut encoded_non_cas = 0usize;
-        let mut encoded_cas = 0usize;
+        mut on_err: impl FnMut(i64, EncodedRowClass, &anyhow::Error),
+    ) -> EncodedRowCounts {
+        let mut counts = EncodedRowCounts::default();
         for row in &self.rows {
             if let StagedRow::Extra {
                 first, len, pin, ..
             } = *row
             {
                 for j in run_indices(first, len) {
-                    let is_cas = matches!(
-                        self.extras.get(j),
-                        Some(ExtraRow::CasStock(_) | ExtraRow::CasIndex(_))
-                    );
+                    let class = match self.extras.get(j) {
+                        Some(ExtraRow::CasStock(_) | ExtraRow::CasIndex(_)) => EncodedRowClass::Cas,
+                        Some(ExtraRow::Aux(_)) => EncodedRowClass::Aux,
+                        _ => EncodedRowClass::TickOrQuote,
+                    };
                     match self.encode_extra(j, pin, feed.as_str(), out) {
-                        Ok(true) => {
-                            if is_cas {
-                                encoded_cas = encoded_cas.saturating_add(1);
-                            } else {
-                                encoded_non_cas = encoded_non_cas.saturating_add(1);
+                        Ok(true) => match class {
+                            EncodedRowClass::Cas => counts.cas = counts.cas.saturating_add(1),
+                            EncodedRowClass::Aux => counts.aux = counts.aux.saturating_add(1),
+                            EncodedRowClass::TickOrQuote => {
+                                counts.tick_quote = counts.tick_quote.saturating_add(1);
                             }
-                        }
+                        },
                         Ok(false) => {}
                         Err(err) => {
-                            on_err(self.extra_capture_seq(j), is_cas, &err);
+                            on_err(self.extra_capture_seq(j), class, &err);
                         }
                     }
                 }
                 continue;
             }
             match encode_row(row, self, feed.as_str(), out) {
-                Ok(true) => encoded_non_cas = encoded_non_cas.saturating_add(1),
+                Ok(true) => counts.tick_quote = counts.tick_quote.saturating_add(1),
                 Ok(false) => {}
-                Err(err) => on_err(row_capture_seq(row), false, &err),
+                Err(err) => on_err(row_capture_seq(row), EncodedRowClass::TickOrQuote, &err),
             }
         }
-        (encoded_non_cas, encoded_cas)
+        counts
     }
 
     fn encode_each(
         &self,
         feed: Feed,
         out: &mut TickRowBuffer,
-        on_err: impl FnMut(i64, bool, &anyhow::Error),
+        on_err: impl FnMut(i64, EncodedRowClass, &anyhow::Error),
     ) -> usize {
-        let (non_cas, cas) = self.encode_each_split(feed, out, on_err);
-        non_cas.saturating_add(cas)
+        let counts = self.encode_each_by_class(feed, out, on_err);
+        counts
+            .tick_quote
+            .saturating_add(counts.aux)
+            .saturating_add(counts.cas)
+    }
+
+    /// [`Self::encode_into`] for a batch encoded for the LAST time (the rescue
+    /// thread's or drain's spill), returning exact [`EncodedRowCounts`] so
+    /// `feed_aux_packets` and `cas_snapshots` never inflate
+    /// `tick_conservation_ledger::not_landed_rows` while preserving
+    /// `tv_ticks_dropped_total` and `note_cas_rows_spilled`. O(row bytes) per row.
+    pub(crate) fn encode_counted_by_class(
+        &self,
+        feed: Feed,
+        out: &mut TickRowBuffer,
+    ) -> EncodedRowCounts {
+        self.encode_each_by_class(feed, out, |capture_seq, class, err| match class {
+            EncodedRowClass::Cas => note_cas_encode_failure(feed, capture_seq, err),
+            EncodedRowClass::Aux => note_encode_failure(feed, capture_seq, false, err),
+            EncodedRowClass::TickOrQuote => note_encode_failure(feed, capture_seq, true, err),
+        })
     }
 
     /// [`Self::encode_into`] for a batch encoded for the LAST time (the rescue
     /// thread's spill), returning exact `(encoded_non_cas, encoded_cas)` so
     /// CAS encode failures never distort `tv_ticks_dropped_total` or
     /// `note_cas_rows_spilled`. O(row bytes) per row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode_counted_split(
         &self,
         feed: Feed,
         out: &mut TickRowBuffer,
     ) -> (usize, usize) {
-        self.encode_each_split(feed, out, |capture_seq, is_cas, err| {
-            if is_cas {
-                note_cas_encode_failure(feed, capture_seq, err);
-            } else {
-                note_encode_failure(feed, capture_seq, err);
-            }
-        })
+        let counts = self.encode_counted_by_class(feed, out);
+        (counts.tick_quote.saturating_add(counts.aux), counts.cas)
     }
 
     /// [`Self::encode_into`] for a batch encoded for the LAST time (the rescue
@@ -1112,15 +1167,21 @@ pub const TICK_STAGE_ENCODE_FAILED_SOURCE: &str = "stage_encode_failed";
 static ENCODE_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// The encode-failure backstop, in the order the drain used to run it: the
-/// frame is marked unapplied, the alarmed drop counter and the ledger's
-/// not-landed total rise by one, then a coded line at powers of two. Runs on
-/// the encoding thread BEFORE that batch is acknowledged or its rescue floor
-/// released. O(1).
-fn note_encode_failure(feed: Feed, capture_seq: i64, err: &anyhow::Error) {
+/// frame is marked unapplied, the alarmed drop counter rises by one, and —
+/// only for `ticks` / `tick_quotes` (`counts_toward_ledger == true`) — the
+/// ledger's not-landed total rises by one, then a coded line at powers of two.
+/// Runs on the encoding thread BEFORE that batch is acknowledged or its rescue
+/// floor released. O(1).
+fn note_encode_failure(
+    feed: Feed,
+    capture_seq: i64,
+    counts_toward_ledger: bool,
+    err: &anyhow::Error,
+) {
     crate::wal_applied_watermark::applied_watermark()
         .note_unapplied(u64::try_from(capture_seq).unwrap_or(0));
     metrics::counter!("tv_ticks_dropped_total", "feed" => feed.as_str()).increment(1);
-    if feed == Feed::Dhan {
+    if counts_toward_ledger && feed == Feed::Dhan {
         crate::tick_conservation_ledger::ledger().note_rows_not_landed(1);
     }
     let failures = ENCODE_FAILURES

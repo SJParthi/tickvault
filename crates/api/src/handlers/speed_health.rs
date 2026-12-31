@@ -270,19 +270,35 @@ pub struct SpeedHealthResponse {
 // Handler
 // ---------------------------------------------------------------------------
 
+/// Bounded wait time (seconds) to acquire [`SharedAppState::speed_health_refresh`]
+/// before returning a cached fallback or `503 Service Unavailable`, preventing
+/// unbounded FIFO waiter queues under slow QuestDB.
+const SPEED_HEALTH_LOCK_TIMEOUT_SECS: u64 = SPEED_HEALTH_QUERY_TIMEOUT_SECS;
+
 /// `GET /api/debug/speed-health` — the speed and health snapshot. Always 200;
 /// every unreadable source degrades to a grey tile. The body is cached for
 /// 5 s in one slot, so a cache hit runs no query and no metrics read.
 pub async fn speed_health(State(state): State<SharedAppState>) -> Response {
     if let Some(body) = state.speed_health_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "speed_health").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::SpeedHealth);
         return crate::response_cache::cached_json_response(body, "hit");
     }
-    // Single flight: one pass at a time; a request that waited here finds
-    // the body the pass before it stored.
-    let _flight = state.speed_health_refresh().lock().await;
+    // Single flight: one pass at a time, bounded so slow QuestDB never builds
+    // an unbounded FIFO waiter queue.
+    let Ok(_flight) = tokio::time::timeout(
+        std::time::Duration::from_secs(SPEED_HEALTH_LOCK_TIMEOUT_SECS),
+        state.speed_health_refresh().lock(),
+    )
+    .await
+    else {
+        if let Some(body) = state.speed_health_cache().get() {
+            crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::SpeedHealth);
+            return crate::response_cache::cached_json_response(body, "hit");
+        }
+        return crate::response_cache::single_flight_busy_response();
+    };
     if let Some(body) = state.speed_health_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "speed_health").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::SpeedHealth);
         return crate::response_cache::cached_json_response(body, "hit");
     }
     let snapshot = compute_speed_health(&state).await;
@@ -1482,28 +1498,43 @@ pub(crate) fn conservation_freshness_tile(
     }
 }
 
+/// Resolves `(trading_date_ist, feed)` column indices once so [`superseded`]
+/// runs in O(at) with zero `String` allocations.
+fn conservation_key_columns(columns: &[String]) -> Option<(usize, usize)> {
+    let date_col = columns.iter().position(|c| c == "trading_date_ist")?;
+    let feed_col = columns.iter().position(|c| c == "feed")?;
+    Some((date_col, feed_col))
+}
+
 /// Whether a row before `rows[at]` (newest first) is about the same day and
 /// feed: a day the database could not answer for is counted again the same
-/// evening, and only its newest row is shown. O(rows), at most
-/// [`CONSERVATION_ROWS`].
-fn superseded(columns: &[String], rows: &[Vec<Value>], at: usize) -> bool {
-    let key = |row: &[Value]| {
-        Some((
-            column_value(columns, row, "trading_date_ist")?
-                .as_str()?
-                .to_owned(),
-            column_value(columns, row, "feed")?.as_str()?.to_owned(),
-        ))
+/// evening, and only its newest row is shown. O(at) with zero allocations,
+/// borrowing `&str` cells via pre-resolved column indices.
+fn superseded(key_cols: Option<(usize, usize)>, rows: &[Vec<Value>], at: usize) -> bool {
+    fn row_key(row: &[Value], date_col: usize, feed_col: usize) -> Option<(&str, &str)> {
+        Some((row.get(date_col)?.as_str()?, row.get(feed_col)?.as_str()?))
+    }
+    let Some((date_col, feed_col)) = key_cols else {
+        return false;
     };
-    key(&rows[at]).is_some_and(|own| rows[..at].iter().any(|row| key(row).as_ref() == Some(&own)))
+    let Some(own) = rows
+        .get(at)
+        .and_then(|row| row_key(row, date_col, feed_col))
+    else {
+        return false;
+    };
+    rows[..at]
+        .iter()
+        .any(|row| row_key(row, date_col, feed_col) == Some(own))
 }
 
 fn conservation_section(outcome: &QueryOutcome, ist_now: i64) -> Section {
     let tiles = match outcome {
         QueryOutcome::Rows { columns, rows } if !rows.is_empty() => {
+            let key_cols = conservation_key_columns(columns);
             std::iter::once(conservation_freshness_tile(columns, rows, ist_now))
                 .chain(rows.iter().enumerate()
-                    .filter(|(at, _)| !superseded(columns, rows, *at))
+                    .filter(|(at, _)| !superseded(key_cols, rows, *at))
                     .map(|(_, row)| {
                     let cell = |name: &str| column_value(columns, row, name);
                     let verdict = cell("verdict").and_then(Value::as_str).unwrap_or("");
@@ -5629,5 +5660,75 @@ garbage line without a number x
         // Unrepresentable timestamp exercises the fallback arm cleanly.
         let fallback_sql = feed_gaps_sql(i64::MAX);
         assert!(fallback_sql.contains("FROM feed_gap_audit"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave58_speed_health_lock_timeout_returns_503_and_cached_fallback() {
+        let state = test_state_with_port(1);
+        let _held = state.speed_health_refresh().lock().await;
+
+        // 1. Lock held past SPEED_HEALTH_LOCK_TIMEOUT_SECS with empty cache -> 503.
+        let busy = speed_health(State(state.clone())).await;
+        assert_eq!(busy.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        // 2. Cache populated while waiter is parked -> timeout serves warm cached fallback.
+        let mut waiting = Box::pin(speed_health(State(state.clone())));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err(),
+            "waiter should park on held speed_health_refresh lock"
+        );
+        state
+            .speed_health_cache()
+            .put(r#"{"evidence_version":1}"#.to_string());
+        let fallback = waiting.await;
+        assert_eq!(fallback.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            fallback
+                .headers()
+                .get(crate::response_cache::CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+    }
+
+    #[test]
+    fn test_wave58_superseded_pre_resolved_columns_zero_alloc() {
+        let cols: Vec<String> = ["verdict", "trading_date_ist", "feed"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let key_cols = conservation_key_columns(&cols);
+        assert_eq!(key_cols, Some((1, 2)));
+        assert_eq!(
+            conservation_key_columns(&["trading_date_ist".to_string()]),
+            None
+        );
+        assert_eq!(conservation_key_columns(&["feed".to_string()]), None);
+
+        let rows = vec![
+            vec![json_str("match"), json_str("2026-12-30"), json_str("dhan")],
+            vec![
+                json_str("mismatch"),
+                json_str("2026-12-30"),
+                json_str("dhan"),
+            ],
+            vec![json_str("match"), json_str("2026-12-29"), json_str("dhan")],
+            vec![json_str("match"), Value::from(12345), json_str("dhan")],
+        ];
+        assert!(!superseded(key_cols, &rows, 0));
+        assert!(superseded(key_cols, &rows, 1));
+        assert!(!superseded(key_cols, &rows, 2));
+        // Non-string cell and missing columns never supersede.
+        assert!(!superseded(key_cols, &rows, 3));
+        assert!(!superseded(None, &rows, 1));
+        assert!(!superseded(key_cols, &rows, 99));
     }
 }

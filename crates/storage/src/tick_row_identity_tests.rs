@@ -40,10 +40,10 @@ fn legacy_row(tick: &ParsedTick, capture_seq: i64) -> Option<TickRow> {
         return None;
     }
     let opt_price = |v: f32| {
-        if !v.is_finite() {
+        if !v.is_finite() || v < 0.0 {
             return None;
         }
-        (v != 0.0).then(|| legacy_price(v))
+        (v > 0.0).then(|| legacy_price(v))
     };
     let opt_qty = |v: u32| (v != 0).then(|| i64::from(v));
     let received_at_ist_nanos = (tick.received_at_nanos != 0).then_some(

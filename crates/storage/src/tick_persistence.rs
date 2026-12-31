@@ -667,14 +667,14 @@ impl TickRow {
         // would discard a tick whose LTP is perfectly good — losing a tick to
         // protect an auxiliary column, which is the wrong trade.
         let opt_price = |v: f32| {
-            if !v.is_finite() {
+            if !v.is_finite() || v < 0.0 {
                 note_non_finite_optional_price(
                     tick.security_id,
                     segment_code_to_str(tick.exchange_segment_code),
                 );
                 return None;
             }
-            (v != 0.0).then(|| tick_price_f64(v))
+            (v > 0.0).then(|| tick_price_f64(v))
         };
         let opt_qty = |v: u32| (v != 0).then(|| i64::from(v));
 
@@ -2592,11 +2592,11 @@ fn note_non_finite_optional_price(security_id: u64, segment: &'static str) {
             security_id,
             segment,
             dropped_total = total,
-            "an OPTIONAL tick price was non-finite and is stored as NULL rather \
-             than sent to the database, where a NaN would make QuestDB reject the \
-             whole batch. The tick itself is kept — its mandatory prices are \
-             valid. This log is throttled to powers of two; dropped_total is the \
-             true running count."
+            "an OPTIONAL tick price was non-finite or negative and is stored as NULL \
+             rather than sent to the database, where a NaN would make QuestDB reject the \
+             whole batch and a negative price would corrupt day OHLC/ATP aggregates. The \
+             tick itself is kept — its mandatory prices are valid. This log is throttled \
+             to powers of two; dropped_total is the true running count."
         );
     }
 }
@@ -4252,7 +4252,9 @@ impl TickWriter {
         let (spill_dir, feed, scratch) = (&self.spill_dir, self.feed, &mut self.cold_encode);
         crate::off_worker::off_worker(|| {
             scratch.clear();
-            let (tick_rows, cas_rows) = staged.encode_counted_split(feed, scratch);
+            let encoded = staged.encode_counted_by_class(feed, scratch);
+            let tick_rows = encoded.tick_quote.saturating_add(encoded.aux);
+            let cas_rows = encoded.cas;
             let rows = tick_rows.saturating_add(cas_rows);
             let cas_total_u64 = cas_rows as u64;
             let landed = rows == 0
@@ -4261,6 +4263,7 @@ impl TickWriter {
                     scratch.as_bytes(),
                     feed,
                     tick_rows,
+                    encoded.tick_quote,
                     SPILL_UNSYNCED_ON_DRAIN,
                     fate,
                 );
@@ -4579,6 +4582,7 @@ impl TickWriter {
             let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
             let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
             let tick_deferred = deferred.saturating_sub(cas_total);
+            let ledger_not_landed = tick_deferred.saturating_sub(self.staged.aux_total());
             note_rescue_outcome_ticks(false, range, false);
             if cas_total_u64 > 0 {
                 crate::cas_persistence::note_cas_rows_wal_deferred(cas_total_u64);
@@ -4593,8 +4597,10 @@ impl TickWriter {
                     "CAS-CAPTURE-01: staged CAS rows deferred to WAL replay while rescue thread was busy"
                 );
             }
+            if ledger_not_landed > 0 {
+                note_ticks_not_landed(self.feed, ledger_not_landed);
+            }
             if tick_deferred > 0 {
-                note_ticks_not_landed(self.feed, tick_deferred);
                 self.flush_counters
                     .append_dropped
                     .increment(tick_deferred as u64);
@@ -4676,6 +4682,7 @@ fn perform_tick_rescue(
     payload: &[u8],
     feed: Feed,
     dropped: usize,
+    ledger_not_landed: usize,
     sync: Option<SpillSyncFn>,
     fate: &'static str,
 ) -> bool {
@@ -4689,7 +4696,11 @@ fn perform_tick_rescue(
                 return true;
             }
             // BOTH counters, and the alarmed one is not optional (for non-CAS tick rows).
-            note_ticks_not_landed(feed, dropped);
+            // Only `ticks` and `tick_quotes` (`ledger_not_landed`) count toward
+            // `tick_conservation_ledger::not_landed_rows` (TICK-CONSERVE-01).
+            if ledger_not_landed > 0 {
+                note_ticks_not_landed(feed, ledger_not_landed);
+            }
             metrics::counter!("tv_ticks_dropped_total", "feed" => feed.as_str())
                 .increment(dropped as u64);
             metrics::counter!("tv_ticks_spilled_total", "feed" => feed.as_str())
@@ -4718,7 +4729,9 @@ fn perform_tick_rescue(
             // The rescue itself failed (disk full, cap reached, no
             // permission). Fall back to the counted drop — a spill that
             // cannot be written must never mask the loss.
-            note_ticks_not_landed(feed, dropped);
+            if ledger_not_landed > 0 {
+                note_ticks_not_landed(feed, ledger_not_landed);
+            }
             metrics::counter!("tv_ticks_dropped_total", "feed" => feed.as_str())
                 .increment(dropped as u64);
             error!(
@@ -4984,7 +4997,11 @@ impl TickRescueSink {
     pub fn rescue(&self, batch: &RescueBatch) {
         let mut scratch = self.scratch.borrow_mut();
         scratch.clear();
-        let (tick_rows, cas_rows) = batch.staged.encode_counted_split(self.feed, &mut scratch);
+        let encoded = batch
+            .staged
+            .encode_counted_by_class(self.feed, &mut scratch);
+        let tick_rows = encoded.tick_quote.saturating_add(encoded.aux);
+        let cas_rows = encoded.cas;
         let rows = tick_rows.saturating_add(cas_rows);
         let cas_total_u64 = cas_rows as u64;
         // Every row refused (each already counted): nothing left to spill.
@@ -4994,6 +5011,7 @@ impl TickRescueSink {
                 scratch.as_bytes(),
                 self.feed,
                 tick_rows,
+                encoded.tick_quote,
                 self.spill_sync,
                 crate::wal_applied_watermark::rescue_failure_fate(
                     batch.min_seq,
@@ -5541,17 +5559,18 @@ impl TickWriterSink {
         let gated = self.sender.is_some();
         let keyed = |gate: fn(&[GatedTable]) -> bool, table: GatedTable| !gated || gate(&[table]);
         let main_keyed = keyed(self.table_gate, GatedTable::Ticks);
+        let quotes_held =
+            !skipped(GatedTable::TickQuotes) && !keyed(self.table_gate, GatedTable::TickQuotes);
+        let aux_held = !keyed(self.table_gate, GatedTable::FeedAuxPackets);
+        let cas_held = !keyed(self.table_gate, GatedTable::CasSnapshots);
         let held = [
-            GatedTable::TickQuotes,
-            GatedTable::FeedAuxPackets,
-            GatedTable::CasSnapshots,
-        ]
-        .map(|t| (t, !skipped(t) && !keyed(self.table_gate, t)));
-        let cas_held_aside = main_keyed
-            && held
-                .iter()
-                .any(|(t, is_held)| *t == GatedTable::CasSnapshots && *is_held);
-        batch.rows = if main_keyed && held.iter().any(|(_, h)| *h) {
+            (GatedTable::TickQuotes, quotes_held),
+            (GatedTable::FeedAuxPackets, aux_held),
+            (GatedTable::CasSnapshots, cas_held),
+        ];
+        let aux_held_aside = main_keyed && aux_held;
+        let cas_held_aside = main_keyed && cas_held;
+        batch.rows = if main_keyed && (quotes_held || aux_held || cas_held) {
             for (table, is_held) in held {
                 if !is_held {
                     continue;
@@ -5567,7 +5586,15 @@ impl TickWriterSink {
             batch
                 .staged
                 .encode_tables_into(self.feed, &mut self.encode_buf, |t| {
-                    !skipped(t) && !held.iter().any(|(h, is_held)| *is_held && *h == t)
+                    !skipped(t)
+                        && match t {
+                            GatedTable::TickQuotes => !quotes_held,
+                            GatedTable::FeedAuxPackets => !aux_held,
+                            GatedTable::CasSnapshots => !cas_held,
+                            GatedTable::Ticks
+                            | GatedTable::MarketDepth
+                            | GatedTable::MarketDepthBook => true,
+                        }
                 })
         } else if skip_quotes {
             batch
@@ -5592,6 +5619,7 @@ impl TickWriterSink {
                 batch,
                 "encoded batch over the 32 MiB text ceiling",
                 cas_held_aside,
+                aux_held_aside,
             );
             return 0;
         }
@@ -5602,11 +5630,17 @@ impl TickWriterSink {
                 batch,
                 "table not keyed yet (boot DDL refused)",
                 cas_held_aside,
+                aux_held_aside,
             );
             return 0;
         }
         let Some(sender) = self.sender.as_mut() else {
-            self.rescue(batch, "no ILP sender (QuestDB unreachable)", cas_held_aside);
+            self.rescue(
+                batch,
+                "no ILP sender (QuestDB unreachable)",
+                cas_held_aside,
+                aux_held_aside,
+            );
             return 0;
         };
         // 2026-09-03: a bounded retry, the shape `DepthWriter` has carried on
@@ -5685,7 +5719,7 @@ impl TickWriterSink {
             }
             Err(err) => {
                 let why = format!("{err}"); // APPROVED: rescue arm after a flush already failed, never per row
-                self.rescue(batch, &why, cas_held_aside);
+                self.rescue(batch, &why, cas_held_aside, aux_held_aside);
                 0
             }
         }
@@ -5717,11 +5751,15 @@ impl TickWriterSink {
         };
         let spilled =
             spill_failed_ilp_to(&spec, self.encode_buf.as_bytes(), now, SPILL_SYNC_OFF_DRAIN);
-        // Wave-21: held `cas_snapshots` rows are never part of `ticks`/`tick_quotes`
-        // accepted writes, so they must never inflate `tick_conservation_ledger::not_landed`,
-        // `tv_ticks_dropped_total` (which pages `dhan_ticks_dropped`), or `tv_ticks_spilled_total`.
-        if table != GatedTable::CasSnapshots {
+        // Wave-21 / TICK-CONSERVE-01: held `cas_snapshots` rows never increment
+        // tick counters or ledger; held `feed_aux_packets` rows increment
+        // `tv_ticks_dropped_total`/`tv_ticks_spilled_total` but NEVER inflate
+        // `tick_conservation_ledger::not_landed_rows` (only `ticks` and
+        // `tick_quotes` are tracked by `note_row_appended` / `TICK_COUNT_TABLES`).
+        if matches!(table, GatedTable::Ticks | GatedTable::TickQuotes) {
             note_ticks_not_landed(self.feed, aux_rows);
+        }
+        if table != GatedTable::CasSnapshots {
             self.counters.dropped.increment(aux_rows as u64);
         }
         match spilled {
@@ -5791,7 +5829,13 @@ impl TickWriterSink {
     }
 
     /// Rescues a batch the network refused, exactly as `discard_pending` does.
-    fn rescue(&mut self, batch: &mut FlushBatch, why: &str, cas_already_set_aside: bool) {
+    fn rescue(
+        &mut self,
+        batch: &mut FlushBatch,
+        why: &str,
+        cas_already_set_aside: bool,
+        aux_already_set_aside: bool,
+    ) {
         let rows = batch.rows;
         if rows == 0 {
             return;
@@ -5804,6 +5848,12 @@ impl TickWriterSink {
         };
         let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
         let tick_rows = rows.saturating_sub(cas_total);
+        let aux_in_buf = if aux_already_set_aside {
+            0
+        } else {
+            batch.staged.aux_total()
+        };
+        let ledger_not_landed = tick_rows.saturating_sub(aux_in_buf);
         let payload_len = self.encode_buf.as_bytes().len();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5820,8 +5870,10 @@ impl TickWriterSink {
                     crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
                 }
                 note_rescue_outcome_ticks(true, (batch.min_seq, batch.max_seq), true);
+                if ledger_not_landed > 0 {
+                    note_ticks_not_landed(self.feed, ledger_not_landed);
+                }
                 if tick_rows > 0 {
-                    note_ticks_not_landed(self.feed, tick_rows);
                     self.counters.dropped.increment(tick_rows as u64);
                     self.counters.spilled.increment(tick_rows as u64);
                     error!(
@@ -5869,7 +5921,9 @@ impl TickWriterSink {
                     batch.rows = 0;
                     return;
                 }
-                note_ticks_not_landed(self.feed, tick_rows);
+                if ledger_not_landed > 0 {
+                    note_ticks_not_landed(self.feed, ledger_not_landed);
+                }
                 self.counters.dropped.increment(tick_rows as u64);
                 error!(
                     code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -8299,7 +8353,7 @@ mod spill_held_bytes_cache_tests {
             max_seq: 0,
             unbacked: true,
         };
-        sink.rescue(&mut empty_batch, "zero_rows", false);
+        sink.rescue(&mut empty_batch, "zero_rows", false, false);
 
         // CAS + tick Ok.
         let rescue_ok_dir = root.join("rescue_ok");
@@ -8313,7 +8367,7 @@ mod spill_held_bytes_cache_tests {
         sink.encode_buf.clear();
         let _ = mixed_ok.staged.encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = rescue_ok_dir.clone();
-        sink.rescue(&mut mixed_ok, "mixed_ok", false);
+        sink.rescue(&mut mixed_ok, "mixed_ok", false, false);
         assert_eq!(mixed_ok.rows, 0);
         assert!(
             std::fs::read_dir(&rescue_ok_dir)
@@ -8328,7 +8382,7 @@ mod spill_held_bytes_cache_tests {
             .staged
             .encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = blocker_file.clone();
-        sink.rescue(&mut cas_batch, "cas_only_err", false);
+        sink.rescue(&mut cas_batch, "cas_only_err", false, false);
         assert_eq!(cas_batch.rows, 0);
 
         // CAS + tick Err (both CAS DLQ rescue and tick loss error path).
@@ -8343,8 +8397,327 @@ mod spill_held_bytes_cache_tests {
             .staged
             .encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = blocker_file;
-        sink.rescue(&mut mixed_err, "mixed_err", false);
+        sink.rescue(&mut mixed_err, "mixed_err", false, false);
         assert_eq!(mixed_err.rows, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod wave58_tests {
+    use super::*;
+    use crate::feed_aux_persistence::{AuxPacketKind, AuxPacketRow};
+    use crate::tick_conservation_ledger::with_thread_not_landed_count;
+
+    fn sample_aux(seq: i64) -> AuxPacketRow {
+        AuxPacketRow::from_header(
+            AuxPacketKind::MarketStatus,
+            13,
+            0,
+            1_796_900_000_000_000_000,
+            seq,
+        )
+        .expect("aux row")
+    }
+
+    struct OptionalPriceDropRecorder(std::sync::Arc<AtomicU64>);
+
+    impl metrics::Recorder for OptionalPriceDropRecorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            if key.name() == "tv_tick_optional_price_dropped_total" {
+                metrics::Counter::from_arc(std::sync::Arc::<AtomicU64>::clone(&self.0))
+            } else {
+                metrics::Counter::noop()
+            }
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    #[test]
+    fn test_opt_price_rejects_negative_and_non_finite_boundaries() {
+        let base = ParsedTick {
+            security_id: 2885,
+            exchange_segment_code: 1,
+            last_traded_price: 1200.50,
+            exchange_timestamp: 1_796_900_000,
+            received_at_nanos: 1_796_880_200_000_000_000,
+            ..ParsedTick::default()
+        };
+
+        for (val, expected, expected_drops) in [
+            (-0.01_f32, None, 5_u64),
+            (-100.0_f32, None, 5_u64),
+            (f32::NEG_INFINITY, None, 5_u64),
+            (f32::INFINITY, None, 5_u64),
+            (f32::NAN, None, 5_u64),
+            (0.0_f32, None, 0_u64),
+            (-0.0_f32, None, 0_u64),
+            (0.01_f32, Some(0.01_f64), 0_u64),
+        ] {
+            let tick = ParsedTick {
+                day_open: val,
+                day_high: val,
+                day_low: val,
+                day_close: val,
+                average_traded_price: val,
+                ..base
+            };
+            let dropped = std::sync::Arc::new(AtomicU64::new(0));
+            let recorder = OptionalPriceDropRecorder(std::sync::Arc::clone(&dropped));
+            let row = metrics::with_local_recorder(&recorder, || {
+                TickRow::from_parsed_tick(&tick, 1).expect("valid LTP keeps tick")
+            });
+            assert_eq!(row.open, expected, "open for {val:?}");
+            assert_eq!(row.high, expected, "high for {val:?}");
+            assert_eq!(row.low, expected, "low for {val:?}");
+            assert_eq!(row.close, expected, "close for {val:?}");
+            assert_eq!(row.avg_price, expected, "avg_price for {val:?}");
+            assert_eq!(
+                dropped.load(Ordering::Relaxed),
+                expected_drops,
+                "tv_tick_optional_price_dropped_total delta for {val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tick_conserve_01_aux_rows_never_inflate_not_landed_rows() {
+        let root = std::env::temp_dir().join(format!(
+            "tv-w58-conserve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let spill_ok = root.join("spill_ok");
+        std::fs::create_dir_all(&spill_ok).expect("mkdir spill_ok");
+        let blocker = root.join("blocker_file");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker");
+
+        let mut quote_tick = tests::sample_tick();
+        quote_tick.received_at_nanos = 1_796_880_200_000_000_000;
+
+        // 1. `spill_on_drain` via `discard_pending` (no rescue split):
+        //    aux-only -> 0 not_landed; mixed 1 tick + 1 quote + 3 aux -> 2 not_landed.
+        let mut w = TickWriter::for_test(Feed::Dhan).with_spill_dir_for_test(spill_ok.clone());
+        w.append_aux(&sample_aux(1)).expect("aux 1");
+        w.append_aux(&sample_aux(2)).expect("aux 2");
+        let (dropped, not_landed) = with_thread_not_landed_count(|| w.discard_pending());
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            not_landed, 0,
+            "aux-only spill_on_drain must not touch ledger"
+        );
+
+        w.append_tick_with_seq(&quote_tick, 2).expect("tick");
+        w.append_tick_quote_with_seq(&quote_tick, 3).expect("quote");
+        w.append_aux(&sample_aux(4)).expect("aux 3");
+        w.append_aux(&sample_aux(5)).expect("aux 4");
+        w.append_aux(&sample_aux(6)).expect("aux 5");
+        let (dropped, not_landed) = with_thread_not_landed_count(|| w.discard_pending());
+        assert_eq!(dropped, 5);
+        assert_eq!(
+            not_landed, 2,
+            "mixed spill_on_drain counts only ticks + tick_quotes"
+        );
+
+        // 2. `discard_pending` WAL-deferral path (rescue queue disconnected + wal_defer_check=true):
+        let mut wal_w = TickWriter::for_test(Feed::Dhan)
+            .with_spill_dir_for_test(spill_ok.clone())
+            .with_wal_defer_check_for_test(|_, _, _| true);
+        let (rescue_sink, rescue_rx) = wal_w.split_rescue_offload();
+        drop(rescue_rx); // disconnect rescue queue to force WAL deferral
+        wal_w.append_aux(&sample_aux(10)).expect("wal aux 1");
+        wal_w.append_aux(&sample_aux(11)).expect("wal aux 2");
+        let (dropped, not_landed) = with_thread_not_landed_count(|| wal_w.discard_pending());
+        assert_eq!(dropped, 2);
+        assert_eq!(not_landed, 0, "aux-only WAL deferral must not touch ledger");
+
+        wal_w
+            .append_tick_with_seq(&quote_tick, 12)
+            .expect("wal tick");
+        wal_w
+            .append_tick_quote_with_seq(&quote_tick, 13)
+            .expect("wal quote");
+        wal_w.append_aux(&sample_aux(14)).expect("wal aux 3");
+        let (dropped, not_landed) = with_thread_not_landed_count(|| wal_w.discard_pending());
+        assert_eq!(dropped, 3);
+        assert_eq!(
+            not_landed, 2,
+            "mixed WAL deferral counts only ticks + tick_quotes"
+        );
+
+        // 3. `TickRescueSink::rescue` (both Ok spill and Err spill):
+        let mut rw = TickWriter::for_test(Feed::Dhan).with_spill_dir_for_test(spill_ok.clone());
+        let (rescue_sink_ok, rx_r) = rw.split_rescue_offload();
+        rw.append_aux(&sample_aux(20)).expect("r aux 1");
+        rw.append_aux(&sample_aux(21)).expect("r aux 2");
+        assert_eq!(rw.discard_pending(), 2);
+        let aux_r_batch = rx_r.try_recv().expect("aux rescue batch");
+        let ((), not_landed) = with_thread_not_landed_count(|| rescue_sink_ok.rescue(&aux_r_batch));
+        assert_eq!(
+            not_landed, 0,
+            "aux-only TickRescueSink Ok must not touch ledger"
+        );
+
+        rw.append_tick_with_seq(&quote_tick, 22).expect("r tick");
+        rw.append_tick_quote_with_seq(&quote_tick, 23)
+            .expect("r quote");
+        rw.append_aux(&sample_aux(24)).expect("r aux 3");
+        assert_eq!(rw.discard_pending(), 3);
+        let mixed_r_batch = rx_r.try_recv().expect("mixed rescue batch");
+        let ((), not_landed) =
+            with_thread_not_landed_count(|| rescue_sink_ok.rescue(&mixed_r_batch));
+        assert_eq!(
+            not_landed, 2,
+            "mixed TickRescueSink Ok counts only ticks + tick_quotes"
+        );
+
+        // Err spill on TickRescueSink:
+        let rescue_sink_err = TickRescueSink {
+            spill_dir: blocker.clone(),
+            ..rescue_sink
+        };
+        let ((), not_landed) =
+            with_thread_not_landed_count(|| rescue_sink_err.rescue(&aux_r_batch));
+        assert_eq!(
+            not_landed, 0,
+            "aux-only TickRescueSink Err must not touch ledger"
+        );
+        let ((), not_landed) =
+            with_thread_not_landed_count(|| rescue_sink_err.rescue(&mixed_r_batch));
+        assert_eq!(
+            not_landed, 2,
+            "mixed TickRescueSink Err counts only ticks + tick_quotes"
+        );
+
+        // 4. `TickWriterSink::set_aside_rows` and `TickWriterSink::rescue`:
+        let (mut prod, mut sink, rx_s) = TickWriter::for_test(Feed::Dhan)
+            .with_spill_dir_for_test(spill_ok.clone())
+            .split_for_offload();
+        prod.append_tick_with_seq(&quote_tick, 30).expect("s tick");
+        prod.append_tick_quote_with_seq(&quote_tick, 31)
+            .expect("s quote");
+        prod.append_aux(&sample_aux(32)).expect("s aux 1");
+        prod.append_aux(&sample_aux(33)).expect("s aux 2");
+        prod.flush().expect("flush s1");
+        let mut batch1 = rx_s.try_recv().expect("batch1");
+
+        // 4a. set_aside_rows for FeedAuxPackets -> 0; Ticks -> 3; TickQuotes -> 4.
+        sink.encode_buf.clear();
+        let aux_enc = batch1
+            .staged
+            .encode_tables_into(sink.feed, &mut sink.encode_buf, |t| {
+                t == crate::ilp_table_gate::GatedTable::FeedAuxPackets
+            });
+        assert_eq!(aux_enc, 2);
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.set_aside_rows(
+                &batch1,
+                aux_enc,
+                crate::ilp_table_gate::GatedTable::FeedAuxPackets,
+            );
+        });
+        assert_eq!(
+            not_landed, 0,
+            "set_aside_rows(FeedAuxPackets) must not touch ledger"
+        );
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.set_aside_rows(&batch1, 3, crate::ilp_table_gate::GatedTable::Ticks);
+        });
+        assert_eq!(not_landed, 3, "set_aside_rows(Ticks) must record ticks");
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.set_aside_rows(&batch1, 4, crate::ilp_table_gate::GatedTable::TickQuotes);
+        });
+        assert_eq!(
+            not_landed, 4,
+            "set_aside_rows(TickQuotes) must record tick_quotes"
+        );
+
+        // 4b. TickWriterSink::rescue with aux_already_set_aside = true:
+        //     `batch1.rows` holds ONLY the 2 tick+quote rows, while `batch1.staged.aux_total()` is 2.
+        //     Passing `aux_already_set_aside = true` must record all 2 tick+quote rows (not 0!).
+        sink.encode_buf.clear();
+        batch1.rows = batch1
+            .staged
+            .encode_tables_into(sink.feed, &mut sink.encode_buf, |t| {
+                t != crate::ilp_table_gate::GatedTable::FeedAuxPackets
+            });
+        assert_eq!(batch1.rows, 2);
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.rescue(&mut batch1, "held_aux_ok", false, true);
+        });
+        assert_eq!(
+            not_landed, 2,
+            "rescue with aux_already_set_aside=true must not subtract aux twice"
+        );
+
+        // 4c. TickWriterSink::rescue with aux_already_set_aside = false (Ok & Err):
+        prod.append_tick_with_seq(&quote_tick, 40).expect("s2 tick");
+        prod.append_tick_quote_with_seq(&quote_tick, 41)
+            .expect("s2 quote");
+        prod.append_aux(&sample_aux(42)).expect("s2 aux");
+        prod.flush().expect("flush s2");
+        let mut batch2 = rx_s.try_recv().expect("batch2");
+        sink.encode_buf.clear();
+        batch2.rows = batch2.staged.encode_into(sink.feed, &mut sink.encode_buf);
+        assert_eq!(batch2.rows, 3);
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.rescue(&mut batch2, "mixed_ok", false, false);
+        });
+        assert_eq!(not_landed, 2, "rescue Ok counts only ticks + tick_quotes");
+
+        // Aux-only Err spill on TickWriterSink::rescue:
+        prod.append_aux(&sample_aux(41)).expect("s3 aux");
+        prod.flush().expect("flush s3");
+        let mut batch3 = rx_s.try_recv().expect("batch3");
+        sink.encode_buf.clear();
+        batch3.rows = batch3.staged.encode_into(sink.feed, &mut sink.encode_buf);
+        assert_eq!(batch3.rows, 1);
+        sink.spill_dir = blocker;
+        let ((), not_landed) = with_thread_not_landed_count(|| {
+            sink.rescue(&mut batch3, "aux_only_err", false, false);
+        });
+        assert_eq!(
+            not_landed, 0,
+            "aux-only TickWriterSink::rescue Err must not touch ledger"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

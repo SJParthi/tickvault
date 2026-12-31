@@ -498,6 +498,10 @@ pub struct SealAbsorptionPipeline {
     rescue_scratch: RescueScratch,
     /// What the live drain did in the current candle-table suspicion episode.
     pub(crate) candle_episode: crate::candle_sink_view::CandleEpisodeNotes,
+    /// Pre-resolved handle for `tv_seal_drain_cap_saturated_total`, lazily
+    /// cached per pipeline so saturated drain cycles perform zero registry
+    /// lookups while preserving `metrics::with_local_recorder` test isolation.
+    pub(crate) drain_cap_saturated: Option<metrics::Counter>,
 }
 
 impl SealAbsorptionPipeline {
@@ -515,6 +519,7 @@ impl SealAbsorptionPipeline {
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
             candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
+            drain_cap_saturated: None,
         };
         pipeline.prefault_ring();
         // Plan item US1-C: map the spill ledger table now, so the first rescue
@@ -538,6 +543,7 @@ impl SealAbsorptionPipeline {
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
             candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
+            drain_cap_saturated: None,
         }
     }
 
@@ -560,6 +566,7 @@ impl SealAbsorptionPipeline {
             dlq_failure: FailureEpisode::default(),
             rescue_scratch: RescueScratch::default(),
             candle_episode: crate::candle_sink_view::CandleEpisodeNotes::default(),
+            drain_cap_saturated: None,
         }
     }
 
@@ -576,6 +583,12 @@ impl SealAbsorptionPipeline {
     #[must_use]
     pub fn dlq_handle(&self) -> Arc<SealDlqWriter> {
         Arc::clone(&self.dlq)
+    }
+
+    /// Non-blocking check for whether [`Self::sync_escalated`] has any pending
+    /// spill or DLQ sync (or lock contention). O(1).
+    pub(crate) fn has_pending_sync(&self) -> bool {
+        self.spill.has_pending_sync() || self.dlq.has_pending_sync()
     }
 
     /// Syncs what tiers 2 and 3 wrote since the last call: the spill day
@@ -1155,7 +1168,8 @@ mod tests {
         // Source scan: `new()` (the production constructor) runs the prefault.
         let src = include_str!("seal_absorption.rs");
         let start = src.find("    pub fn new() -> Self {").expect("new()");
-        let body = &src[start..start + 600];
+        let end = start + src[start..].find("\n    }\n").expect("end of new()");
+        let body = &src[start..end];
         assert!(
             body.contains("pipeline.prefault_ring();"),
             "new() no longer prefaults the ring"
@@ -2348,10 +2362,45 @@ mod tests {
             .expect("dlq append");
         assert!(p.spill_handle().has_unsynced_writes());
         assert!(p.dlq_handle().has_unsynced_writes());
+        assert!(p.has_pending_sync());
 
         assert!(p.sync_escalated(), "both syncs succeed");
         assert!(!p.spill_handle().has_unsynced_writes());
         assert!(!p.dlq_handle().has_unsynced_writes());
+        assert!(!p.has_pending_sync());
+        cleanup(&spill, &dlq);
+    }
+
+    #[test]
+    fn test_has_pending_sync_tracks_spill_and_dlq() {
+        let (spill, dlq) = temp_pair("has-pending-sync");
+        let mut p =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(1, spill.clone(), dlq.clone());
+        let now = jan1_noon_utc();
+        assert!(!p.has_pending_sync(), "fresh pipeline has nothing to sync");
+        assert!(!p.spill_handle().has_pending_sync());
+        assert!(!p.dlq_handle().has_pending_sync());
+
+        let s1 = mk_buffered_seal(13, 0, TfIndex::M1, 1_716_023_700, 100.0);
+        let s2 = mk_buffered_seal(25, 0, TfIndex::M1, 1_716_024_300, 200.0);
+        assert_eq!(p.submit(s1, now), SubmitOutcome::Buffered);
+        assert_eq!(p.submit(s2, now), SubmitOutcome::Spilled);
+        assert!(p.spill_handle().has_pending_sync());
+        assert!(p.has_pending_sync());
+        assert!(p.sync_escalated());
+        assert!(!p.has_pending_sync());
+
+        let record =
+            crate::seal_dlq::SealDlqRecord::from(&crate::seal_spill::SerializedSeal::from(
+                &mk_buffered_seal(51, 0, TfIndex::M1, 1_716_024_900, 300.0),
+            ));
+        p.dlq_handle()
+            .append_record(&record, now)
+            .expect("dlq append");
+        assert!(p.dlq_handle().has_pending_sync());
+        assert!(p.has_pending_sync());
+        assert!(p.sync_escalated());
+        assert!(!p.has_pending_sync());
         cleanup(&spill, &dlq);
     }
 

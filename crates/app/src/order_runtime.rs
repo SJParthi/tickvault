@@ -1425,6 +1425,41 @@ impl SelfTestState {
 // The runtime loop
 // ---------------------------------------------------------------------------
 
+/// Pre-resolved O(1) counter handles owned by [`BookState`] (resolved per
+/// runtime instance rather than global `OnceLock`, so unit tests with local
+/// recorders observe every increment cleanly).
+struct OrderRuntimeMetrics {
+    order_update_foreign_source: metrics::Counter,
+    order_update_consumed: metrics::Counter,
+    orphan_fill_updates: metrics::Counter,
+    unmappable_segment_marks: metrics::Counter,
+    paper_fills_resting: metrics::Counter,
+    paper_fills_deferred: metrics::Counter,
+    paper_fills_synthesized: metrics::Counter,
+}
+
+impl OrderRuntimeMetrics {
+    fn new() -> Self {
+        Self {
+            order_update_foreign_source: metrics::counter!(
+                "tv_order_update_events_total",
+                "outcome" => "foreign_source"
+            ),
+            order_update_consumed: metrics::counter!(
+                "tv_order_update_events_total",
+                "outcome" => "consumed"
+            ),
+            orphan_fill_updates: metrics::counter!("tv_oms_orphan_fill_updates_total"),
+            unmappable_segment_marks: metrics::counter!(
+                "tv_order_runtime_unmappable_segment_marks_total"
+            ),
+            paper_fills_resting: metrics::counter!("tv_paper_fills_resting_total"),
+            paper_fills_deferred: metrics::counter!("tv_paper_fills_deferred_total"),
+            paper_fills_synthesized: metrics::counter!("tv_paper_fills_synthesized_total"),
+        }
+    }
+}
+
 /// Book-side runtime state folded by the loop arms.
 struct BookState {
     /// Σ FillEvent net-lots mirror per COMPOSITE `(security_id, segment)`
@@ -1481,6 +1516,8 @@ struct BookState {
     sid_refused_count: u64,
     /// Diagnostic count of full `rebuild_pending_paper` passes since boot/daily reset.
     rebuild_pending_paper_calls: u64,
+    /// Pre-resolved O(1) counter handles for hot order-update & mark paths.
+    metrics: OrderRuntimeMetrics,
 }
 
 impl BookState {
@@ -1571,6 +1608,7 @@ impl BookState {
             restored_order_fold_baseline: HashMap::new(),
             sid_refused_count: 0,
             rebuild_pending_paper_calls: 0,
+            metrics: OrderRuntimeMetrics::new(),
         }
     }
 
@@ -2796,11 +2834,10 @@ async fn handle_order_update_event(
     // synthetic paper updates always stamp "P"). M3: the predicate is the
     // production `is_foreign_source` (unit-tested directly, no replica).
     if is_foreign_source(&update.source) {
-        metrics::counter!("tv_order_update_events_total", "outcome" => "foreign_source")
-            .increment(1);
+        book.metrics.order_update_foreign_source.increment(1);
         return;
     }
-    metrics::counter!("tv_order_update_events_total", "outcome" => "consumed").increment(1);
+    book.metrics.order_update_consumed.increment(1);
     let active_before = oms.active_order_count();
     let mut filled_canonical_id: Option<String> = None;
     let mut placed_close: Option<String> = None;
@@ -2831,7 +2868,7 @@ async fn handle_order_update_event(
                      live re-arm's WAL replay across a restart); the fill is NOT \
                      applied"
                 );
-                metrics::counter!("tv_oms_orphan_fill_updates_total").increment(1);
+                book.metrics.orphan_fill_updates.increment(1);
             }
         }
         Err(err) => {
@@ -2877,7 +2914,7 @@ async fn process_mark(
     // which is what the segment-less overload did for EVERY mark until
     // 2026-08-29, whatever segment the mark actually carried.
     let Some(mark_segment) = ExchangeSegment::from_byte(mark.segment_code) else {
-        metrics::counter!("tv_order_runtime_unmappable_segment_marks_total").increment(1);
+        book.metrics.unmappable_segment_marks.increment(1);
         return;
     };
     book.observe_segment(mark.security_id, mark.segment_code);
@@ -2975,7 +3012,7 @@ async fn process_mark(
                         .is_some_and(|o| !o.is_terminal() && !paper_limit_reached(o, mark.price))
             });
         if all_resting {
-            metrics::counter!("tv_paper_fills_resting_total").increment(ids.len() as u64);
+            book.metrics.paper_fills_resting.increment(ids.len() as u64);
             return;
         }
         let mut pending = std::mem::take(&mut book.pending_scratch);
@@ -3044,18 +3081,18 @@ async fn fill_paper_order(
     // fine), counted on its own. Checked on the borrowed order, so a resting
     // order costs no copy per mark.
     if mark.is_finite() && mark > 0.0 && !paper_limit_reached(order_ref, mark) {
-        metrics::counter!("tv_paper_fills_resting_total").increment(1);
+        book.metrics.paper_fills_resting.increment(1);
         return (false, None);
     }
     let order = order_ref.clone();
     let Some(synthetic) = synthesize_paper_fill(&order, mark, segment_code) else {
         // F20: zero/absent/non-finite mark — defer, retry on the next mark.
-        metrics::counter!("tv_paper_fills_deferred_total").increment(1);
+        book.metrics.paper_fills_deferred.increment(1);
         return (false, None);
     };
     match oms.handle_order_update(&synthetic) {
         Ok(Some(fill)) => {
-            metrics::counter!("tv_paper_fills_synthesized_total").increment(1);
+            book.metrics.paper_fills_synthesized.increment(1);
             let filled_order_id = fill.order_id.clone();
             let placed_close = if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
                 day_audit::note_filled(ctx, oms.is_dry_run(), &order, &fill);
@@ -3066,7 +3103,7 @@ async fn fill_paper_order(
             (true, placed_close)
         }
         Ok(None) => {
-            metrics::counter!("tv_paper_fills_deferred_total").increment(1);
+            book.metrics.paper_fills_deferred.increment(1);
             (true, None)
         }
         Err(err) => {
@@ -7841,5 +7878,36 @@ mod tests {
             daily_reset_secs_for_date(&cal, summer_tue),
             23 * 3600 + 35 * 60
         );
+    }
+
+    #[test]
+    fn test_wave58_book_state_pre_resolved_metrics_emit_under_local_recorder() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let book = BookState::new();
+            book.metrics.order_update_foreign_source.increment(2);
+            book.metrics.order_update_consumed.increment(3);
+            book.metrics.orphan_fill_updates.increment(1);
+            book.metrics.unmappable_segment_marks.increment(1);
+            book.metrics.paper_fills_resting.increment(4);
+            book.metrics.paper_fills_deferred.increment(1);
+            book.metrics.paper_fills_synthesized.increment(2);
+        });
+        let rendered = handle.render();
+        for expected in [
+            "tv_order_update_events_total{outcome=\"foreign_source\"} 2",
+            "tv_order_update_events_total{outcome=\"consumed\"} 3",
+            "tv_oms_orphan_fill_updates_total 1",
+            "tv_order_runtime_unmappable_segment_marks_total 1",
+            "tv_paper_fills_resting_total 4",
+            "tv_paper_fills_deferred_total 1",
+            "tv_paper_fills_synthesized_total 2",
+        ] {
+            assert!(
+                rendered.lines().any(|l| l == expected),
+                "missing pre-resolved series `{expected}` in:\n{rendered}"
+            );
+        }
     }
 }

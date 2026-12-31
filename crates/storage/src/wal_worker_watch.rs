@@ -87,6 +87,9 @@ pub enum WatchEdge {
 pub struct WalWorkerWatch {
     writer_stuck: bool,
     syncer_stuck: bool,
+    /// Cached gauge handle for `tv_ws_frame_spill_queue_bytes` (zero global
+    /// state; preserves `metrics::with_local_recorder` isolation in tests).
+    queue_bytes: Option<metrics::Gauge>,
 }
 
 impl WalWorkerWatch {
@@ -96,6 +99,7 @@ impl WalWorkerWatch {
         Self {
             writer_stuck: false,
             syncer_stuck: false,
+            queue_bytes: None,
         }
     }
 
@@ -124,7 +128,9 @@ impl WalWorkerWatch {
         let queued = queued_bytes_now();
         if let Some(bytes) = queued {
             // APPROVED: cast — a byte count far below 2^53, for a gauge.
-            metrics::gauge!("tv_ws_frame_spill_queue_bytes").set(bytes as f64);
+            self.queue_bytes
+                .get_or_insert_with(|| metrics::gauge!("tv_ws_frame_spill_queue_bytes"))
+                .set(bytes as f64);
         }
         let edges = self.judge(
             heartbeat_age_at(HotTask::WalWriter, now),
@@ -213,6 +219,96 @@ mod tests {
         watch_syncer(|| ran = true);
         assert!(ran);
         assert!(heartbeat_age_at(HotTask::WalSyncer, Instant::now()).is_some());
+    }
+
+    #[test]
+    fn test_publish_caches_queue_bytes_gauge_handle_across_calls() {
+        struct GaugeRecorder {
+            registrations: Arc<AtomicU64>,
+            sets: Arc<AtomicU64>,
+        }
+        struct GaugeHandle(Arc<AtomicU64>);
+        impl metrics::GaugeFn for GaugeHandle {
+            fn increment(&self, _: f64) {}
+            fn decrement(&self, _: f64) {}
+            fn set(&self, _: f64) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl metrics::Recorder for GaugeRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                metrics::Counter::noop()
+            }
+            fn register_gauge(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                if key.name() == "tv_ws_frame_spill_queue_bytes" {
+                    self.registrations.fetch_add(1, Ordering::Relaxed);
+                    metrics::Gauge::from_arc(Arc::new(GaugeHandle(Arc::clone(&self.sets))))
+                } else {
+                    metrics::Gauge::noop()
+                }
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let _counter = register_queued_bytes();
+        let registrations = Arc::new(AtomicU64::new(0));
+        let sets = Arc::new(AtomicU64::new(0));
+        let recorder = GaugeRecorder {
+            registrations: Arc::clone(&registrations),
+            sets: Arc::clone(&sets),
+        };
+        let mut watch = WalWorkerWatch::new();
+        let now = Instant::now();
+        metrics::with_local_recorder(&recorder, || {
+            watch.publish(now, true);
+            watch.publish(now, true);
+            watch.publish(now, true);
+        });
+        assert_eq!(
+            registrations.load(Ordering::Relaxed),
+            1,
+            "gauge handle must be resolved once per WalWorkerWatch"
+        );
+        assert_eq!(
+            sets.load(Ordering::Relaxed),
+            3,
+            "each publish call must update the cached gauge handle"
+        );
     }
 
     /// The three hooks the watch depends on, and the page it must not widen.

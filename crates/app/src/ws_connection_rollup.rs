@@ -573,23 +573,55 @@ pub const ROLLUP_RETRY_INTERVAL_SECS: u64 = 300;
 /// seconds since trading-day midnight, 15 minutes before the `00:35 D+1` stop).
 pub const ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST: u32 = 24 * 3_600 + 20 * 60;
 
+/// No rollup attempt starts after `16:15:00` IST (`58_500` s, 15 minutes before
+/// the `16:30` IST NSE-only scheduled daily stop under Quote 73).
+pub const ROLLUP_RETRY_DEADLINE_NSE_SECS_OF_DAY_IST: u32 =
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST - 15 * 60;
+
+/// Effective rollup retry deadline for the active MCX subscription mode. Pure, O(1).
+#[inline]
+const fn effective_rollup_retry_deadline_secs_for(mcx_enabled: bool) -> u32 {
+    if mcx_enabled {
+        ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST
+    } else {
+        ROLLUP_RETRY_DEADLINE_NSE_SECS_OF_DAY_IST
+    }
+}
+
 /// At most this many attempts per rollup per run (plan PR AL-2 review).
 pub const ROLLUP_MAX_ATTEMPTS: u32 = 8;
+
+/// [`rollup_attempt_is_final`] with explicit `mcx_enabled` flag for deterministic tests. Pure.
+#[inline]
+fn rollup_attempt_is_final_for(
+    retry_until_deadline: bool,
+    attempts_made: u32,
+    now_secs_of_day_ist: u32,
+    mcx_enabled: bool,
+) -> bool {
+    !retry_until_deadline
+        || attempts_made.saturating_add(1) >= ROLLUP_MAX_ATTEMPTS
+        || rollup_retry_delay_secs_for(now_secs_of_day_ist, mcx_enabled).is_none()
+}
 
 /// `true` when the attempt about to start is the last one: no retries
 /// (`retry_until_deadline` false, a past-day backfill), the attempt cap is
 /// reached (`attempts_made` already made, so this one is number
-/// `attempts_made + 1`), or another attempt would start after `00:20 D+1` IST.
-/// Pure.
+/// `attempts_made + 1`), or another attempt would start after the effective
+/// daily auto-stop retry deadline (`00:20 D+1` IST when MCX is enabled, or
+/// `16:15` IST under Quote 73 NSE-only stop). Pure.
 #[must_use]
 pub fn rollup_attempt_is_final(
     retry_until_deadline: bool,
     attempts_made: u32,
     now_secs_of_day_ist: u32,
 ) -> bool {
-    !retry_until_deadline
-        || attempts_made.saturating_add(1) >= ROLLUP_MAX_ATTEMPTS
-        || rollup_retry_delay_secs(now_secs_of_day_ist).is_none()
+    rollup_attempt_is_final_for(
+        retry_until_deadline,
+        attempts_made,
+        now_secs_of_day_ist,
+        tickvault_common::market_hours::mcx_subscription_enabled(),
+    )
 }
 
 /// Counter: one increment per rollup attempt result, label `outcome`
@@ -640,17 +672,27 @@ pub fn note_rollup_attempt(outcome: RollupAttemptOutcome) {
     metrics::counter!(ROLLUP_ATTEMPTS_COUNTER, "outcome" => outcome.label()).increment(1);
 }
 
-/// The wait before the next rollup attempt, or `None` when the next attempt
-/// would start after the `00:20 D+1` IST deadline (the current attempt is then
-/// the last). Post-midnight wall seconds `< 07:30 IST` normalize into the
-/// trading day's `86_400 + s` session tail. Pure, O(1).
-#[must_use]
-pub fn rollup_retry_delay_secs(now_secs_of_day_ist: u32) -> Option<u64> {
+/// [`rollup_retry_delay_secs`] with explicit `mcx_enabled` flag. Pure, O(1).
+#[inline]
+fn rollup_retry_delay_secs_for(now_secs_of_day_ist: u32, mcx_enabled: bool) -> Option<u64> {
     let session_secs =
         tickvault_common::session_window::session_secs_since_midnight_0730(now_secs_of_day_ist);
     let next_start = u64::from(session_secs).saturating_add(ROLLUP_RETRY_INTERVAL_SECS);
-    (next_start <= u64::from(ROLLUP_RETRY_DEADLINE_SECS_OF_DAY_IST))
-        .then_some(ROLLUP_RETRY_INTERVAL_SECS)
+    let deadline = effective_rollup_retry_deadline_secs_for(mcx_enabled);
+    (next_start <= u64::from(deadline)).then_some(ROLLUP_RETRY_INTERVAL_SECS)
+}
+
+/// The wait before the next rollup attempt, or `None` when the next attempt
+/// would start after the effective daily deadline (`00:20 D+1` IST when MCX is
+/// enabled, or `16:15` IST under Quote 73 NSE-only stop). Post-midnight wall
+/// seconds `< 07:30 IST` normalize into the trading day's `86_400 + s` session
+/// tail. Pure, O(1).
+#[must_use]
+pub fn rollup_retry_delay_secs(now_secs_of_day_ist: u32) -> Option<u64> {
+    rollup_retry_delay_secs_for(
+        now_secs_of_day_ist,
+        tickvault_common::market_hours::mcx_subscription_enabled(),
+    )
 }
 
 /// The current IST second of the day, from the wall clock.
@@ -1210,6 +1252,63 @@ mod tests {
         assert_eq!(made, ROLLUP_MAX_ATTEMPTS);
         // Near the 00:20 D+1 deadline (00:16 IST) the clock decides first.
         assert!(rollup_attempt_is_final(true, 0, 16 * 60));
+    }
+
+    #[test]
+    fn test_wave58_rollup_retry_deadline_scales_with_mcx_flag() {
+        assert_eq!(
+            ROLLUP_RETRY_DEADLINE_NSE_SECS_OF_DAY_IST,
+            16 * 3_600 + 15 * 60
+        );
+        // MCX paused (Quote 73, 16:30 IST EC2 stop -> 16:15 IST deadline):
+        assert_eq!(
+            rollup_retry_delay_secs_for(16 * 3_600 + 10 * 60, false),
+            Some(ROLLUP_RETRY_INTERVAL_SECS)
+        );
+        assert_eq!(
+            rollup_retry_delay_secs_for(16 * 3_600 + 10 * 60 + 1, false),
+            None
+        );
+        assert!(!rollup_attempt_is_final_for(
+            true,
+            0,
+            16 * 3_600 + 10 * 60,
+            false
+        ));
+        assert!(rollup_attempt_is_final_for(
+            true,
+            0,
+            16 * 3_600 + 11 * 60,
+            false
+        ));
+        // From 15:50 IST under Quote 73: 15:50, 15:55, 16:00, 16:05, 16:10, 16:15 -> 6 attempts,
+        // finalizing 15 minutes before the 16:30 IST EC2 stop.
+        let mut now = 15 * 3_600 + 50 * 60;
+        let mut attempts = 1;
+        while let Some(delay) = rollup_retry_delay_secs_for(now, false) {
+            now += u32::try_from(delay).unwrap_or(u32::MAX);
+            attempts += 1;
+        }
+        assert_eq!(attempts, 6);
+        assert_eq!(now, ROLLUP_RETRY_DEADLINE_NSE_SECS_OF_DAY_IST);
+
+        // MCX enabled (00:35 D+1 stop -> 00:20 D+1 deadline):
+        assert_eq!(
+            rollup_retry_delay_secs_for(16 * 3_600 + 15 * 60, true),
+            Some(ROLLUP_RETRY_INTERVAL_SECS)
+        );
+        assert_eq!(
+            rollup_retry_delay_secs_for(15 * 60, true),
+            Some(ROLLUP_RETRY_INTERVAL_SECS)
+        );
+        assert_eq!(rollup_retry_delay_secs_for(15 * 60 + 1, true), None);
+        assert!(!rollup_attempt_is_final_for(
+            true,
+            0,
+            16 * 3_600 + 15 * 60,
+            true
+        ));
+        assert!(rollup_attempt_is_final_for(true, 0, 16 * 60, true));
     }
 
     #[test]

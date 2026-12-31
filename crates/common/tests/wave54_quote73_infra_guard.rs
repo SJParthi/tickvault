@@ -961,3 +961,55 @@ fn test_wave54_quote73_parsers_and_detectors_are_bite_tested() {
     assert!(!stripped_quoted.contains("trailing hash comment"));
     assert!(!stripped_quoted.contains("trailing slash comment"));
 }
+
+#[test]
+fn test_wave58_market_open_readiness_boot_metric_is_shipped_by_emf() {
+    let tf = strip_hcl_comments(&read(
+        "deploy/aws/terraform/market-open-readiness-lambda.tf",
+    ));
+    let lambda_block = extract_named_block(
+        &tf,
+        r#"resource "aws_lambda_function" "market_open_readiness""#,
+    )
+    .expect("aws_lambda_function.market_open_readiness present");
+    let boot_metric = extract_quoted_attr(lambda_block, "BOOT_METRIC_NAME")
+        .expect("market_open_readiness must set BOOT_METRIC_NAME");
+
+    let emf = extract_emf_metric_names(&read("deploy/aws/cloudwatch-agent.json"));
+    assert!(
+        emf.contains(&boot_metric),
+        "Wave 58 lockstep guard: market-open-readiness-lambda.tf BOOT_METRIC_NAME (`{boot_metric}`) \
+         must be present in deploy/aws/cloudwatch-agent.json metric_selectors ({emf:?}), \
+         otherwise the 08:45 IST readiness check gets 0 datapoints and false-SOS pages every morning"
+    );
+    assert!(
+        !emf.contains("tv_boot_completed"),
+        "Quote 73 3-gauge EMF cap keeps tv_boot_completed off cloudwatch-agent.json"
+    );
+
+    // Rust fallback, statistic selection, and datapoint health check must stay in lockstep with Terraform.
+    let rs = read("crates/aws-lambdas/src/market_open_readiness.rs");
+    assert!(
+        rs.contains(&format!(
+            "pub const DEFAULT_BOOT_METRIC_NAME: &str = \"{boot_metric}\";"
+        )),
+        "market_open_readiness.rs DEFAULT_BOOT_METRIC_NAME must match Terraform BOOT_METRIC_NAME (`{boot_metric}`)"
+    );
+    assert!(
+        rs.contains(".stat(boot_metric_stat(metric_name))"),
+        "market_open_readiness.rs boot_metric_seen must select CloudWatch stat via boot_metric_stat(metric_name)"
+    );
+    assert!(
+        rs.contains("pub fn boot_metric_stat(") && rs.contains("\"Minimum\""),
+        "market_open_readiness.rs boot_metric_stat must query Minimum for health gauges (catches unbooted app AND persistently disconnected QuestDB)"
+    );
+    assert!(
+        rs.contains("pub fn boot_metric_healthy(")
+            && rs.contains("boot_metric_healthy(metric_name, result.values())"),
+        "market_open_readiness.rs boot_metric_seen must evaluate datapoints via boot_metric_healthy(metric_name, result.values())"
+    );
+    assert!(
+        !rs.contains(".stat(\"Maximum\")"),
+        "market_open_readiness.rs must not hardcode .stat(\"Maximum\"), which false-pages on 0.0 health gauges"
+    );
+}

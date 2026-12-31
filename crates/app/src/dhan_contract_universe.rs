@@ -2559,7 +2559,8 @@ pub fn build_spot_price_query(today_ist_nanos: i64) -> String {
     // morning out of this afternoon. See `SPOT_BACKSTOP_MAX_AGE_SECS`.
     format!(
         "SELECT security_id, segment, ltp, ts FROM ticks \
-         WHERE feed = 'dhan' AND ts >= {today_micros} AND ltp > 0 \
+         WHERE feed = 'dhan' AND segment IN ('IDX_I', 'NSE_EQ', 'MCX_COMM') \
+         AND ts >= {today_micros} AND ltp > 0 \
          LATEST ON ts PARTITION BY security_id, segment;"
     )
 }
@@ -4294,6 +4295,36 @@ fn hold_dialed_spots(spot: &mut HashMap<String, i64>, dialed: &HashMap<String, i
     }
 }
 
+/// Hard cap on a single QuestDB `/exec` spot-price response body (4 MiB).
+const SPOT_PRICE_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn spot_price_http_client() -> Result<&'static reqwest::Client, reqwest::Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(QUESTDB_EXEC_TIMEOUT_SECS))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+async fn read_spot_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(format!("spot price body exceeds {max_bytes}-byte cap"));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| format!("body: {err}"))? {
+        if !crate::rest_candle_fold::accumulate_capped(&mut body, &chunk, max_bytes) {
+            return Err(format!("spot price body exceeds {max_bytes}-byte cap"));
+        }
+    }
+    String::from_utf8(body).map_err(|err| format!("body utf-8: {err}"))
+}
+
 /// Reads each underlying's LAST price today from `ticks`, keyed on the I-P1-11
 /// composite.
 ///
@@ -4306,10 +4337,7 @@ pub async fn fetch_spot_prices(
     today_ist_nanos: i64,
 ) -> Option<HashMap<(u64, u8), i64>> {
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(QUESTDB_EXEC_TIMEOUT_SECS))
-        .build()
-    else {
+    let Ok(client) = spot_price_http_client() else {
         tracing::error!(
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
             source = "spot_backstop_client_build",
@@ -4324,18 +4352,21 @@ pub async fn fetch_spot_prices(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
-            Ok(b) => b,
-            Err(err) => {
-                tracing::error!(
-                    code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-                    source = "spot_backstop_unreadable",
-                    ?err,
-                    "contract universe: spot price response unreadable"
-                );
-                return None;
+        Ok(resp) if resp.status().is_success() => {
+            match read_spot_response_capped(resp, SPOT_PRICE_MAX_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::error!(
+                        code = tickvault_common::error_code::ErrorCode::WsGapConnectionState
+                            .code_str(),
+                        source = "spot_backstop_unreadable",
+                        ?err,
+                        "contract universe: spot price response unreadable"
+                    );
+                    return None;
+                }
             }
-        },
+        }
         Ok(resp) => {
             tracing::error!(
                 code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
@@ -6485,6 +6516,87 @@ mod tests {
         );
         assert!(sql.contains("ltp > 0"));
         assert!(sql.contains("feed = 'dhan'"));
+        assert!(
+            sql.contains("segment IN ('IDX_I', 'NSE_EQ', 'MCX_COMM')"),
+            "spot price query must exclude options/futures partitions: {sql}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave58_spot_price_client_shared_and_response_capped() {
+        let a = spot_price_http_client().expect("shared client");
+        let b = spot_price_http_client().expect("shared client");
+        assert!(
+            std::ptr::eq(a, b),
+            "spot_price_http_client must reuse OnceLock client"
+        );
+        assert_eq!(SPOT_PRICE_MAX_BODY_BYTES, 4 * 1024 * 1024);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let oversized_body = "x".repeat(128);
+            let chunk_ok_1 = r#"{"dataset":"#;
+            let chunk_ok_2 = "[]}";
+            let chunk_over = "x".repeat(40);
+            let responses = [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oversized_body}",
+                    oversized_body.len()
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:x}\r\n{chunk_ok_1}\r\n{:x}\r\n{chunk_ok_2}\r\n0\r\n\r\n",
+                    chunk_ok_1.len(),
+                    chunk_ok_2.len()
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:x}\r\n{chunk_over}\r\n{:x}\r\n{chunk_over}\r\n0\r\n\r\n",
+                    chunk_over.len(),
+                    chunk_over.len()
+                ),
+            ];
+
+            for resp in responses {
+                let (mut s, _) = listener.accept().await.expect("accept");
+                let mut buf = [0_u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/exec");
+
+        // 1. Oversized Content-Length header rejected immediately.
+        let resp = a.get(&url).send().await.expect("get content-length");
+        let err = read_spot_response_capped(resp, 64)
+            .await
+            .expect_err("oversized body rejected");
+        assert!(err.contains("64-byte cap"), "{err}");
+
+        // 2. Chunked response (no Content-Length) within max_bytes decodes valid UTF-8 JSON.
+        let resp = a.get(&url).send().await.expect("get chunked ok");
+        assert!(resp.content_length().is_none());
+        let text = read_spot_response_capped(resp, 64)
+            .await
+            .expect("chunked json within cap");
+        assert_eq!(text, r#"{"dataset":[]}"#);
+
+        // 3. Chunked response exceeding max_bytes rejected via accumulate_capped overflow.
+        let resp = a.get(&url).send().await.expect("get chunked oversized");
+        assert!(resp.content_length().is_none());
+        let err = read_spot_response_capped(resp, 64)
+            .await
+            .expect_err("oversized chunked body rejected");
+        assert!(err.contains("64-byte cap"), "{err}");
+
+        let _ = server.await;
     }
 
     /// The format production actually writes — segment NAMES, not codes.

@@ -553,7 +553,8 @@ fn drill_passed(files: &[DrillFileResult]) -> bool {
     files.iter().all(|f| f.problem.is_none()) && files.iter().any(|f| f.rows_found > 0)
 }
 
-/// The IST date in the first cell of a `max(ts)` answer. `Ok(None)` when
+/// The IST date in the first cell of a single-row timestamp answer
+/// (`SELECT ts ... ORDER BY ts DESC LIMIT 1` or `max(ts)`). `Ok(None)` when
 /// there is no row.
 fn first_cell_date(json: &str) -> Result<Option<NaiveDate>> {
     let rows = dataset(json)?;
@@ -583,8 +584,9 @@ impl OrderRecords {
         };
         let body = self
             .exec(&format!(
-                "SELECT max(ts) FROM {PARTITION_ARCHIVE_AUDIT_TABLE} \
-                 WHERE table_name = '{DRILL_SUMMARY_NAME}' AND outcome = '{}'{loaded}",
+                "SELECT ts FROM {PARTITION_ARCHIVE_AUDIT_TABLE} \
+                 WHERE table_name = '{DRILL_SUMMARY_NAME}' AND outcome = '{}'{loaded} \
+                 ORDER BY ts DESC LIMIT 1",
                 ArchiveOutcome::RestoreDrillPassed.as_str()
             ))
             .await?;

@@ -1087,6 +1087,35 @@ async fn try_prices(
     calendar: &TradingCalendar,
     now: NaiveDateTime,
 ) {
+    try_prices_with_nse_eq_enabled(
+        day,
+        dir,
+        url,
+        calendar,
+        now,
+        tickvault_common::market_hours::nse_equities_subscription_enabled(),
+    )
+    .await;
+}
+
+async fn try_prices_with_nse_eq_enabled(
+    day: &mut Day,
+    dir: &Path,
+    url: &str,
+    calendar: &TradingCalendar,
+    now: NaiveDateTime,
+    nse_eq_enabled: bool,
+) {
+    if !nse_eq_enabled {
+        if day.prices == Prices::Pending {
+            day.prices = Prices::Off;
+            info!(
+                "overnight check: NSE_EQ subscription paused (Quote 73); skipping NSE_EQ \
+                 price_check loop (contract compare is unaffected)"
+            );
+        }
+        return;
+    }
     let open = open_secs(calendar, day.date);
     let due = day.prices == Prices::Pending
         && now >= day.next_price_at

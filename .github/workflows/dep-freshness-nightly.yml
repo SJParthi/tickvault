@@ -223,6 +223,12 @@ jobs:
   # 2026-12-25 (Wave 42, Issue #2404): filter by `.created_at` instead of
   # `.updated_at` so GitHub's 90-day log retention sweep bumping `updated_at`
   # never resurrects 3-month-old archived runs as fresh regressions.
+  # 2026-12-31 (Wave 58, Issue #2404): inspect only the latest completed run
+  # per `(lane, event)` track (`per_page=1`, separating `mutation` `schedule`
+  # and `push` so a diff-only push run never masks a failed weekly sweep),
+  # keep the open `scheduled-lane-red` issue open whenever any track's latest
+  # run is still red even if `> 25h` old, and auto-close only when every track
+  # is green.
   report_red_lanes:
     name: Open an issue for scheduled lanes that did not finish green
     runs-on: ubuntu-24.04
@@ -237,12 +243,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          SINCE=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ); : > /tmp/red.md
+          SINCE=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ); : > /tmp/red.md; : > /tmp/any-red.md
           for lane in mutation bench full-test-nightly chaos-nightly fuzz safety security-audit secret-scan; do
-            events='event=schedule&'; if [ "$lane" = mutation ]; then events=; fi
-            gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?${events}branch=main&status=completed&per_page=30" --template '{{range .workflow_runs}}{{if and (ge .created_at "'"$SINCE"'") (ne .conclusion "success")}}- {{.name}} ended {{.conclusion}}: {{.html_url}}{{"\n"}}{{end}}{{end}}' >> /tmp/red.md || echo "- ${lane}: its runs could not be read" >> /tmp/red.md
-          done
-          if [ ! -s /tmp/red.md ]; then echo "every scheduled lane that finished since $SINCE is green"; exit 0; fi
-          cat /tmp/red.md; gh label create scheduled-lane-red --color B60205 --force
+            evs=schedule; if [ "$lane" = mutation ]; then evs="schedule push"; fi
+            for ev in $evs; do
+              if out=$(gh api "repos/${GH_REPO}/actions/workflows/${lane}.yml/runs?event=${ev}&branch=main&status=completed&per_page=1" --template '{{range .workflow_runs}}{{if (ne .conclusion "success")}}{{if (ge .created_at "'"$SINCE"'")}}NEW:- {{.name}} ({{.event}}) ended {{.conclusion}}: {{.html_url}}{{else}}OLD:{{.name}} ({{.event}}){{end}}{{end}}{{end}}'); then case "$out" in NEW:*) printf -- '%s\n' "${out#NEW:}" >> /tmp/red.md; echo "$lane" >> /tmp/any-red.md ;; OLD:*) echo "$out" >> /tmp/any-red.md ;; esac; else printf -- '- %s (%s): its runs could not be read\n' "$lane" "$ev" >> /tmp/red.md; echo "$lane" >> /tmp/any-red.md; fi
+            done; done
           num=$(gh issue list --state open --label scheduled-lane-red --limit 1 --json number --template '{{range .}}{{.number}}{{end}}')
-          if [ -n "$num" ]; then gh issue comment "$num" --body-file /tmp/red.md; else gh issue create --title "Scheduled test lanes did not finish green" --body-file /tmp/red.md --label scheduled-lane-red; fi
+          if [ ! -s /tmp/red.md ]; then if [ ! -s /tmp/any-red.md ] && [ -n "$num" ]; then gh issue close "$num" --comment "Every scheduled lane's latest run on main is green (checked $SINCE)."; elif [ -s /tmp/any-red.md ]; then cat /tmp/any-red.md; fi; echo "no new scheduled lane failures since $SINCE"; exit 0; fi
+          cat /tmp/red.md; gh label create scheduled-lane-red --color B60205 --force; if [ -n "$num" ]; then gh issue comment "$num" --body-file /tmp/red.md; else gh issue create --title "Scheduled test lanes did not finish green" --body-file /tmp/red.md --label scheduled-lane-red; fi

@@ -527,18 +527,36 @@ fn today_ist_date_string() -> String {
         .to_string()
 }
 
-/// One bounded, informational `/exec` row count for today's `order_audit`
-/// rows. Any failure → `None` (verdict Unverified, never a false number).
-async fn query_order_audit_db_count(questdb: &QuestDbConfig) -> Option<u64> {
-    let client = reqwest::Client::builder()
+/// Bounded `order_audit` count SQL for IST `day`. Every `order_audit` row
+/// stamps `ts` in IST wall-clock nanos with `trading_date_ist = ist_midnight(ts)`,
+/// so `[day 00:00, day+1 00:00)` prunes QuestDB to the single `DAY` partition.
+fn build_order_audit_db_count_sql(day: &str) -> String {
+    format!(
+        "select count(*) from order_audit \
+         where ts >= '{day}T00:00:00.000000Z' \
+         and ts < dateadd('d', 1, '{day}T00:00:00.000000Z') \
+         and trading_date_ist IN '{day}'"
+    )
+}
+
+fn reconcile_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Some(client);
+    }
+    let built = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(RECONCILE_QUERY_TIMEOUT_SECS))
         .build()
         .ok()?;
+    Some(CLIENT.get_or_init(|| built))
+}
+
+/// One bounded, informational `/exec` row count for today's `order_audit`
+/// rows. Any failure → `None` (verdict Unverified, never a false number).
+async fn query_order_audit_db_count(questdb: &QuestDbConfig) -> Option<u64> {
+    let client = reconcile_http_client()?;
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
-    let query = format!(
-        "select count(*) from order_audit where trading_date_ist IN '{}'",
-        today_ist_date_string()
-    );
+    let query = build_order_audit_db_count_sql(&today_ist_date_string());
     let resp = client
         .get(&url)
         .query(&[("query", query.as_str())])
@@ -1750,5 +1768,28 @@ mod tests {
         assert_eq!(stats.received.load(Ordering::Relaxed), 0);
         assert_eq!(stats.appended.load(Ordering::Relaxed), 0);
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_wave58_order_audit_db_count_sql_prunes_ts_partition_and_reuses_client() {
+        let sql = build_order_audit_db_count_sql("2026-12-31");
+        assert!(
+            sql.contains("ts >= '2026-12-31T00:00:00.000000Z'"),
+            "missing lower ts partition bound: {sql}"
+        );
+        assert!(
+            sql.contains("ts < dateadd('d', 1, '2026-12-31T00:00:00.000000Z')"),
+            "missing upper ts partition bound: {sql}"
+        );
+        assert!(
+            sql.contains("trading_date_ist IN '2026-12-31'"),
+            "missing trading_date_ist predicate: {sql}"
+        );
+        let a = reconcile_http_client().expect("shared client");
+        let b = reconcile_http_client().expect("shared client");
+        assert!(
+            std::ptr::eq(a, b),
+            "reconcile_http_client must reuse OnceLock client"
+        );
     }
 }

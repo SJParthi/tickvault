@@ -548,3 +548,129 @@ proptest! {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+#[test]
+fn test_decision_files_pre_resolves_counters_and_records_verdicts_and_holes() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Rec {
+        registrations: AtomicU64,
+        counts: Arc<Mutex<HashMap<String, u64>>>,
+    }
+    struct Handle {
+        counts: Arc<Mutex<HashMap<String, u64>>>,
+        key: String,
+    }
+    impl metrics::CounterFn for Handle {
+        fn increment(&self, value: u64) {
+            let mut m = self
+                .counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *m.entry(self.key.clone()).or_insert(0) += value;
+        }
+        fn absolute(&self, value: u64) {
+            let mut m = self
+                .counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.insert(self.key.clone(), value);
+        }
+    }
+    impl metrics::Recorder for Rec {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            self.registrations.fetch_add(1, Ordering::Relaxed);
+            let label = key
+                .labels()
+                .find(|l| l.key() == "copy")
+                .map_or("", |l| l.value());
+            let full = if label.is_empty() {
+                key.name().to_owned()
+            } else {
+                format!("{}:{label}", key.name())
+            };
+            metrics::Counter::from_arc(Arc::new(Handle {
+                counts: Arc::clone(&self.counts),
+                key: full,
+            }))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    let d = dir("preresolved-counters");
+    let rec = Rec::default();
+    let mut files = metrics::with_local_recorder(&rec, || DecisionFiles::new(d.clone(), "c"));
+    assert_eq!(
+        rec.registrations.load(Ordering::Relaxed),
+        3,
+        "dropped, kept, and hole counters are resolved once at construction"
+    );
+    metrics::with_local_recorder(&rec, || {
+        files.write(&[SEQ0, (SEQ0 + 1) | DROPPED_BIT, SEQ0 + 2], None);
+        files.write(
+            &[(SEQ0 + 3) | DROPPED_BIT],
+            Some(Hole {
+                low_seq: SEQ0 + 4,
+                high_seq: SEQ0 + 5,
+                words: 2,
+            }),
+        );
+    });
+    assert_eq!(
+        rec.registrations.load(Ordering::Relaxed),
+        3,
+        "writes must perform zero additional registry lookups"
+    );
+    let snap = rec
+        .counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        snap.get(&format!("{COPY_DECISIONS_COUNTER}:kept")).copied(),
+        Some(2)
+    );
+    assert_eq!(
+        snap.get(&format!("{COPY_DECISIONS_COUNTER}:dropped"))
+            .copied(),
+        Some(2)
+    );
+    assert_eq!(snap.get(COPY_DECISIONS_HOLE_COUNTER).copied(), Some(2));
+    let _ = std::fs::remove_dir_all(&d);
+}

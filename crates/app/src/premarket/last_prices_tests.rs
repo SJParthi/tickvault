@@ -75,3 +75,46 @@ fn test_answered_keeps_only_a_good_answer_of_the_same_day() {
     assert!(answered(Some(&check(LineState::NeedsLook)), day(2026, 12, 24)).is_none());
     assert!(answered(None, day(2026, 12, 24)).is_none());
 }
+
+#[test]
+fn test_wave58_giftnifty_idx_i_exempt_from_last_prices_bar_check_but_same_id_on_nse_eq_is_not() {
+    let last = day(2026, 12, 30);
+    let gift_id = tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID;
+
+    assert!(is_non_ticking_spot(gift_id, "IDX_I"));
+    assert!(!is_non_ticking_spot(gift_id, "NSE_EQ"));
+    assert!(!is_non_ticking_spot(13, "IDX_I"));
+
+    // Quote 73: listened contains NIFTY + GIFTNIFTY (IDX_I); only NIFTY has a 14:15 bar.
+    let listened_with_gift = HashMap::from([
+        ((13, "IDX_I".to_owned()), "NIFTY".to_owned()),
+        ((gift_id, "IDX_I".to_owned()), "GIFTNIFTY".to_owned()),
+    ]);
+    let have_nifty = HashSet::from([(13, "IDX_I".to_owned())]);
+    let res = judge(last, &listened_with_gift, &have_nifty);
+    assert_eq!(res.state, LineState::Good);
+    assert!(res.text.starts_with("1 of 1 shares"), "{}", res.text);
+    assert!(res.details.is_empty(), "{:?}", res.details);
+
+    // Same numeric security_id on NSE_EQ is a different instrument and MUST still require a bar.
+    let listened_with_eq_5024 = HashMap::from([
+        ((13, "IDX_I".to_owned()), "NIFTY".to_owned()),
+        ((gift_id, "IDX_I".to_owned()), "GIFTNIFTY".to_owned()),
+        ((gift_id, "NSE_EQ".to_owned()), "EQ5024".to_owned()),
+    ]);
+    let eq_missing = judge(last, &listened_with_eq_5024, &have_nifty);
+    assert_eq!(eq_missing.state, LineState::NeedsLook);
+    assert!(
+        eq_missing.text.starts_with("1 of 2 shares"),
+        "{}",
+        eq_missing.text
+    );
+    assert_eq!(eq_missing.details, ["None for: EQ5024"]);
+
+    // Listened containing ONLY GIFTNIFTY leaves 0 expected instruments ("nothing is never good").
+    let only_gift = HashMap::from([((gift_id, "IDX_I".to_owned()), "GIFTNIFTY".to_owned())]);
+    assert_eq!(
+        judge(last, &only_gift, &have_nifty).state,
+        LineState::NeedsLook
+    );
+}

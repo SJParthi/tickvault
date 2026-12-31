@@ -22,7 +22,7 @@
 //!   EC2_INSTANCE_ID       — the tv-app instance to check
 //!   ALERTS_TOPIC_ARN      — operator's tv_alerts SNS topic for Telegram
 //!   METRIC_NAMESPACE      — Tickvault/Prod
-//!   BOOT_METRIC_NAME      — tv_boot_completed
+//!   BOOT_METRIC_NAME      — tv_questdb_disconnected_seconds (Quote 73 3-gauge EMF)
 //!   METRIC_HOST           — tickvault-prod (the scrape host dimension)
 //!   BOOT_LOOKBACK_MINUTES — boot-metric freshness window (default 10)
 //!   LOG_LEVEL             — INFO (default) / DEBUG / WARNING
@@ -82,6 +82,7 @@ use crate::time::IST_OFFSET_SECS;
 /// which source-scans this exact line: move all three together.
 pub const HOLIDAY_SELF_STOP_EARLIEST_IST_MINUTES: u32 = 8 * 60 + 25;
 
+pub const DEFAULT_BOOT_METRIC_NAME: &str = "tv_questdb_disconnected_seconds";
 pub const DEFAULT_BOOT_LOOKBACK_MINUTES: i64 = 10;
 
 // Verdicts (pure-string constants so tests assert on them)
@@ -349,7 +350,40 @@ async fn instance_state(
     (state, launch, false)
 }
 
-/// Return (boot metric >= 1 in the lookback window, probe_error).
+/// CloudWatch statistic used to verify that `metric_name` was published and
+/// healthy in the lookback window.
+///
+/// `tv_boot_completed` is a 1.0 flag gauge (`Maximum >= 1.0` confirms boot).
+/// Health gauges shipped under Quote 73's 3-gauge EMF cap (such as
+/// `tv_questdb_disconnected_seconds`) emit `0.0` when healthy and `> 0.0`
+/// while degraded, so querying `Minimum` catches BOTH an unbooted app (zero
+/// datapoints) AND a persistently disconnected QuestDB (`> 0.0` across the
+/// entire 10-minute lookback) at `$0.00` extra cost.
+pub fn boot_metric_stat(metric_name: &str) -> &'static str {
+    if metric_name == "tv_boot_completed" {
+        "Maximum"
+    } else {
+        "Minimum"
+    }
+}
+
+/// Evaluates whether the CloudWatch datapoints returned for `metric_name`
+/// prove a healthy boot within the lookback window.
+///
+/// - `"tv_boot_completed"`: requires at least one finite datapoint `>= 1.0`.
+/// - Health gauges (such as `"tv_questdb_disconnected_seconds"` queried with
+///   `Minimum`): requires at least one finite datapoint `== 0.0`, so empty
+///   datapoints, `NaN`, negative values, or persistent `> 0.0` disconnect
+///   readings all fail closed (`false` -> `NOT_BOOTED_PAGE`).
+pub fn boot_metric_healthy(metric_name: &str, values: &[f64]) -> bool {
+    if metric_name == "tv_boot_completed" {
+        values.iter().any(|v| v.is_finite() && *v >= 1.0)
+    } else {
+        values.iter().any(|v| v.is_finite() && *v == 0.0)
+    }
+}
+
+/// Return (healthy boot metric seen in the lookback window, probe_error).
 /// Legacy parity: `_boot_metric_seen`. UNPROVEN until deploy.
 async fn boot_metric_seen(
     cw: &aws_sdk_cloudwatch::Client,
@@ -372,7 +406,7 @@ async fn boot_metric_seen(
     let stat = aws_sdk_cloudwatch::types::MetricStat::builder()
         .metric(metric)
         .period(60)
-        .stat("Maximum")
+        .stat(boot_metric_stat(metric_name))
         .build();
     let query = aws_sdk_cloudwatch::types::MetricDataQuery::builder()
         .id("boot")
@@ -399,7 +433,7 @@ async fn boot_metric_seen(
         }
     };
     for result in resp.metric_data_results() {
-        if result.values().iter().any(|v| *v >= 1.0) {
+        if boot_metric_healthy(metric_name, result.values()) {
             return (true, false);
         }
     }
@@ -420,7 +454,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     let namespace =
         std::env::var("METRIC_NAMESPACE").unwrap_or_else(|_| "Tickvault/Prod".to_string());
     let metric_name =
-        std::env::var("BOOT_METRIC_NAME").unwrap_or_else(|_| "tv_boot_completed".to_string());
+        std::env::var("BOOT_METRIC_NAME").unwrap_or_else(|_| DEFAULT_BOOT_METRIC_NAME.to_string());
     let host = std::env::var("METRIC_HOST").unwrap_or_else(|_| "tickvault-prod".to_string());
     let lookback_minutes = std::env::var("BOOT_LOOKBACK_MINUTES")
         .ok()
@@ -920,5 +954,63 @@ mod tests {
             classify_readiness("stopped", None, false, false, now),
             NOT_RUNNING_PAGE
         );
+    }
+
+    #[test]
+    fn test_boot_metric_stat_uses_minimum_for_health_gauge_and_maximum_for_boot_completed() {
+        assert_eq!(DEFAULT_BOOT_METRIC_NAME, "tv_questdb_disconnected_seconds");
+        assert_eq!(boot_metric_stat("tv_boot_completed"), "Maximum");
+        assert_eq!(boot_metric_stat(DEFAULT_BOOT_METRIC_NAME), "Minimum");
+        assert_eq!(
+            boot_metric_stat("tv_questdb_disconnected_seconds"),
+            "Minimum"
+        );
+        assert_eq!(
+            boot_metric_stat("tv_questdb_wal_suspended_tables"),
+            "Minimum"
+        );
+        assert_eq!(
+            boot_metric_stat("tv_dhan_feed_last_tick_age_secs"),
+            "Minimum"
+        );
+        assert_eq!(boot_metric_stat(""), "Minimum");
+    }
+
+    #[test]
+    fn test_boot_metric_healthy_handles_boot_completed_and_disconnected_seconds() {
+        // Default health gauge (`tv_questdb_disconnected_seconds` queried with `Minimum`):
+        // empty (unbooted), persistently disconnected (`> 0.0`), `NaN`, non-finite, and
+        // negative values all fail closed (`false` -> NOT_BOOTED_PAGE); any finite `0.0`
+        // datapoint proves the app booted and connected to QuestDB.
+        assert!(!boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[]));
+        assert!(boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[0.0]));
+        assert!(!boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[15.0]));
+        assert!(boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[15.0, 0.0]));
+        assert!(!boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[f64::NAN]));
+        assert!(!boot_metric_healthy(
+            DEFAULT_BOOT_METRIC_NAME,
+            &[f64::INFINITY]
+        ));
+        assert!(!boot_metric_healthy(
+            DEFAULT_BOOT_METRIC_NAME,
+            &[f64::NEG_INFINITY]
+        ));
+        assert!(!boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[-1.0]));
+        assert!(!boot_metric_healthy(DEFAULT_BOOT_METRIC_NAME, &[1.0]));
+
+        // Legacy/explicit `tv_boot_completed` (queried with `Maximum`):
+        // requires at least one finite datapoint `>= 1.0`.
+        assert!(!boot_metric_healthy("tv_boot_completed", &[]));
+        assert!(!boot_metric_healthy("tv_boot_completed", &[0.0]));
+        assert!(boot_metric_healthy("tv_boot_completed", &[1.0]));
+        assert!(boot_metric_healthy("tv_boot_completed", &[15.0]));
+        assert!(boot_metric_healthy("tv_boot_completed", &[15.0, 0.0]));
+        assert!(!boot_metric_healthy("tv_boot_completed", &[f64::NAN]));
+        assert!(!boot_metric_healthy("tv_boot_completed", &[f64::INFINITY]));
+        assert!(!boot_metric_healthy(
+            "tv_boot_completed",
+            &[f64::NEG_INFINITY]
+        ));
+        assert!(!boot_metric_healthy("tv_boot_completed", &[-1.0]));
     }
 }

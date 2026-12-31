@@ -135,8 +135,10 @@ fn qdb(csv: &'static str, rows: u64, lagging: Vec<&'static str>) -> Responder {
         if req.target.contains("ALTER TABLE partition_archive_audit") {
             return (200, Vec::new(), b"{\"ddl\":\"OK\"}".to_vec());
         }
-        if req.target.contains("max(ts)") && req.target.contains("restore_drill_passed") {
-            let body = "{\"columns\":[{\"name\":\"max\"}],\"dataset\":[[null]]}";
+        if req.target.contains("ORDER BY ts DESC LIMIT 1")
+            && req.target.contains("restore_drill_passed")
+        {
+            let body = "{\"columns\":[{\"name\":\"ts\"}],\"dataset\":[]}";
             return (200, Vec::new(), body.as_bytes().to_vec());
         }
         inner(req)
@@ -513,6 +515,54 @@ async fn test_run_restore_drill_and_last_drill_pass_never_call_a_partial_read_a_
         "a read-only drill touches no table"
     );
     assert_eq!(r.records.last_drill_pass(true).await.expect("ask"), None);
+    let qdb_queries: Vec<String> = r
+        .qdb_log
+        .lock()
+        .expect("log")
+        .iter()
+        .map(|q| q.target.clone())
+        .collect();
+    assert!(
+        qdb_queries.iter().any(|t| {
+            t.contains("SELECT ts FROM partition_archive_audit")
+                && t.contains("ORDER BY ts DESC LIMIT 1")
+                && !t.contains("max(ts)")
+        }),
+        "last_drill_pass must use bounded ORDER BY ts DESC LIMIT 1 query: {qdb_queries:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_last_drill_pass_parses_single_row_desc_limit_1_timestamp() {
+    let inner = qdb(ORDERS, 2, vec![]);
+    let questdb: Responder = Arc::new(move |req: &SeenRequest| {
+        if req.target.contains("ORDER BY ts DESC LIMIT 1")
+            && req.target.contains("restore_drill_passed")
+        {
+            let body =
+                "{\"columns\":[{\"name\":\"ts\"}],\"dataset\":[[\"2026-12-24T16:05:00.000000Z\"]]}";
+            return (200, Vec::new(), body.as_bytes().to_vec());
+        }
+        inner(req)
+    });
+    let r = rig(questdb, sealed_bodies(ORDERS, 2)).await;
+    assert_eq!(
+        r.records.last_drill_pass(false).await.expect("ask"),
+        NaiveDate::from_ymd_opt(2026, 12, 24)
+    );
+    assert_eq!(
+        r.records.last_drill_pass(true).await.expect("ask load"),
+        NaiveDate::from_ymd_opt(2026, 12, 24)
+    );
+    let log = r.qdb_log.lock().expect("log");
+    assert_eq!(log.len(), 2);
+    assert!(!log[0].target.contains("load=true"));
+    assert!(log[1].target.contains("load=true"));
+    assert!(log.iter().all(|q| {
+        q.target.contains("SELECT ts FROM partition_archive_audit")
+            && q.target.contains("ORDER BY ts DESC LIMIT 1")
+            && !q.target.contains("max(ts)")
+    }));
 }
 
 /// Regression (2026-12-24): a row written after the seal (a late expiry

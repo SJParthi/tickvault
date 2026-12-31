@@ -108,11 +108,11 @@ impl RawTick {
         capture_seq: i64,
     ) -> Result<Self, TickRowError> {
         let security_id = checked_tick_identity(tick)?;
-        // The same non-finite test, counter and order as `opt_price` in
+        // The same non-finite/negative test, counter and order as `opt_price` in
         // `TickRow::from_parsed_tick` (open, high, low, close, then average).
-        // `0.0` is the value that row maps to NULL.
+        // `0.0` is the documented not-carried sentinel that maps to NULL.
         let opt_price = |v: f32| {
-            if v.is_finite() {
+            if v.is_finite() && v >= 0.0 {
                 v
             } else {
                 note_non_finite_optional_price(
@@ -195,7 +195,7 @@ impl RawTick {
         let qty = |i: usize| self.quantities.get(i).copied().unwrap_or(0);
         let opt_price = |i: usize| {
             let v = price(i);
-            (v != 0.0).then(|| tick_price_f64(v))
+            (v.is_finite() && v > 0.0).then(|| tick_price_f64(v))
         };
         let opt_qty = |i: usize| {
             let v = qty(i);

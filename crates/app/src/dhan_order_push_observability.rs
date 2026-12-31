@@ -53,34 +53,105 @@ const DHAN_ORDER_PUSH_RESPAWN_STABILITY_SECS: u64 = 60;
 // Pure mapping helpers (unit-tested below)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum OrderStatusBucket {
+    Transit = 0,
+    Pending = 1,
+    Traded = 2,
+    PartTraded = 3,
+    Rejected = 4,
+    Cancelled = 5,
+    Expired = 6,
+    Triggered = 7,
+    Closed = 8,
+    Other = 9,
+}
+
+impl OrderStatusBucket {
+    const ALL: [Self; 10] = [
+        Self::Transit,
+        Self::Pending,
+        Self::Traded,
+        Self::PartTraded,
+        Self::Rejected,
+        Self::Cancelled,
+        Self::Expired,
+        Self::Triggered,
+        Self::Closed,
+        Self::Other,
+    ];
+
+    fn from_status(status: &str) -> Self {
+        if status.eq_ignore_ascii_case("TRANSIT") {
+            Self::Transit
+        } else if status.eq_ignore_ascii_case("PENDING") {
+            Self::Pending
+        } else if status.eq_ignore_ascii_case("TRADED") {
+            Self::Traded
+        } else if status.eq_ignore_ascii_case("PART_TRADED")
+            || status.eq_ignore_ascii_case("PARTIALLY_FILLED")
+        {
+            Self::PartTraded
+        } else if status.eq_ignore_ascii_case("REJECTED") {
+            Self::Rejected
+        } else if status.eq_ignore_ascii_case("CANCELLED") {
+            Self::Cancelled
+        } else if status.eq_ignore_ascii_case("EXPIRED") {
+            Self::Expired
+        } else if status.eq_ignore_ascii_case("TRIGGERED") {
+            Self::Triggered
+        } else if status.eq_ignore_ascii_case("CLOSED") {
+            Self::Closed
+        } else {
+            Self::Other
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Transit => "transit",
+            Self::Pending => "pending",
+            Self::Traded => "traded",
+            Self::PartTraded => "part_traded",
+            Self::Rejected => "rejected",
+            Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
+            Self::Triggered => "triggered",
+            Self::Closed => "closed",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Pre-resolved O(1) handles for `tv_dhan_order_updates_total{status}`,
+/// constructed per consumer task (not global `OnceLock`) so tests with local
+/// recorders observe increments cleanly.
+struct DhanOrderPushStatusCounters {
+    by_status: [metrics::Counter; OrderStatusBucket::ALL.len()],
+}
+
+impl DhanOrderPushStatusCounters {
+    fn new() -> Self {
+        Self {
+            by_status: OrderStatusBucket::ALL.map(|bucket| {
+                metrics::counter!("tv_dhan_order_updates_total", "status" => bucket.label())
+            }),
+        }
+    }
+
+    #[inline]
+    fn inc(&self, status: &str) {
+        self.by_status[OrderStatusBucket::from_status(status) as usize].increment(1);
+    }
+}
+
 /// Bounded, STATIC counter-label slug for a raw Dhan order-status string.
 /// The known WS vocabulary (annexure rule 6 + the order-update WS subset)
 /// maps to fixed labels; anything else is `other` — label cardinality can
 /// never grow with hostile/drifted wire strings.
 fn order_status_label(status: &str) -> &'static str {
-    if status.eq_ignore_ascii_case("TRANSIT") {
-        "transit"
-    } else if status.eq_ignore_ascii_case("PENDING") {
-        "pending"
-    } else if status.eq_ignore_ascii_case("TRADED") {
-        "traded"
-    } else if status.eq_ignore_ascii_case("PART_TRADED")
-        || status.eq_ignore_ascii_case("PARTIALLY_FILLED")
-    {
-        "part_traded"
-    } else if status.eq_ignore_ascii_case("REJECTED") {
-        "rejected"
-    } else if status.eq_ignore_ascii_case("CANCELLED") {
-        "cancelled"
-    } else if status.eq_ignore_ascii_case("EXPIRED") {
-        "expired"
-    } else if status.eq_ignore_ascii_case("TRIGGERED") {
-        "triggered"
-    } else if status.eq_ignore_ascii_case("CLOSED") {
-        "closed"
-    } else {
-        "other"
-    }
+    OrderStatusBucket::from_status(status).label()
 }
 
 /// Best-fit onto the EXISTING `OrderAuditEvent` vocabulary (a DEDUP-keyed
@@ -305,12 +376,12 @@ async fn run_dhan_order_push_consumer(
     // Audit PR42b: after the ensure (no-op if the order consumer started it).
     spawn_audit_spill_drain_once(AuditSpillTable::OrderAudit, &questdb);
     let mut writer = OrderAuditWriter::new(&questdb);
+    let status_counters = DhanOrderPushStatusCounters::new();
     info!("dhan order push: paper-mode consumer draining (receive-only; no Telegram)");
     loop {
         match rx.recv().await {
             Ok(update) => {
-                let status = order_status_label(&update.status);
-                metrics::counter!("tv_dhan_order_updates_total", "status" => status).increment(1);
+                status_counters.inc(&update.status);
                 let ts_ist_nanos = now_ist_nanos();
                 // Full-fidelity capture lane (additive, best-effort) —
                 // BEFORE the blocking audit flush so a slow QuestDB leg
@@ -687,5 +758,31 @@ mod tests {
             ist_midnight_nanos(midnight + NANOS_PER_DAY),
             midnight + NANOS_PER_DAY
         );
+    }
+
+    #[test]
+    fn test_wave58_dhan_order_push_status_counters_emit_under_local_recorder() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let counters = DhanOrderPushStatusCounters::new();
+            counters.inc("TRADED");
+            counters.inc("traded");
+            counters.inc("PARTIALLY_FILLED");
+            counters.inc("CANCELLED");
+            counters.inc("UNKNOWN_STATUS");
+        });
+        let rendered = handle.render();
+        for expected in [
+            "tv_dhan_order_updates_total{status=\"traded\"} 2",
+            "tv_dhan_order_updates_total{status=\"part_traded\"} 1",
+            "tv_dhan_order_updates_total{status=\"cancelled\"} 1",
+            "tv_dhan_order_updates_total{status=\"other\"} 1",
+        ] {
+            assert!(
+                rendered.lines().any(|l| l == expected),
+                "missing pre-resolved series `{expected}` in:\n{rendered}"
+            );
+        }
     }
 }

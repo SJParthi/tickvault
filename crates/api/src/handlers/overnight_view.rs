@@ -118,10 +118,12 @@ mod tests {
 
     #[test]
     fn test_note_names_the_shares_and_never_outgrows_the_wire() {
-        let list = |n: u64| FnoUnderlyings {
-            names: (0..n)
-                .map(|id| ((id, 1), format!("LONGSYMBOL{id:03}")))
-                .collect(),
+        let list = |n: u64| {
+            FnoUnderlyings::from_names(
+                (0..n)
+                    .map(|id| ((id, 1), format!("LONGSYMBOL{id:03}")))
+                    .collect(),
+            )
         };
         let none = HashSet::new();
         assert_eq!(note("basis", &none, &list(3)), "basis");

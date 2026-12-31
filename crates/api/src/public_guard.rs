@@ -119,13 +119,43 @@ const ENDPOINT_LABELS: [&str; 9] = [
     "other",
 ];
 
+fn build_rate_limit_counters() -> [metrics::Counter; ENDPOINT_LABELS.len()] {
+    std::array::from_fn(|i| metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => ENDPOINT_LABELS[i]))
+}
+
+#[cfg(not(test))]
+static RATE_LIMITED_COUNTERS: std::sync::OnceLock<[metrics::Counter; ENDPOINT_LABELS.len()]> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn inc_rate_limited(endpoint_idx: usize) {
+    #[cfg(not(test))]
+    {
+        RATE_LIMITED_COUNTERS.get_or_init(build_rate_limit_counters)[endpoint_idx].increment(1);
+    }
+    #[cfg(test)]
+    {
+        metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => ENDPOINT_LABELS[endpoint_idx])
+            .increment(1);
+    }
+}
+
 /// Registers the refusal counter at 0 for every endpoint. A series first
 /// created by a refusal loses that refusal as the metrics agent's baseline,
 /// and until then its absence cannot be told from "never refused". Cold, once
 /// per router build.
 pub(crate) fn register_rate_limit_counters() {
-    for endpoint in ENDPOINT_LABELS {
-        metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => endpoint).increment(0);
+    #[cfg(not(test))]
+    {
+        for counter in RATE_LIMITED_COUNTERS.get_or_init(build_rate_limit_counters) {
+            counter.increment(0);
+        }
+    }
+    #[cfg(test)]
+    {
+        for counter in build_rate_limit_counters() {
+            counter.increment(0);
+        }
     }
 }
 
@@ -136,30 +166,26 @@ fn path_matches_route(path: &str, route: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Maps a request path to a STATIC endpoint label for the
-/// `tv_api_rate_limited_total{endpoint}` counter. Total function —
-/// attacker-controlled paths can only ever produce one of nine fixed
-/// `&'static str` values (no per-request label allocation, no cardinality
-/// explosion).
-fn endpoint_label(path: &str) -> &'static str {
+/// Maps a request path to its fixed index into [`ENDPOINT_LABELS`]. O(1).
+fn endpoint_index(path: &str) -> usize {
     if path_matches_route(path, "/api/stats") {
-        "stats"
+        0
     } else if path_matches_route(path, "/api/quote") {
-        "quote"
+        1
     } else if path_matches_route(path, "/api/board") {
-        "board"
+        2
     } else if path_matches_route(path, "/api/fno-stocks") {
-        "fno_stocks"
+        3
     } else if path_matches_route(path, "/api/stock-movers") {
-        "stock_movers"
+        4
     } else if path_matches_route(path, "/chain") {
-        "chain"
+        5
     } else if path_matches_route(path, "/flow") {
-        "flow"
+        6
     } else if path_matches_route(path, "/premarket") {
-        "premarket"
+        7
     } else {
-        "other"
+        8
     }
 }
 
@@ -179,8 +205,9 @@ pub async fn public_rate_limit(
         return next.run(request).await;
     }
 
-    let endpoint = endpoint_label(request.uri().path());
-    metrics::counter!(RATE_LIMITED_TOTAL, "endpoint" => endpoint).increment(1);
+    let endpoint_idx = endpoint_index(request.uri().path());
+    let endpoint = ENDPOINT_LABELS[endpoint_idx];
+    inc_rate_limited(endpoint_idx);
     // debug! ONLY — see module docs (log-amplification defence). The
     // counter is the operator signal; a per-request error!/warn! would let
     // an attacker flood errors.jsonl/CloudWatch through the limiter itself.
@@ -199,6 +226,10 @@ pub async fn public_rate_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint_label(path: &str) -> &'static str {
+        ENDPOINT_LABELS[endpoint_index(path)]
+    }
 
     #[test]
     fn test_with_limits_allows_within_burst() {
@@ -347,5 +378,112 @@ mod tests {
         // so the APPROVED expect() stays unreachable.
         assert!(PUBLIC_API_RATE_PER_SEC > 0);
         assert!(PUBLIC_API_BURST > 0);
+    }
+
+    #[test]
+    fn test_wave58_rate_limit_counters_match_local_recorder() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Rec {
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+        }
+        struct Entry {
+            key: String,
+            counts: Arc<Mutex<BTreeMap<String, u64>>>,
+        }
+        impl metrics::CounterFn for Entry {
+            fn increment(&self, value: u64) {
+                if let Ok(mut map) = self.counts.lock() {
+                    *map.entry(self.key.clone()).or_insert(0) += value;
+                }
+            }
+            fn absolute(&self, value: u64) {
+                if let Ok(mut map) = self.counts.lock() {
+                    map.insert(self.key.clone(), value);
+                }
+            }
+        }
+        impl metrics::Recorder for Rec {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut rendered = key.name().to_string();
+                for label in key.labels() {
+                    rendered.push(',');
+                    rendered.push_str(label.key());
+                    rendered.push('=');
+                    rendered.push_str(label.value());
+                }
+                metrics::Counter::from_arc(Arc::new(Entry {
+                    key: rendered,
+                    counts: Arc::clone(&self.counts),
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let dyn_rec = Rec::default();
+        metrics::with_local_recorder(&dyn_rec, || {
+            register_rate_limit_counters();
+            for idx in 0..ENDPOINT_LABELS.len() {
+                inc_rate_limited(idx);
+            }
+        });
+
+        let tbl_rec = Rec::default();
+        metrics::with_local_recorder(&tbl_rec, || {
+            let table = build_rate_limit_counters();
+            for counter in &table {
+                counter.increment(1);
+            }
+        });
+
+        let dyn_counts = dyn_rec.counts.lock().expect("dyn counts").clone();
+        let tbl_counts = tbl_rec.counts.lock().expect("tbl counts").clone();
+        assert_eq!(dyn_counts, tbl_counts);
+        for endpoint in ENDPOINT_LABELS {
+            assert_eq!(
+                dyn_counts.get(&format!("{RATE_LIMITED_TOTAL},endpoint={endpoint}")),
+                Some(&1)
+            );
+        }
     }
 }

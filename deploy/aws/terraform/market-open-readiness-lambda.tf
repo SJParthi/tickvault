@@ -5,9 +5,9 @@
 # launched at 10:04 IST (94 min late); BOTH liveness alarms were latched in
 # ALARM from the weekend, so there was no OK->ALARM edge in the actionable
 # window -> zero pages. This Lambda is a STATE-check, not an edge-check: at
-# 08:45 IST it evaluates raw reality (EC2 state + tv_boot_completed presence)
-# and publishes DIRECTLY to SNS on a bad answer — it cannot be defeated by
-# alarm latch history. Implements daily-universe-scope-expansion-2026-05-27.md
+# 08:45 IST it evaluates raw reality (EC2 state + tv_questdb_disconnected_seconds
+# EMF presence) and publishes DIRECTLY to SNS on a bad answer — it cannot be
+# defeated by alarm latch history. Implements daily-universe-scope-expansion-2026-05-27.md
 # §19 (specified 08:40, never implemented) at the operator-directed 08:45 IST.
 #
 # DELIBERATE cron collision with start_watchdog_check (same
@@ -54,7 +54,8 @@ resource "aws_iam_role_policy" "market_open_readiness" {
       {
         # GetMetricData supports NO resource scoping and NO namespace condition
         # key (that key exists only for PutMetricData), so "*" is required.
-        # The Lambda only ever reads the single tv_boot_completed query.
+        # The Lambda only ever reads the single BOOT_METRIC_NAME query
+        # (tv_questdb_disconnected_seconds under Quote 73's 3-gauge EMF cap).
         Effect   = "Allow"
         Action   = ["cloudwatch:GetMetricData"]
         Resource = "*"
@@ -94,11 +95,12 @@ resource "aws_iam_role_policy" "market_open_readiness" {
 # src/bin/market_open_readiness.rs (thin bootstrap bin). Behavior parity:
 # same classify_readiness verdicts (ready/holiday-silent, not-running /
 # not-booted / verify-failed pages, drill page), same 08:25 IST holiday
-# self-stop gate, same tv_boot_completed metric probe, same ASCII SNS
-# subjects + emoji bodies. The zip is built in CI by the build-lambdas job
-# (terraform-apply.yml) into ${path.module}/.lambda-zips/ before
-# plan/apply; source_code_hash is a digest of the Rust SOURCE (Rust builds
-# are not bit-reproducible, so hashing the zip would churn every build
+# self-stop gate, EMF-shipped tv_questdb_disconnected_seconds SampleCount
+# metric probe (Wave 58: tv_boot_completed left EMF under Quote 73's 3-gauge
+# cap), same ASCII SNS subjects + emoji bodies. The zip is built in CI by the
+# build-lambdas job (terraform-apply.yml) into ${path.module}/.lambda-zips/
+# before plan/apply; source_code_hash is a digest of the Rust SOURCE (Rust
+# builds are not bit-reproducible, so hashing the zip would churn every build
 # with zero source change).
 # ---------------------------------------------------------------------------
 
@@ -118,7 +120,7 @@ resource "aws_lambda_function" "market_open_readiness" {
       EC2_INSTANCE_ID       = aws_instance.tv_app.id
       ALERTS_TOPIC_ARN      = aws_sns_topic.tv_alerts.arn
       METRIC_NAMESPACE      = "Tickvault/Prod"
-      BOOT_METRIC_NAME      = "tv_boot_completed"
+      BOOT_METRIC_NAME      = "tv_questdb_disconnected_seconds"
       METRIC_HOST           = "tickvault-prod"
       BOOT_LOOKBACK_MINUTES = "10"
       BUDGET_STOP_PARAM     = "/tickvault-guard/${var.environment}/budget-stop-month"

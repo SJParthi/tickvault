@@ -273,7 +273,10 @@ fn drain_once_reading(
     // genuinely being unable to keep up; these two must never be confused,
     // because they have opposite fixes.
     if outcome.ring_seals_popped == max_drain && pipeline.ring_len() > 0 {
-        metrics::counter!("tv_seal_drain_cap_saturated_total").increment(1);
+        pipeline
+            .drain_cap_saturated
+            .get_or_insert_with(|| metrics::counter!("tv_seal_drain_cap_saturated_total"))
+            .increment(1);
     }
 
     // Idle if nothing landed in the writer (ring was racing-empty by
@@ -3222,6 +3225,54 @@ impl MidSessionReplay {
         });
         let probe = self.probe.clean_probes > self.clean_probes_at_failure && quiet_since_failure;
         live || probe
+    }
+
+    /// Conservatively reports whether running `observe(&DrainOutcome::default(), now)`,
+    /// `observe_probe(probe, now)`, and `step(..., ring_is_empty, now)` could perform
+    /// any blocking work (disk I/O, network I/O, or taking the spill writer's mutex).
+    /// Returns `false` ONLY when every branch is provably pure in-memory work. O(1).
+    #[must_use]
+    pub(crate) fn step_may_block(
+        &self,
+        probe: ReplayProbe,
+        ring_is_empty: bool,
+        now_unix_secs: i64,
+    ) -> bool {
+        if self.distrust_pending
+            || probe.suspect != self.probe.suspect
+            || probe.suspect_episodes != self.probe.suspect_episodes
+            || !self.awaiting_archive.is_empty()
+        {
+            return true;
+        }
+        if !ring_is_empty {
+            return false;
+        }
+        let healthy = if probe.suspect {
+            false
+        } else {
+            let live = self.healthy_since.is_some_and(|since| {
+                let clamped = since.min(now_unix_secs);
+                now_unix_secs.saturating_sub(clamped) >= SEAL_REPLAY_HEALTHY_SECS
+            });
+            let quiet_since_failure = self.last_failure_secs.is_none_or(|at| {
+                let clamped = at.min(now_unix_secs);
+                now_unix_secs.saturating_sub(clamped) >= SEAL_REPLAY_HEALTHY_SECS
+            });
+            live || (probe.clean_probes > self.clean_probes_at_failure && quiet_since_failure)
+        };
+        if !healthy {
+            return false;
+        }
+        if self.cursor.is_some() {
+            return true;
+        }
+        if self.skipped.len() >= SEAL_REPLAY_SKIP_LIMIT {
+            return false;
+        }
+        self.last_scan.is_none_or(|at| {
+            now_unix_secs < at || now_unix_secs.saturating_sub(at) >= SEAL_REPLAY_SCAN_EVERY_SECS
+        })
     }
 
     /// The file currently being replayed, if any.
@@ -9176,5 +9227,222 @@ mod tests {
         assert!(!staged_file_is_past_refusal_retry(&dir.join("missing.bin")));
 
         cleanup(&dir, &dlq_dir);
+    }
+
+    #[test]
+    fn test_drain_cap_saturated_caches_counter_handle_per_pipeline() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CapRec {
+            registrations: Arc<AtomicU64>,
+            increments: Arc<AtomicU64>,
+        }
+        struct CapHandle(Arc<AtomicU64>);
+        impl metrics::CounterFn for CapHandle {
+            fn increment(&self, v: u64) {
+                self.0.fetch_add(v, Ordering::Relaxed);
+            }
+            fn absolute(&self, v: u64) {
+                self.0.store(v, Ordering::Relaxed);
+            }
+        }
+        impl metrics::Recorder for CapRec {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                if key.name() == "tv_seal_drain_cap_saturated_total" {
+                    self.registrations.fetch_add(1, Ordering::Relaxed);
+                    metrics::Counter::from_arc(Arc::new(CapHandle(Arc::clone(&self.increments))))
+                } else {
+                    metrics::Counter::noop()
+                }
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let (spill, dlq) = temp_pair("drain-cap-cache");
+        let mut pipeline =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(16, spill.clone(), dlq.clone());
+        let mut writer = ShadowCandleWriter::for_test();
+        let now = jan1_noon_utc();
+        for i in 0..5u32 {
+            let _ = pipeline.submit(
+                mk_seal(13, 0, TfIndex::M1, 1_716_000_000 + i * 60, 100.0),
+                now,
+            );
+        }
+
+        let registrations = Arc::new(AtomicU64::new(0));
+        let increments = Arc::new(AtomicU64::new(0));
+        let rec = CapRec {
+            registrations: Arc::clone(&registrations),
+            increments: Arc::clone(&increments),
+        };
+        let mut scratch = Vec::new();
+        metrics::with_local_recorder(&rec, || {
+            let d1 = drain_once_reusing(&mut pipeline, &mut writer, 2, now, &mut scratch);
+            assert_eq!(d1.ring_seals_popped, 2);
+            let d2 = drain_once_reusing(&mut pipeline, &mut writer, 2, now, &mut scratch);
+            assert_eq!(d2.ring_seals_popped, 2);
+            let d3 = drain_once_reusing(&mut pipeline, &mut writer, 2, now, &mut scratch);
+            assert_eq!(d3.ring_seals_popped, 1);
+        });
+        assert_eq!(
+            registrations.load(Ordering::Relaxed),
+            1,
+            "tv_seal_drain_cap_saturated_total must be resolved once per pipeline"
+        );
+        assert_eq!(
+            increments.load(Ordering::Relaxed),
+            2,
+            "first two drains hit cap with remaining ring seals; third did not"
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    #[test]
+    fn test_step_may_block_is_conservative_for_all_blocking_conditions() {
+        let mut replay = MidSessionReplay::default();
+        let clean_probe = ReplayProbe::default();
+        let now = jan1_noon_utc();
+
+        // Unhealthy, no awaiting files, no distrust, same probe -> non-blocking.
+        assert!(!replay.step_may_block(clean_probe, true, now));
+        assert!(!replay.step_may_block(clean_probe, false, now));
+
+        // Probe suspect transition -> conservatively blocking (distrust_pending).
+        let suspect_probe = ReplayProbe {
+            suspect: true,
+            suspect_episodes: 1,
+            clean_probes: 0,
+            ..ReplayProbe::default()
+        };
+        assert!(replay.step_may_block(suspect_probe, true, now));
+
+        // Steady-state suspect probe (already observed, distrust flushed) ->
+        // unhealthy, so replay will not run and the tick is non-blocking.
+        let mut suspect_replay = MidSessionReplay::default();
+        suspect_replay.observe_probe(suspect_probe, now);
+        assert!(
+            suspect_replay.step_may_block(suspect_probe, true, now),
+            "distrust_pending after observing suspect transition must force blocking"
+        );
+        suspect_replay.distrust_pending = false;
+        assert!(
+            !suspect_replay.step_may_block(suspect_probe, true, now),
+            "steady-state suspect probe must be unhealthy and non-blocking"
+        );
+
+        // Failure quiet-window gate (`last_failure_secs = Some(..)`):
+        // clean probe reopens only once SEAL_REPLAY_HEALTHY_SECS have elapsed.
+        let mut failed_replay = MidSessionReplay::default();
+        failed_replay.observe(
+            &DrainOutcome {
+                ring_seals_popped: 1,
+                flushed_ok: false,
+                ..DrainOutcome::default()
+            },
+            now,
+        );
+        let recovered_probe = ReplayProbe {
+            clean_probes: 1,
+            ..ReplayProbe::default()
+        };
+        assert!(
+            !failed_replay.step_may_block(
+                recovered_probe,
+                true,
+                now + SEAL_REPLAY_HEALTHY_SECS - 1
+            ),
+            "within SEAL_REPLAY_HEALTHY_SECS of failure -> unhealthy and non-blocking"
+        );
+        assert!(
+            failed_replay.step_may_block(recovered_probe, true, now + SEAL_REPLAY_HEALTHY_SECS),
+            "past SEAL_REPLAY_HEALTHY_SECS of failure with clean probe -> healthy and blocking"
+        );
+
+        // Become healthy after SEAL_REPLAY_HEALTHY_SECS.
+        replay.observe(&healthy_drain(), now);
+        assert!(
+            !replay.step_may_block(clean_probe, true, now + SEAL_REPLAY_HEALTHY_SECS - 1),
+            "not healthy yet"
+        );
+        assert!(
+            replay.step_may_block(clean_probe, true, now + SEAL_REPLAY_HEALTHY_SECS),
+            "healthy + scan due -> blocking"
+        );
+        assert!(
+            !replay.step_may_block(clean_probe, false, now + SEAL_REPLAY_HEALTHY_SECS),
+            "non-empty ring skips replay scan -> non-blocking"
+        );
+
+        // Once scanned recently, idle ticks between scan intervals are non-blocking.
+        let t_scan = now + SEAL_REPLAY_HEALTHY_SECS;
+        replay.last_scan = Some(t_scan);
+        assert!(!replay.step_may_block(clean_probe, true, t_scan));
+        assert!(!replay.step_may_block(
+            clean_probe,
+            true,
+            t_scan + SEAL_REPLAY_SCAN_EVERY_SECS - 1
+        ));
+        assert!(replay.step_may_block(clean_probe, true, t_scan + SEAL_REPLAY_SCAN_EVERY_SECS));
+
+        // Hit SEAL_REPLAY_SKIP_LIMIT -> scan is permanently suppressed (non-blocking).
+        replay.skipped = (0..SEAL_REPLAY_SKIP_LIMIT)
+            .map(|i| PathBuf::from(format!("skipped-{i}.bin")))
+            .collect();
+        assert!(
+            !replay.step_may_block(clean_probe, true, t_scan + SEAL_REPLAY_SCAN_EVERY_SECS),
+            "reaching SEAL_REPLAY_SKIP_LIMIT suppresses scans -> non-blocking"
+        );
+        replay.skipped.clear();
+
+        // Active cursor with empty ring -> blocking even if scan wasn't due.
+        replay.cursor = Some(ReplayCursor::new(PathBuf::from("dummy.bin")));
+        assert!(replay.step_may_block(clean_probe, true, t_scan));
+        assert!(!replay.step_may_block(clean_probe, false, t_scan));
+        replay.cursor = None;
+
+        // Awaiting archive confirmation -> blocking even when ring is non-empty.
+        assert!(replay.adopt_boot_flushed(PathBuf::from("await.bin"), 0, 0, 0, 1));
+        assert!(replay.step_may_block(clean_probe, false, t_scan));
+        assert!(replay.step_may_block(clean_probe, true, t_scan));
     }
 }

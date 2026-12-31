@@ -309,3 +309,48 @@ fn test_raw_tick_is_small_and_ts_ist_nanos_received_at_ist_nanos_capture_seq_non
     assert_eq!(ex, Some(1_793_178_000 * 1_000_000_000));
     assert_eq!(quote.ltp.to_bits(), row.ltp.to_bits());
 }
+
+#[test]
+fn test_raw_tick_opt_price_rejects_negative_and_non_finite_boundaries() {
+    let base = ParsedTick {
+        security_id: 1_333,
+        exchange_segment_code: 1,
+        last_traded_price: 245.35,
+        exchange_timestamp: 1_793_178_000,
+        received_at_nanos: 1_793_158_200_000_000_000,
+        ..ParsedTick::default()
+    };
+    let cases = [
+        (-0.01_f32, None, Some(5_u64)),
+        (-100.0_f32, None, Some(5_u64)),
+        (f32::NEG_INFINITY, None, Some(5_u64)),
+        (0.0_f32, None, None),
+        (-0.0_f32, None, None),
+        (0.01_f32, Some(0.01_f64), None),
+    ];
+    for (price, expected_val, expected_drops) in cases {
+        let t = ParsedTick {
+            day_open: price,
+            day_high: price,
+            day_low: price,
+            day_close: price,
+            average_traded_price: price,
+            ..base
+        };
+        let old = TickRow::from_parsed_tick(&t, 9).expect("old");
+        let raw = RawTick::from_parsed_tick(&t, 9).expect("raw").to_row();
+        assert!(same_bits(&old, &raw), "price={price:?}: {old:?} vs {raw:?}");
+        assert_eq!(old.open, expected_val, "open for {price:?}");
+        assert_eq!(old.high, expected_val, "high for {price:?}");
+        assert_eq!(old.low, expected_val, "low for {price:?}");
+        assert_eq!(old.close, expected_val, "close for {price:?}");
+        assert_eq!(old.avg_price, expected_val, "avg_price for {price:?}");
+        let (old_c, raw_c) = counted(&t);
+        assert_eq!(old_c, raw_c, "counters must match for {price:?}");
+        assert_eq!(
+            old_c.get("tv_tick_optional_price_dropped_total{}").copied(),
+            expected_drops,
+            "drop count for {price:?}"
+        );
+    }
+}

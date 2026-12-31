@@ -193,13 +193,63 @@ impl FnoStocksResponse {
     }
 }
 
+/// Appends `value` in base-10 ASCII into `out` without allocating or producing
+/// a `#[must_use]` `fmt::Result`.
+fn push_u64_decimal(out: &mut String, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for &byte in &buf[pos..] {
+        out.push(char::from(byte));
+    }
+}
+
+/// Formats ascending security IDs as comma-separated ASCII digits into a single
+/// pre-sized `String` (zero intermediate per-ID `String` / `Vec<String>` allocations).
+fn format_ids_csv(ids: &[u64]) -> String {
+    let mut csv = String::with_capacity(ids.len().saturating_mul(8));
+    for (idx, &id) in ids.iter().enumerate() {
+        if idx > 0 {
+            csv.push(',');
+        }
+        push_u64_decimal(&mut csv, id);
+    }
+    csv
+}
+
 /// Today's F&O stocks, keyed on the composite `(security_id, segment code)`.
+///
+/// Precomputes `sorted_ids` and `sorted_ids_csv` once at load time so cache
+/// misses never re-sort or re-format ~220 IDs on every query.
 #[derive(Debug, Default)]
 pub struct FnoUnderlyings {
     pub(super) names: HashMap<(u64, u8), String>,
+    sorted_ids: Vec<u64>,
+    sorted_ids_csv: String,
 }
 
 impl FnoUnderlyings {
+    /// Builds an [`FnoUnderlyings`] table and precomputes `sorted_ids` and
+    /// `sorted_ids_csv` once.
+    pub(super) fn from_names(names: HashMap<(u64, u8), String>) -> Self {
+        let mut sorted_ids: Vec<u64> = names.keys().map(|(id, _)| *id).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let sorted_ids_csv = format_ids_csv(&sorted_ids);
+        Self {
+            names,
+            sorted_ids,
+            sorted_ids_csv,
+        }
+    }
+
     /// Number of F&O stocks on the list.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -220,12 +270,14 @@ impl FnoUnderlyings {
             .map(String::as_str)
     }
 
-    /// Security ids on the list, ascending (all `NSE_EQ`).
-    pub(super) fn sorted_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.names.keys().map(|(id, _)| *id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+    /// Precomputed security ids on the list, ascending (all `NSE_EQ`). O(1).
+    pub(super) fn sorted_ids(&self) -> &[u64] {
+        &self.sorted_ids
+    }
+
+    /// Precomputed comma-separated ascending security ids for SQL `IN (...)`. O(1).
+    pub(super) fn sorted_ids_csv(&self) -> &str {
+        &self.sorted_ids_csv
     }
 }
 
@@ -287,7 +339,7 @@ pub fn parse_fno_underlyings(bytes: &[u8]) -> Option<FnoUnderlyings> {
             number.len() == 3 && number.bytes().all(|byte| byte.is_ascii_digit())
         })
     });
-    Some(FnoUnderlyings { names })
+    Some(FnoUnderlyings::from_names(names))
 }
 
 /// One cached file: its path, length, modification time and parsed value.
@@ -413,19 +465,19 @@ pub(super) fn window_start(now_ist: chrono::NaiveDateTime) -> chrono::NaiveDateT
     start.max(midnight)
 }
 
-/// The movers SQL. Every interpolated value is a number or a constant; no
-/// caller text reaches it.
+/// The movers SQL from a precomputed CSV of ascending security IDs.
+/// Every interpolated value is a number or a constant; no caller text reaches it.
 #[must_use]
-pub(super) fn build_fno_stocks_sql(
-    ids: &[u64],
+fn build_fno_stocks_sql_csv(
+    ids_csv: &str,
     window_start_ist: chrono::NaiveDateTime,
     window_end_ist: chrono::NaiveDateTime,
     row_limit: usize,
 ) -> String {
-    build_equity_stocks_sql(ids, window_start_ist, window_end_ist, row_limit, None)
+    build_equity_stocks_sql_csv(ids_csv, window_start_ist, window_end_ist, row_limit, None)
 }
 
-/// Price Movers can permit a wider interval for this date’s F&O
+/// Price Movers can permit a wider interval for this date's F&O
 /// IDs. The outer time predicate still prunes partitions before LATEST ON.
 pub(super) fn build_equity_stocks_sql(
     ids: &[u64],
@@ -434,17 +486,32 @@ pub(super) fn build_equity_stocks_sql(
     row_limit: usize,
     auction: Option<(&[u64], chrono::NaiveDateTime, chrono::NaiveDateTime)>,
 ) -> String {
+    let ids_csv = format_ids_csv(ids);
+    let eligible_csv = auction
+        .filter(|(eligible, _, _)| !eligible.is_empty())
+        .map(|(eligible, lower, upper)| (format_ids_csv(eligible), lower, upper));
+    let auction_csv = eligible_csv
+        .as_ref()
+        .map(|(csv, lower, upper)| (csv.as_str(), *lower, *upper));
+    build_equity_stocks_sql_csv(&ids_csv, start, end, row_limit, auction_csv)
+}
+
+fn build_equity_stocks_sql_csv(
+    ids_csv: &str,
+    start: chrono::NaiveDateTime,
+    end: chrono::NaiveDateTime,
+    row_limit: usize,
+    auction: Option<(&str, chrono::NaiveDateTime, chrono::NaiveDateTime)>,
+) -> String {
     let stamp = |t: chrono::NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
-    let id_list = |ids: &[u64]| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
     let (lower, upper, extra) = match auction {
-        Some((eligible, lower, upper)) if !eligible.is_empty() => (
+        Some((eligible_csv, lower, upper)) if !eligible_csv.is_empty() => (
             lower,
             upper,
             format!(
-                " AND ((ts >= '{}' AND ts <= '{}') OR security_id IN ({}))",
+                " AND ((ts >= '{}' AND ts <= '{}') OR security_id IN ({eligible_csv}))",
                 stamp(start),
                 stamp(end),
-                id_list(eligible)
             ),
         ),
         _ => (start, end, String::new()),
@@ -452,12 +519,11 @@ pub(super) fn build_equity_stocks_sql(
     format!(
         "SELECT security_id, segment, ltp, close, volume, avg_price, ts, open, high, low FROM ticks \
          WHERE segment = '{}' AND feed = '{FNO_STOCKS_FEED}' AND ts >= '{}' AND ts <= '{}' \
-         AND security_id IN ({}){extra} \
+         AND security_id IN ({ids_csv}){extra} \
          LATEST ON ts PARTITION BY security_id, segment LIMIT {row_limit}",
         segment_code_to_str(EXCHANGE_SEGMENT_NSE_EQ),
         stamp(lower),
         stamp(upper),
-        id_list(ids),
     )
 }
 
@@ -707,8 +773,16 @@ pub fn closed_read_anchor(now_ist: chrono::NaiveDateTime) -> chrono::NaiveDateTi
     now_ist
 }
 
-/// Computes the answer. Never panics; every failure is a status.
-async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
+/// Computes the answer with an explicit `nse_equities_enabled` flag (production
+/// passes [`tickvault_common::market_hours::nse_equities_subscription_enabled`]).
+/// Never panics; every failure is a status.
+async fn compute_fno_stocks_with_subscription(
+    inputs: FnoStocksInputs<'_>,
+    nse_equities_enabled: bool,
+) -> FnoStocksResponse {
+    if !nse_equities_enabled && inputs.read_at_ist.is_none() {
+        return compute_for_list_with_subscription(inputs, None, false).await;
+    }
     let open = inputs.market_open && inputs.read_at_ist.is_none();
     let effective_at = inputs
         .read_at_ist
@@ -727,14 +801,34 @@ async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
     let list = crate::response_cache::run_blocking_bounded(move || load_fno_underlyings(&path))
         .await
         .flatten();
-    compute_for_list(inputs, list).await
+    compute_for_list_with_subscription(inputs, list, nse_equities_enabled).await
+}
+
+/// Test-visible wrapper retaining the original 2-argument signature for
+/// `official_close` unit tests.
+#[cfg(test)]
+pub(super) async fn compute_for_list(
+    inputs: FnoStocksInputs<'_>,
+    list: Option<Arc<FnoUnderlyings>>,
+) -> FnoStocksResponse {
+    compute_for_list_with_subscription(
+        inputs,
+        list,
+        tickvault_common::market_hours::nse_equities_subscription_enabled(),
+    )
+    .await
 }
 
 /// Shared price engine: callers supply a canonical eligible-name set.
 /// Market hours, query, prices, turnover and sorting retain one implementation.
-pub(super) async fn compute_for_list(
+///
+/// Under Quote 73 (`!nse_equities_enabled`), `ticks` holds zero `NSE_EQ` rows;
+/// live/today reads short-circuit here with zero QuestDB queries instead of
+/// running full-day `LATEST ON` scans over the entire `ticks` partition.
+async fn compute_for_list_with_subscription(
     inputs: FnoStocksInputs<'_>,
     list: Option<Arc<FnoUnderlyings>>,
+    nse_equities_enabled: bool,
 ) -> FnoStocksResponse {
     let observed_at_epoch_secs = inputs.now_ist.and_utc().timestamp()
         - chrono::Duration::nanoseconds(IST_UTC_OFFSET_NANOS).num_seconds();
@@ -761,6 +855,10 @@ pub(super) async fn compute_for_list(
             }
         }
     };
+    if !nse_equities_enabled && read_at.is_none() {
+        let status = if open { "no_data" } else { "closed" };
+        return FnoStocksResponse::empty(status, open, total, observed_at_epoch_secs);
+    }
     let Some(list) = list else {
         let status = if open { "no_fno_list" } else { "closed" };
         return FnoStocksResponse::empty(status, open, 0, observed_at_epoch_secs);
@@ -771,7 +869,7 @@ pub(super) async fn compute_for_list(
     ));
     let (start, end) =
         super::stock_movers::cash_auction_window(at, start, end, !open).unwrap_or((start, end));
-    let sql = build_fno_stocks_sql(&list.sorted_ids(), start, end, FNO_STOCKS_QUERY_ROWS);
+    let sql = build_fno_stocks_sql_csv(list.sorted_ids_csv(), start, end, FNO_STOCKS_QUERY_ROWS);
     let timeout = if open {
         inputs.timeout
     } else {
@@ -894,19 +992,36 @@ struct FnoStocksPage {
     fno_ban: Option<super::fno_ban::FnoBanView>,
 }
 
-/// The answer of a settled closed day, kept for
-/// [`stock_movers::SETTLED_REUSE_TTL`], behind the lock that lets one reader at
-/// a time run the query. A reuse carries the observation time of its own
-/// request, as a fresh read of the same rows would.
+/// Bounded wait time (seconds) to acquire [`SharedAppState::fno_stocks_settled`]
+/// before returning a cached fallback or `503 Service Unavailable`, preventing
+/// unbounded FIFO waiter queues under slow QuestDB.
+const FNO_STOCKS_LOCK_TIMEOUT_SECS: u64 = FNO_STOCKS_QUERY_TIMEOUT_SECS;
+
+/// The answer of a settled closed day (or a Quote 73 NSE-equities-paused empty
+/// answer), kept for [`stock_movers::SETTLED_REUSE_TTL`], behind the lock that
+/// lets one reader at a time run the query. A reuse carries the observation
+/// time of its own request, as a fresh read of the same rows would.
 ///
 /// [`stock_movers::SETTLED_REUSE_TTL`]: super::stock_movers::SETTLED_REUSE_TTL
 pub(crate) type SettledSlot = tokio::sync::Mutex<Option<SettledPage>>;
+
+/// Distinguishes a settled closed-session cache entry from a Quote 73
+/// NSE-equities-paused entry so flipping `subscribe_nse_equities` never serves
+/// a stale mode's cached page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedPageKey {
+    Settled(super::stock_movers::ClosedReadKey),
+    NseEquitiesPaused {
+        date_ist: chrono::NaiveDate,
+        market_open: bool,
+    },
+}
 
 /// One kept answer: when it was read, which day and window it answers, and
 /// the page.
 pub(crate) struct SettledPage {
     stored: std::time::Instant,
-    key: super::stock_movers::ClosedReadKey,
+    key: CachedPageKey,
     page: FnoStocksPage,
 }
 
@@ -935,14 +1050,30 @@ fn settled_key(
 }
 
 /// The body for this clock and whether the day's kept answer gave it. The
-/// caller holds the slot's lock. An answer with no prices is never kept.
-async fn body_at(
+/// caller holds the slot's lock. When `nse_equities_enabled` is `true`, an
+/// answer with no prices is never kept; when `false` (Quote 73), the paused
+/// empty answer is cached for `SETTLED_REUSE_TTL` with zero QuestDB queries.
+async fn body_at_with_subscription(
     held: &mut Option<SettledPage>,
     state: &SharedAppState,
     clock: super::stock_movers::LiveClock,
     dir: &Path,
+    nse_equities_enabled: bool,
 ) -> Result<(String, bool), serde_json::Error> {
-    let key = settled_key(clock);
+    let effective_at = if clock.market_open {
+        clock.now_ist
+    } else {
+        closed_read_anchor(clock.now_ist)
+    };
+    let date = effective_at.date();
+    let key = if nse_equities_enabled {
+        settled_key(clock).map(CachedPageKey::Settled)
+    } else {
+        Some(CachedPageKey::NseEquitiesPaused {
+            date_ist: date,
+            market_open: clock.market_open,
+        })
+    };
     if let Some(kept) = held.as_mut()
         && key.as_ref() == Some(&kept.key)
         && kept.stored.elapsed() < super::stock_movers::SETTLED_REUSE_TTL
@@ -951,22 +1082,19 @@ async fn body_at(
     }
     let cfg = state.questdb_config();
     let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
-    let prices = compute_fno_stocks(FnoStocksInputs {
-        client: state.questdb_http_client(),
-        base_url: &base_url,
-        artifact_dir: dir,
-        market_open: clock.market_open,
-        now_ist: clock.now_ist,
-        read_at_ist: None,
-        timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
-    })
+    let prices = compute_fno_stocks_with_subscription(
+        FnoStocksInputs {
+            client: state.questdb_http_client(),
+            base_url: &base_url,
+            artifact_dir: dir,
+            market_open: clock.market_open,
+            now_ist: clock.now_ist,
+            read_at_ist: None,
+            timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
+        },
+        nse_equities_enabled,
+    )
     .await;
-    let effective_at = if clock.market_open {
-        clock.now_ist
-    } else {
-        closed_read_anchor(clock.now_ist)
-    };
-    let date = effective_at.date();
     let ban_dir = dir.to_path_buf();
     let fno_ban = crate::response_cache::run_blocking_bounded(move || {
         super::fno_ban::load_ban_view(&ban_dir, date)
@@ -974,7 +1102,13 @@ async fn body_at(
     .await;
     let priced = !prices.stocks.is_empty();
     let muhurat = tickvault_common::market_hours::installed_muhurat_session_secs(date);
-    let why = if prices.status == "closed" && !priced {
+    let why = if !nse_equities_enabled {
+        if prices.status == "closed" {
+            "NSE cash equity subscription paused"
+        } else {
+            " — NSE cash equity subscription paused"
+        }
+    } else if prices.status == "closed" && !priced {
         "no stored price to show for today"
     } else {
         why(prices.status, effective_at, muhurat)
@@ -985,7 +1119,8 @@ async fn body_at(
         fno_ban,
     };
     let body = serde_json::to_string(&page)?;
-    *held = key.filter(|_| priced).map(|key| SettledPage {
+    let cacheable = priced || !nse_equities_enabled;
+    *held = key.filter(|_| cacheable).map(|key| SettledPage {
         stored: std::time::Instant::now(),
         key,
         page,
@@ -993,25 +1128,37 @@ async fn body_at(
     Ok((body, false))
 }
 
-async fn serve_fno_stocks_at(
+async fn serve_fno_stocks_with_subscription(
     state: &SharedAppState,
     clock: super::stock_movers::LiveClock,
     dir: &Path,
+    nse_equities_enabled: bool,
 ) -> Response {
     if let Some(body) = state.fno_stocks_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::FnoStocks);
         return cached_json_response(body, "hit");
     }
-    let mut held = state.fno_stocks_settled().lock().await;
+    let Ok(mut held) = tokio::time::timeout(
+        Duration::from_secs(FNO_STOCKS_LOCK_TIMEOUT_SECS),
+        state.fno_stocks_settled().lock(),
+    )
+    .await
+    else {
+        if let Some(body) = state.fno_stocks_cache().get() {
+            crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::FnoStocks);
+            return cached_json_response(body, "hit");
+        }
+        return crate::response_cache::single_flight_busy_response();
+    };
     // The request that held the lock may just have answered this one too.
     if let Some(body) = state.fno_stocks_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::FnoStocks);
         return cached_json_response(body, "hit");
     }
-    match body_at(&mut held, state, clock, dir).await {
+    match body_at_with_subscription(&mut held, state, clock, dir, nse_equities_enabled).await {
         Ok((body, true)) => {
             state.fno_stocks_cache().put(body.clone());
-            metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
+            crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::FnoStocks);
             cached_json_response(body, "hit")
         }
         Ok((body, false)) => {
@@ -1026,12 +1173,27 @@ async fn serve_fno_stocks_at(
     }
 }
 
+async fn serve_fno_stocks_at(
+    state: &SharedAppState,
+    clock: super::stock_movers::LiveClock,
+    dir: &Path,
+) -> Response {
+    serve_fno_stocks_with_subscription(
+        state,
+        clock,
+        dir,
+        tickvault_common::market_hours::nse_equities_subscription_enabled(),
+    )
+    .await
+}
+
 /// `GET /api/fno-stocks` — the F&O stocks price movers. Bearer-gated and on
 /// the shared public rate limiter (both in `build_router_with_auth`); the
 /// body is cached for 2 s (`SharedAppState::fno_stocks_cache`), so a cache
 /// hit runs no query and reads no file. On a miss one request reads and the
-/// others wait for its answer; after the close see [`SettledSlot`]. Every
-/// answer is 200 with a status; see the module docs.
+/// others wait for its answer (bounded by [`FNO_STOCKS_LOCK_TIMEOUT_SECS`]);
+/// after the close or under Quote 73 see [`SettledSlot`]. Every answer is 200
+/// with a status (or 503 if the single-flight lock times out); see the module docs.
 // TEST-EXEMPT: covered by #[tokio::test] test_get_fno_stocks_cache_hit_skips_the_query (the pub-fn-test-guard greps #[test] files only, not #[tokio::test]).
 pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
     let clock = super::stock_movers::LiveClock::now();
@@ -1042,6 +1204,28 @@ pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    fn build_fno_stocks_sql(
+        ids: &[u64],
+        window_start_ist: chrono::NaiveDateTime,
+        window_end_ist: chrono::NaiveDateTime,
+        row_limit: usize,
+    ) -> String {
+        build_equity_stocks_sql(ids, window_start_ist, window_end_ist, row_limit, None)
+    }
+
+    async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
+        compute_fno_stocks_with_subscription(inputs, true).await
+    }
+
+    async fn body_at(
+        held: &mut Option<SettledPage>,
+        state: &SharedAppState,
+        clock: crate::handlers::stock_movers::LiveClock,
+        dir: &Path,
+    ) -> Result<(String, bool), serde_json::Error> {
+        body_at_with_subscription(held, state, clock, dir, true).await
+    }
 
     fn at(text: &str) -> chrono::NaiveDateTime {
         chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").expect("valid time")
@@ -1668,7 +1852,7 @@ pub(super) mod tests {
         let kept_at = |stored| {
             Some(SettledPage {
                 stored,
-                key: settled_key(evening).expect("settled"),
+                key: CachedPageKey::Settled(settled_key(evening).expect("settled")),
                 page: FnoStocksPage {
                     prices: FnoStocksResponse::empty("closed", false, 3, evening.now_epoch),
                     why: "kept",
@@ -2139,6 +2323,241 @@ pub(super) mod tests {
         assert_eq!(rollover_json["status"], "closed");
         assert_eq!(rollover_json["stocks"].as_array().map(Vec::len), Some(0));
         assert_eq!(rollover_json["fno_ban"]["state"], "not_read");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave58_sorted_ids_csv_precomputed_and_decimal_edges() {
+        assert_eq!(format_ids_csv(&[]), "");
+        assert_eq!(format_ids_csv(&[0]), "0");
+        assert_eq!(
+            format_ids_csv(&[0, 27, 1594, u64::MAX]),
+            format!("0,27,1594,{}", u64::MAX)
+        );
+
+        let dir = list_dir("sorted-csv");
+        let bytes = std::fs::read(fno_underlying_artifact_path(&dir, "2026-10-30")).expect("read");
+        let list = parse_fno_underlyings(&bytes).expect("parse");
+        assert_eq!(list.sorted_ids(), &[27, 1594, 2885]);
+        assert_eq!(list.sorted_ids_csv(), "27,1594,2885");
+        let start = window_start(at(NOW));
+        let end = at(NOW) + chrono::Duration::seconds(FNO_STOCKS_FUTURE_SKEW_SECS);
+        assert_eq!(
+            build_fno_stocks_sql_csv(list.sorted_ids_csv(), start, end, FNO_STOCKS_QUERY_ROWS),
+            build_fno_stocks_sql(list.sorted_ids(), start, end, FNO_STOCKS_QUERY_ROWS),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave58_quote73_nse_equities_paused_skips_questdb_and_caches_empty() {
+        use std::sync::atomic::Ordering;
+
+        let dir = list_dir("quote73-paused");
+        let (port, count) = counting(dataset(&[RELIANCE])).await;
+        let state = mock_state(port);
+
+        // 1. subscribe_nse_equities = false during OPEN session: 0 QuestDB queries,
+        //    valid empty response, cached in BOTH 2s fno_stocks_cache and 60s SettledSlot.
+        let r1 = serve_fno_stocks_with_subscription(
+            &state,
+            clock("2026-10-30 11:15:30", true),
+            &dir,
+            false,
+        )
+        .await;
+        assert_eq!(r1.status(), axum::http::StatusCode::OK);
+        assert_eq!(r1.headers()["x-tv-cache"], "miss");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "Quote 73 paused open session must issue 0 QuestDB queries"
+        );
+        let body1 = axum::body::to_bytes(r1.into_body(), 64 * 1024)
+            .await
+            .expect("body1");
+        let j1: serde_json::Value = serde_json::from_slice(&body1).expect("json1");
+        assert_eq!(j1["status"], "no_data");
+        assert_eq!(j1["market_open"], true);
+        assert_eq!(j1["stocks_priced"], 0);
+        assert!(
+            j1["why"]
+                .as_str()
+                .is_some_and(|w| w.contains("subscription paused")),
+            "{j1}"
+        );
+
+        // Immediate poll within 2s TTL hits lock-free fno_stocks_cache (0 QuestDB queries).
+        let r2 = serve_fno_stocks_with_subscription(
+            &state,
+            clock("2026-10-30 11:15:31", true),
+            &dir,
+            false,
+        )
+        .await;
+        assert_eq!(r2.status(), axum::http::StatusCode::OK);
+        assert_eq!(r2.headers()["x-tv-cache"], "hit");
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // Simulate 5s dashboard poll after 2s TTL expires: SettledSlot caches the
+        // paused answer across 5s polls (0 QuestDB queries, hit, advancing clock).
+        let mut held = state.fno_stocks_settled().lock().await;
+        assert!(
+            held.is_some(),
+            "paused empty page must be cached in SettledSlot"
+        );
+        let (reused_body, kept) = body_at_with_subscription(
+            &mut held,
+            &state,
+            clock("2026-10-30 11:15:35", true),
+            &dir,
+            false,
+        )
+        .await
+        .expect("reused body");
+        assert!(kept, "5s poll under Quote 73 must hit SettledSlot");
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let j_reused: serde_json::Value = serde_json::from_str(&reused_body).expect("reused json");
+        assert_eq!(
+            j_reused["observed_at_epoch_secs"].as_i64(),
+            Some(j1["observed_at_epoch_secs"].as_i64().expect("epoch") + 5)
+        );
+
+        // 2. subscribe_nse_equities = false during CLOSED session: 0 QuestDB queries,
+        //    status = "closed", cached in SettledSlot across 5s polls.
+        let (closed_body, kept_closed1) = body_at_with_subscription(
+            &mut held,
+            &state,
+            clock("2026-10-30 16:00:00", false),
+            &dir,
+            false,
+        )
+        .await
+        .expect("closed body");
+        assert!(!kept_closed1);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let j_closed: serde_json::Value = serde_json::from_str(&closed_body).expect("closed json");
+        assert_eq!(j_closed["status"], "closed");
+        assert_eq!(j_closed["market_open"], false);
+        assert_eq!(j_closed["why"], "NSE cash equity subscription paused");
+
+        let (_closed_body2, kept_closed2) = body_at_with_subscription(
+            &mut held,
+            &state,
+            clock("2026-10-30 16:00:05", false),
+            &dir,
+            false,
+        )
+        .await
+        .expect("closed body 2");
+        assert!(
+            kept_closed2,
+            "closed 5s poll under Quote 73 must hit SettledSlot"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // Direct compute_for_list_with_subscription with populated list still skips QuestDB when false.
+        let list_bytes =
+            std::fs::read(fno_underlying_artifact_path(&dir, "2026-10-30")).expect("read list");
+        let list = Arc::new(parse_fno_underlyings(&list_bytes).expect("parse list"));
+        let direct_paused = compute_for_list_with_subscription(
+            FnoStocksInputs {
+                client: state.questdb_http_client(),
+                base_url: &format!("http://127.0.0.1:{port}"),
+                artifact_dir: &dir,
+                market_open: true,
+                now_ist: at("2026-10-30 11:15:30"),
+                read_at_ist: None,
+                timeout: Duration::from_millis(300),
+            },
+            Some(list),
+            false,
+        )
+        .await;
+        assert_eq!(direct_paused.status, "no_data");
+        assert_eq!(direct_paused.fno_stocks_total, 3);
+        assert!(direct_paused.stocks.is_empty());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        // 3. subscribe_nse_equities = true: cached paused entry is NOT reused; QuestDB
+        //    is queried normally and returns live prices (100% existing behavior).
+        let (enabled_body, kept_enabled) = body_at_with_subscription(
+            &mut held,
+            &state,
+            clock("2026-10-30 16:00:10", false),
+            &dir,
+            true,
+        )
+        .await
+        .expect("enabled body");
+        assert!(
+            !kept_enabled,
+            "switching subscribe_nse_equities to true must never reuse a paused cache entry"
+        );
+        assert!(
+            count.load(Ordering::SeqCst) > 0,
+            "subscribe_nse_equities = true must query QuestDB normally"
+        );
+        let j_enabled: serde_json::Value =
+            serde_json::from_str(&enabled_body).expect("enabled json");
+        assert_eq!(j_enabled["stocks_priced"], 1);
+        assert_eq!(j_enabled["stocks"][0]["name"], "RELIANCE");
+
+        // Verify production code wires nse_equities_subscription_enabled().
+        let src = include_str!("fno_stocks.rs");
+        let (prod, _) = src
+            .split_once("\n#[cfg(test)]\npub(super) mod tests {")
+            .expect("test boundary");
+        assert!(
+            prod.contains("tickvault_common::market_hours::nse_equities_subscription_enabled()"),
+            "production fno_stocks.rs must read nse_equities_subscription_enabled()"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave58_fno_stocks_lock_timeout_returns_503_and_cached_fallback() {
+        let dir = list_dir("lock-timeout");
+        let state = mock_state(1);
+        let _held = state.fno_stocks_settled().lock().await;
+
+        // 1. Lock held past FNO_STOCKS_LOCK_TIMEOUT_SECS with empty cache -> 503.
+        let busy = serve_fno_stocks_with_subscription(
+            &state,
+            clock("2026-10-30 11:15:30", true),
+            &dir,
+            true,
+        )
+        .await;
+        assert_eq!(busy.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        // 2. Cache populated while waiter is parked -> timeout serves warm cached fallback.
+        let mut waiting = Box::pin(serve_fno_stocks_with_subscription(
+            &state,
+            clock("2026-10-30 11:15:31", true),
+            &dir,
+            true,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err(),
+            "waiter should park on held fno_stocks_settled lock"
+        );
+        state
+            .fno_stocks_cache()
+            .put(r#"{"status":"live","stocks":[]}"#.to_string());
+        let fallback = waiting.await;
+        assert_eq!(fallback.status(), axum::http::StatusCode::OK);
+        assert_eq!(fallback.headers()["x-tv-cache"], "hit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
