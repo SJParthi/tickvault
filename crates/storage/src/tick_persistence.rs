@@ -5402,6 +5402,14 @@ impl TickFlushCounters {
     }
 }
 
+/// Flags tracking which non-tick sub-tables were already set aside before a
+/// `TickWriterSink::rescue` call so their rows are never double-subtracted.
+#[derive(Debug, Clone, Copy)]
+struct HeldAside {
+    cas: bool,
+    aux: bool,
+}
+
 /// Rescue-arm counter handles for the writer-thread half (item 44g). The
 /// `dropped == spilled` pair keeps its meaning: both are incremented together
 /// on a landed rescue, `dropped` alone on a failed one.
@@ -5610,37 +5618,26 @@ impl TickWriterSink {
             crate::wal_applied_watermark::applied_watermark().note_ticks_acked(batch.max_seq);
             return 0;
         }
+        let held = HeldAside {
+            cas: cas_held_aside,
+            aux: aux_held_aside,
+        };
         if self.encode_buf.len() >= MAX_PRODUCER_BUFFER_BYTES {
             // Over the text ceiling (only reachable if the row cut and the
             // line bound were wrong): spilled, never POSTed toward the
             // questdb-rs wedge.
             self.counters.encoded_over_ceiling.increment(1);
-            self.rescue(
-                batch,
-                "encoded batch over the 32 MiB text ceiling",
-                cas_held_aside,
-                aux_held_aside,
-            );
+            self.rescue(batch, "encoded batch over the 32 MiB text ceiling", held);
             return 0;
         }
         // B1 (2026-11-13): not into a table this process has not keyed.
         if !main_keyed {
             crate::ilp_table_gate::note_live_batch_held("ticks");
-            self.rescue(
-                batch,
-                "table not keyed yet (boot DDL refused)",
-                cas_held_aside,
-                aux_held_aside,
-            );
+            self.rescue(batch, "table not keyed yet (boot DDL refused)", held);
             return 0;
         }
         let Some(sender) = self.sender.as_mut() else {
-            self.rescue(
-                batch,
-                "no ILP sender (QuestDB unreachable)",
-                cas_held_aside,
-                aux_held_aside,
-            );
+            self.rescue(batch, "no ILP sender (QuestDB unreachable)", held);
             return 0;
         };
         // 2026-09-03: a bounded retry, the shape `DepthWriter` has carried on
@@ -5719,7 +5716,7 @@ impl TickWriterSink {
             }
             Err(err) => {
                 let why = format!("{err}"); // APPROVED: rescue arm after a flush already failed, never per row
-                self.rescue(batch, &why, cas_held_aside, aux_held_aside);
+                self.rescue(batch, &why, held);
                 0
             }
         }
@@ -5829,18 +5826,12 @@ impl TickWriterSink {
     }
 
     /// Rescues a batch the network refused, exactly as `discard_pending` does.
-    fn rescue(
-        &mut self,
-        batch: &mut FlushBatch,
-        why: &str,
-        cas_already_set_aside: bool,
-        aux_already_set_aside: bool,
-    ) {
+    fn rescue(&mut self, batch: &mut FlushBatch, why: &str, held: HeldAside) {
         let rows = batch.rows;
         if rows == 0 {
             return;
         }
-        let cas_total_u64 = if !cas_already_set_aside && batch.staged.has_cas_rows() {
+        let cas_total_u64 = if !held.cas && batch.staged.has_cas_rows() {
             let (s, ii, iname) = batch.staged.cas_counts();
             s.saturating_add(ii).saturating_add(iname)
         } else {
@@ -5848,7 +5839,7 @@ impl TickWriterSink {
         };
         let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
         let tick_rows = rows.saturating_sub(cas_total);
-        let aux_in_buf = if aux_already_set_aside {
+        let aux_in_buf = if held.aux {
             0
         } else {
             batch.staged.aux_total()
@@ -8353,7 +8344,11 @@ mod spill_held_bytes_cache_tests {
             max_seq: 0,
             unbacked: true,
         };
-        sink.rescue(&mut empty_batch, "zero_rows", false, false);
+        let no_held = HeldAside {
+            cas: false,
+            aux: false,
+        };
+        sink.rescue(&mut empty_batch, "zero_rows", no_held);
 
         // CAS + tick Ok.
         let rescue_ok_dir = root.join("rescue_ok");
@@ -8367,7 +8362,7 @@ mod spill_held_bytes_cache_tests {
         sink.encode_buf.clear();
         let _ = mixed_ok.staged.encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = rescue_ok_dir.clone();
-        sink.rescue(&mut mixed_ok, "mixed_ok", false, false);
+        sink.rescue(&mut mixed_ok, "mixed_ok", no_held);
         assert_eq!(mixed_ok.rows, 0);
         assert!(
             std::fs::read_dir(&rescue_ok_dir)
@@ -8382,7 +8377,7 @@ mod spill_held_bytes_cache_tests {
             .staged
             .encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = blocker_file.clone();
-        sink.rescue(&mut cas_batch, "cas_only_err", false, false);
+        sink.rescue(&mut cas_batch, "cas_only_err", no_held);
         assert_eq!(cas_batch.rows, 0);
 
         // CAS + tick Err (both CAS DLQ rescue and tick loss error path).
@@ -8397,7 +8392,7 @@ mod spill_held_bytes_cache_tests {
             .staged
             .encode_into(sink.feed, &mut sink.encode_buf);
         sink.spill_dir = blocker_file;
-        sink.rescue(&mut mixed_err, "mixed_err", false, false);
+        sink.rescue(&mut mixed_err, "mixed_err", no_held);
         assert_eq!(mixed_err.rows, 0);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -8681,7 +8676,14 @@ mod wave58_tests {
             });
         assert_eq!(batch1.rows, 2);
         let ((), not_landed) = with_thread_not_landed_count(|| {
-            sink.rescue(&mut batch1, "held_aux_ok", false, true);
+            sink.rescue(
+                &mut batch1,
+                "held_aux_ok",
+                HeldAside {
+                    cas: false,
+                    aux: true,
+                },
+            );
         });
         assert_eq!(
             not_landed, 2,
@@ -8698,8 +8700,12 @@ mod wave58_tests {
         sink.encode_buf.clear();
         batch2.rows = batch2.staged.encode_into(sink.feed, &mut sink.encode_buf);
         assert_eq!(batch2.rows, 3);
+        let no_held = HeldAside {
+            cas: false,
+            aux: false,
+        };
         let ((), not_landed) = with_thread_not_landed_count(|| {
-            sink.rescue(&mut batch2, "mixed_ok", false, false);
+            sink.rescue(&mut batch2, "mixed_ok", no_held);
         });
         assert_eq!(not_landed, 2, "rescue Ok counts only ticks + tick_quotes");
 
@@ -8712,7 +8718,7 @@ mod wave58_tests {
         assert_eq!(batch3.rows, 1);
         sink.spill_dir = blocker;
         let ((), not_landed) = with_thread_not_landed_count(|| {
-            sink.rescue(&mut batch3, "aux_only_err", false, false);
+            sink.rescue(&mut batch3, "aux_only_err", no_held);
         });
         assert_eq!(
             not_landed, 0,
