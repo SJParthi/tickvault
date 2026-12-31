@@ -50,6 +50,11 @@ pub struct StatsResponse {
     // rather than repointed at another table.
 }
 
+/// Bounded wait time (seconds) to acquire [`SharedAppState::stats_refresh`]
+/// before returning a cached fallback or `503 Service Unavailable`, preventing
+/// unbounded FIFO waiter queues under slow QuestDB.
+const STATS_REFRESH_LOCK_TIMEOUT_SECS: u64 = QUESTDB_STATS_TIMEOUT_SECS;
+
 /// `GET /api/stats` — fetch QuestDB counts in one call.
 ///
 /// 2026-07-09 audit hardening: the computed 200 body is TTL-cached (5s,
@@ -64,15 +69,26 @@ pub struct StatsResponse {
 /// zeroed body is deliberately cached too.
 pub async fn get_stats(State(state): State<SharedAppState>) -> Response {
     if let Some(body) = state.stats_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "stats").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Stats);
         return cached_json_response(body, "hit");
     }
 
-    // Single flight: one pass at a time per SharedAppState; a request that
-    // waited here finds the body the pass before it stored.
-    let _flight = state.stats_refresh().lock().await;
+    // Single flight: one pass at a time per SharedAppState, bounded so slow
+    // QuestDB never builds an unbounded FIFO waiter queue.
+    let Ok(_flight) = tokio::time::timeout(
+        std::time::Duration::from_secs(STATS_REFRESH_LOCK_TIMEOUT_SECS),
+        state.stats_refresh().lock(),
+    )
+    .await
+    else {
+        if let Some(body) = state.stats_cache().get() {
+            crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Stats);
+            return cached_json_response(body, "hit");
+        }
+        return crate::response_cache::single_flight_busy_response();
+    };
     if let Some(body) = state.stats_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "stats").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Stats);
         return cached_json_response(body, "hit");
     }
 
@@ -951,5 +967,69 @@ mod tests {
                     "distinct SharedAppState must not block on another instance's stats_refresh",
                 );
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave58_get_stats_lock_timeout_returns_503_and_cached_fallback() {
+        let state = SharedAppState::new(
+            tickvault_common::config::QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port: 1,
+                pg_port: 1,
+                ilp_port: 1,
+            },
+            tickvault_common::config::DhanConfig {
+                websocket_url: "wss://test".to_string(),
+                order_update_websocket_url: "wss://test".to_string(),
+                rest_api_base_url: "https://test".to_string(),
+                auth_base_url: "https://test".to_string(),
+                instrument_csv_url: "https://test".to_string(),
+                instrument_csv_fallback_url: "https://test".to_string(),
+                max_instruments_per_connection: 5000,
+                max_websocket_connections: 5,
+                sandbox_base_url: String::new(),
+            },
+            tickvault_common::config::InstrumentConfig {
+                daily_download_time: "08:55:00".to_string(),
+                csv_cache_directory: "/tmp/tv-cache".to_string(),
+                csv_cache_filename: "instruments.csv".to_string(),
+                csv_download_timeout_secs: 120,
+                build_window_start: "08:25:00".to_string(),
+                build_window_end: "08:55:00".to_string(),
+            },
+            std::sync::Arc::new(crate::state::SystemHealthStatus::new()),
+        );
+        let _held = state.stats_refresh().lock().await;
+
+        // 1. Lock held past STATS_REFRESH_LOCK_TIMEOUT_SECS with empty cache -> 503.
+        let busy = get_stats(State(state.clone())).await;
+        assert_eq!(busy.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        // 2. Cache populated while waiter is parked -> timeout serves warm cached fallback.
+        let mut waiting = Box::pin(get_stats(State(state.clone())));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err(),
+            "waiter should park on held stats_refresh lock"
+        );
+        state
+            .stats_cache()
+            .put(r#"{"questdb_reachable":true,"tables":1}"#.to_string());
+        let fallback = waiting.await;
+        assert_eq!(fallback.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            fallback
+                .headers()
+                .get(CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
     }
 }

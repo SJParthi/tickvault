@@ -1045,8 +1045,21 @@ impl TickGapDetector {
             // packets an hour (measured live 2026-11-06) would otherwise read
             // as a 3 s instrument that went silent. A never-ticked contract
             // keeps the raw flag, so a dead stream still counts.
+            // Wave 58 (Quote 73): GIFTNIFTY (`5024`, `IDX_I`) never emits live
+            // ticks on Dhan (already exempted in `coverage_report.rs` and
+            // `dhan_live_crossverify_boot.rs`). Setting `alarm_sparse = true`
+            // keeps `counts_toward_alarm() == false` so `RISK-GAP-03` never
+            // false-pages `tv-prod-errcode-data-loss` at 09:16 IST, while
+            // preserving raw `NeverTicked` and composite-key isolation for any
+            // non-`IDX_I` instrument that shares id `5024`.
+            let non_ticking_index = state.key
+                == (
+                    tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID,
+                    ExchangeSegment::IdxI,
+                );
             let alarm_sparse = sparse
                 || state.far_expiry_option
+                || non_ticking_index
                 || (state.last_ltt.is_some()
                     && judged_cadence >= self.config.sparse_baseline_millis);
             sink(
@@ -3268,5 +3281,45 @@ mod tests {
             .expect("re-seeded leap");
         assert!(!leap_fresh.alarm_sparse);
         assert!(leap_fresh.counts_toward_alarm());
+    }
+
+    #[test]
+    fn test_wave58_giftnifty_idx_i_exempt_from_never_ticked_alarm() {
+        const GIFT_IDX: InstrumentKey = (
+            tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID,
+            ExchangeSegment::IdxI,
+        );
+        const SAME_ID_EQ: InstrumentKey = (
+            tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID,
+            ExchangeSegment::NseEquity,
+        );
+        const NIFTY_IDX: InstrumentKey = (13, ExchangeSegment::IdxI);
+
+        let mut d = TickGapDetector::with_capacity(8, DetectorConfig::live_lane());
+        let seed_at = 1_000_000;
+        assert!(d.seed(GIFT_IDX, seed_at));
+        assert!(d.seed(SAME_ID_EQ, seed_at));
+        assert!(d.seed(NIFTY_IDX, seed_at));
+
+        let scan_at = seed_at + LIVE_ATTACH_WARMUP_MILLIS + 120_000;
+
+        // GIFTNIFTY (5024, IDX_I) never emits live ticks on Dhan: retains raw
+        // `NeverTicked` while suppressing `RISK-GAP-03` (`counts_toward_alarm == false`).
+        let gift = verdict_of(&d, GIFT_IDX, scan_at).expect("GIFTNIFTY tracked");
+        assert_eq!(gift.verdict, SilenceVerdict::NeverTicked);
+        assert!(!gift.sparse);
+        assert!(gift.alarm_sparse);
+        assert!(!gift.counts_toward_alarm());
+
+        // Composite key I-P1-11: same numeric id on NSE_EQ and other IDX_I spots still alarm.
+        let eq = verdict_of(&d, SAME_ID_EQ, scan_at).expect("NSE_EQ 5024 tracked");
+        assert_eq!(eq.verdict, SilenceVerdict::NeverTicked);
+        assert!(!eq.alarm_sparse);
+        assert!(eq.counts_toward_alarm());
+
+        let nifty = verdict_of(&d, NIFTY_IDX, scan_at).expect("NIFTY tracked");
+        assert_eq!(nifty.verdict, SilenceVerdict::NeverTicked);
+        assert!(!nifty.alarm_sparse);
+        assert!(nifty.counts_toward_alarm());
     }
 }

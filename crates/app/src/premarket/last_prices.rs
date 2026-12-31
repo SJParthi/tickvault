@@ -65,6 +65,14 @@ pub(super) async fn last_prices_line(morning: &Morning) -> MorningLine {
     }
 }
 
+/// `GIFTNIFTY` (`5024`, `IDX_I`) never emits live ticks on Dhan (exempted in
+/// `coverage_report.rs`, `dhan_live_crossverify_boot.rs`, and
+/// `tick_gap_detector.rs`), so it has no `candles_60m` bar from the session.
+fn is_non_ticking_spot(security_id: u64, segment: &str) -> bool {
+    security_id == tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID
+        && segment == tickvault_common::types::ExchangeSegment::IdxI.as_str()
+}
+
 /// Every share and index on the main sockets that day, with its name.
 fn listened_on(day: NaiveDate) -> HashMap<Key, String> {
     let Ok(Some(record)) = read_spot_day_record(day) else {
@@ -76,6 +84,7 @@ fn listened_on(day: NaiveDate) -> HashMap<Key, String> {
     record
         .instruments()
         .into_iter()
+        .filter(|(i, _)| !is_non_ticking_spot(i.security_id, i.segment.as_str()))
         .map(|(i, _)| {
             let segment = i.segment.as_str();
             let name = names
@@ -143,7 +152,11 @@ fn parse(body: &[u8]) -> Result<HashSet<Key>, String> {
 }
 
 fn judge(last: NaiveDate, listened: &HashMap<Key, String>, have: &HashSet<Key>) -> MorningLine {
-    let mut missing: Vec<&str> = listened
+    let expected: Vec<(&Key, &String)> = listened
+        .iter()
+        .filter(|((id, segment), _)| !is_non_ticking_spot(*id, segment))
+        .collect();
+    let mut missing: Vec<&str> = expected
         .iter()
         .filter(|(key, _)| !have.contains(*key))
         .map(|(_, name)| name.as_str())
@@ -151,15 +164,15 @@ fn judge(last: NaiveDate, listened: &HashMap<Key, String>, have: &HashSet<Key>) 
     missing.sort_unstable();
     let mut out = line(
         TITLE,
-        if missing.is_empty() && !listened.is_empty() {
+        if missing.is_empty() && !expected.is_empty() {
             LineState::Good
         } else {
             LineState::NeedsLook
         },
         format!(
             "{} of {} shares and indices have a saved price from the end of {}.",
-            listened.len() - missing.len(),
-            listened.len(),
+            expected.len() - missing.len(),
+            expected.len(),
             shown(last)
         ),
     );

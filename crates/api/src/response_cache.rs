@@ -49,6 +49,31 @@ pub(crate) fn cached_json_response(body: String, cache_marker: &'static str) -> 
         .into_response()
 }
 
+/// Builds a `503 Service Unavailable` JSON response with `Retry-After: 1` when
+/// a single-flight cache-miss refresh lock cannot be acquired within its
+/// bounded timeout, preventing unbounded FIFO waiter queues under slow QuestDB.
+pub(crate) fn single_flight_busy_response() -> Response {
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            ),
+            (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            ),
+            (
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            ),
+        ],
+        r#"{"error":"refresh busy — retry shortly"}"#,
+    )
+        .into_response()
+}
+
 /// Hard byte cap (4 MiB) for QuestDB `/exec` JSON responses read by HTTP API
 /// handlers so a huge unexpected payload can never OOM the API process.
 pub(crate) const MAX_QUESTDB_EXEC_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -957,5 +982,33 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert!(cache.get((3, NSE_EQ)).is_none());
         assert_eq!(cache.get((4, NSE_EQ)).as_deref(), Some("v4"));
+    }
+
+    #[tokio::test]
+    async fn test_single_flight_busy_response() {
+        let resp = single_flight_busy_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("body");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(
+            parsed["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("refresh busy")),
+            "{parsed}"
+        );
     }
 }

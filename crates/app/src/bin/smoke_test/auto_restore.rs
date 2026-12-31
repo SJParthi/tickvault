@@ -189,19 +189,34 @@ fn starts_on(root: &Path, day: u64) -> u32 {
         .unwrap_or(0)
 }
 
-/// Start an app that its start limit holds down. `false`: it was left alone.
-fn start_again(root: &Path, host: &impl Host) -> Result<bool> {
+/// Outcome of [`start_again`] / [`start_again_with_clock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartAgainOutcome {
+    /// Cleared the start limit and issued `systemctl start --no-block`.
+    Started,
+    /// Unit legitimately self-recovered (`!unit.gave_up()`), was disabled by an
+    /// operator, or a new deploy started during the wait — exit `Ok(())`.
+    NoActionNeeded,
+    /// Daily start cap (`MAX_STARTS_A_DAY`) already reached — app remains DOWN.
+    DailyLimitReached,
+}
+
+/// Start an app that its start limit holds down.
+fn start_again(root: &Path, host: &impl Host) -> Result<StartAgainOutcome> {
     start_again_with_clock(root, host, ist_day)
 }
 
-/// [`start_again`] with an injected IST-day clock: recomputes `ist_day()`
-/// fresh AFTER the 5-minute wait so a midnight IST rollover never writes or
-/// enforces a stale pre-wait day.
+/// [`start_again`] with an injected IST-day clock: waits [`START_WAIT_POLLS`]
+/// WITHOUT holding `.restore-lock` (so manual/CI `--restore-deploy` is never
+/// blocked for 5 minutes), then re-acquires `.restore-lock` only around the
+/// quick post-wait re-check, `STARTS` update, and `systemctl start`, and
+/// recomputes `ist_day()` fresh after the wait so a midnight IST rollover
+/// never writes or enforces a stale pre-wait day.
 pub(super) fn start_again_with_clock(
     root: &Path,
     host: &impl Host,
     mut ist_day_fn: impl FnMut() -> u64,
-) -> Result<bool> {
+) -> Result<StartAgainOutcome> {
     let pre_day = ist_day_fn();
     let pre_starts = starts_on(root, pre_day);
     if pre_starts >= MAX_STARTS_A_DAY {
@@ -209,18 +224,26 @@ pub(super) fn start_again_with_clock(
             root,
             &format!("DEPLOY_RESTORE: the app was started {pre_starts} times today; it stays down"),
         );
-        return Ok(false);
+        return Ok(StartAgainOutcome::DailyLimitReached);
     }
     for _ in 0..START_WAIT_POLLS {
         host.pause();
     }
+    // If a new deploy started while waiting, yield cleanly without contending
+    // for `.restore-lock` against that deploy's own restore.
+    if install_age_secs(root).is_some_and(|age| age < INSTALL_SECS) {
+        return Ok(StartAgainOutcome::NoActionNeeded);
+    }
+    // Re-acquire `.restore-lock` only around the quick post-wait re-check,
+    // `STARTS` update, and `systemctl start`.
+    let _held = try_one_at_a_time(root)?;
     // Asked again after the wait: a person or a deploy may have acted.
     let unit = host.show()?;
     if !unit.gave_up()
         || unit.unit_file == "disabled"
         || install_age_secs(root).is_some_and(|age| age < INSTALL_SECS)
     {
-        return Ok(false);
+        return Ok(StartAgainOutcome::NoActionNeeded);
     }
     // Recompute the IST day fresh after the 5-minute wait so a midnight IST
     // boundary resets the daily counter instead of stamping yesterday's day.
@@ -231,7 +254,7 @@ pub(super) fn start_again_with_clock(
             root,
             &format!("DEPLOY_RESTORE: the app was started {starts} times today; it stays down"),
         );
-        return Ok(false);
+        return Ok(StartAgainOutcome::DailyLimitReached);
     }
     // A full disk must not keep the app down, so a failed write is no reason
     // to stop: the wait above still spaces the starts.
@@ -247,16 +270,17 @@ pub(super) fn start_again_with_clock(
             starts + 1
         ),
     );
-    Ok(true)
+    Ok(StartAgainOutcome::Started)
 }
 
 /// [`auto_restore`], and when that leaves the app down, start it again.
 /// Waits out any young deploy (`< INSTALL_SECS`) WITHOUT holding `.restore-lock`
 /// so the deploy's own `--restore-deploy` never deadlocks against this helper,
-/// then holds `.restore-lock` across restore / `start_again` so concurrent
-/// restores never race on `STARTS`, snapshots, or `systemctl`.
+/// drops `.restore-lock` before the 5-minute `START_WAIT_POLLS` pause loop in
+/// [`start_again`], and re-acquires `.restore-lock` only around the quick
+/// post-wait re-check, `STARTS` update, and `systemctl start`.
 pub(in super::super) fn restore_or_start_again(root: &Path, host: &impl Host) -> Result<()> {
-    let Some(_held) = acquire_lock_after_young_deploy(root, host)? else {
+    let Some(held) = acquire_lock_after_young_deploy(root, host)? else {
         return Ok(());
     };
     let Err(reason) = auto_restore_locked(root, host) else {
@@ -266,10 +290,12 @@ pub(in super::super) fn restore_or_start_again(root: &Path, host: &impl Host) ->
         return Err(reason);
     }
     say(root, &reason);
-    if start_again(root, host)? {
-        Ok(())
-    } else {
-        Err(failure("the app was not started again"))
+    // Release `.restore-lock` before the 300 s `START_WAIT_POLLS` wait so
+    // manual or CI `--restore-deploy` is never blocked for 5 minutes.
+    drop(held);
+    match start_again(root, host)? {
+        StartAgainOutcome::Started | StartAgainOutcome::NoActionNeeded => Ok(()),
+        StartAgainOutcome::DailyLimitReached => Err(failure("the app was not started again")),
     }
 }
 

@@ -552,7 +552,10 @@ impl LiveIngest {
             *end,
             count.max(1),
             |slot, report| {
-                if let Some(chunk) = chunk.as_mut() {
+                if let Some(chunk) = chunk.as_mut()
+                    && !(report.verdict == super::SilenceVerdict::NeverTicked
+                        && report.alarm_sparse)
+                {
                     chunk.note_at_slot(slot, &report);
                 }
                 let is_mcx = report.key.1 == tickvault_common::types::ExchangeSegment::McxComm;
@@ -2133,5 +2136,156 @@ mod tests {
         let w_end = sweep_once(&mut winter_ingest, w_2355_ms, w_2355_gate, w_2355_clock);
         assert_eq!(winter_pager.judge(&w_end), PagerAction::OutOfSession);
         assert_eq!(winter_ingest.dead_class_latch.load(Ordering::Relaxed), 0);
+    }
+
+    /// Wave 58 (Quote 73): GIFTNIFTY (`5024`, `IDX_I`) and far-expiry LEAPs
+    /// must NOT fire `RISK-GAP-03` (`done.silent == 0 && done.never == 0`) AND
+    /// must NOT inflate `tv_subscribe_reconcile_missing`, while live indices
+    /// still count as delivering and real dead instruments still trigger both.
+    #[test]
+    fn test_wave58_giftnifty_and_far_expiry_leaps_excluded_from_alarm_and_reconcile_missing() {
+        use tickvault_core::pipeline::tick_gap_detector::LIVE_ATTACH_WARMUP_MILLIS;
+        let gift_id = tickvault_common::constants::GIFTNIFTY_INDEX_SECURITY_ID;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            let (book, _rounds) = SubscribeReconcile::new(false);
+            let (tx, _rx) = mpsc::channel(4);
+            let t0 = Instant::now();
+            let subs = vec![
+                SubscribeInstrument {
+                    security_id: 13,
+                    segment: ExchangeSegment::IdxI,
+                },
+                SubscribeInstrument {
+                    security_id: gift_id,
+                    segment: ExchangeSegment::IdxI,
+                },
+                SubscribeInstrument {
+                    security_id: 700_001,
+                    segment: ExchangeSegment::NseFno,
+                },
+                SubscribeInstrument {
+                    security_id: 700_002,
+                    segment: ExchangeSegment::NseFno,
+                },
+            ];
+            book.record_subscribed_at(&tx, &subs, t0);
+
+            let mut ingest = lane(Some(&book), 16);
+            ingest.detector = TickGapDetector::with_capacity(16, DetectorConfig::live_lane());
+            ingest.silence_sweep.set_step_slots(2);
+
+            let seed_ms = 1_000_u64;
+            for inst in &subs {
+                assert!(ingest.seed(inst.security_id, inst.segment, seed_ms));
+            }
+            // Mark 700_001 as a 2027-2030 far-expiry LEAP.
+            ingest
+                .detector
+                .mark_far_expiry((700_001, ExchangeSegment::NseFno));
+
+            // NIFTY (13, IDX_I) ticks live; 700_002 (near option) stays dead.
+            let scan_ms = seed_ms + LIVE_ATTACH_WARMUP_MILLIS + 120_000;
+            for step in 0..8_u64 {
+                let ts = scan_ms - (8 - step) * 1_000;
+                let _ = ingest.detector.observe(TickObservation {
+                    key: (13, ExchangeSegment::IdxI),
+                    ltt_epoch_secs: u32::try_from(ts / 1_000).expect("ltt"),
+                    volume: 0,
+                    open_interest: 0,
+                    recv_monotonic_millis: ts,
+                });
+            }
+
+            let reconcile_at =
+                t0 + Duration::from_secs(crate::subscribe_reconcile::RECONCILE_DELTA_SECS + 10);
+            let (done, _) = run_sliced(
+                &mut ingest,
+                scan_ms,
+                reconcile_at,
+                (IN_SESSION, DAY),
+                u64::from(IN_SESSION),
+                2,
+            );
+
+            // Only the real dead near-expiry option (700_002) counts toward RISK-GAP-03.
+            assert_eq!(done.silent, 1, "only 700_002 should be silent");
+            assert_eq!(done.never, 1, "only 700_002 should be never-ticked");
+            assert_eq!(done.worst[0].security_id, 700_002);
+        });
+
+        let rendered = handle.render();
+        let expected_missing = format!("{} 1", crate::subscribe_reconcile::RECONCILE_MISSING_GAUGE);
+        assert!(
+            rendered.lines().any(|l| l == expected_missing),
+            "only real dead contract 700_002 (not GIFTNIFTY or LEAP 700_001) should count in \
+             tv_subscribe_reconcile_missing: {rendered}"
+        );
+
+        // Now verify a clean lane with ONLY NIFTY (live) + GIFTNIFTY (never) + LEAP (never)
+        // never triggers RISK-GAP-03 and reports 0 missing in subscribe_reconcile.
+        let clean_rec = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let clean_handle = clean_rec.handle();
+        metrics::with_local_recorder(&clean_rec, || {
+            let (book, _rounds) = SubscribeReconcile::new(false);
+            let (tx, _rx) = mpsc::channel(4);
+            let t0 = Instant::now();
+            let subs = vec![
+                SubscribeInstrument {
+                    security_id: 13,
+                    segment: ExchangeSegment::IdxI,
+                },
+                SubscribeInstrument {
+                    security_id: gift_id,
+                    segment: ExchangeSegment::IdxI,
+                },
+                SubscribeInstrument {
+                    security_id: 700_001,
+                    segment: ExchangeSegment::NseFno,
+                },
+            ];
+            book.record_subscribed_at(&tx, &subs, t0);
+            let mut ingest = lane(Some(&book), 16);
+            ingest.detector = TickGapDetector::with_capacity(16, DetectorConfig::live_lane());
+            let seed_ms = 1_000_u64;
+            for inst in &subs {
+                assert!(ingest.seed(inst.security_id, inst.segment, seed_ms));
+            }
+            ingest
+                .detector
+                .mark_far_expiry((700_001, ExchangeSegment::NseFno));
+            let scan_ms = seed_ms + LIVE_ATTACH_WARMUP_MILLIS + 120_000;
+            for step in 0..8_u64 {
+                let ts = scan_ms - (8 - step) * 1_000;
+                let _ = ingest.detector.observe(TickObservation {
+                    key: (13, ExchangeSegment::IdxI),
+                    ltt_epoch_secs: u32::try_from(ts / 1_000).expect("ltt"),
+                    volume: 0,
+                    open_interest: 0,
+                    recv_monotonic_millis: ts,
+                });
+            }
+            let reconcile_at =
+                t0 + Duration::from_secs(crate::subscribe_reconcile::RECONCILE_DELTA_SECS + 10);
+            let (done, _) = run_sliced(
+                &mut ingest,
+                scan_ms,
+                reconcile_at,
+                (IN_SESSION, DAY),
+                u64::from(IN_SESSION),
+                2,
+            );
+            assert_eq!((done.silent, done.never), (0, 0));
+            let mut pager = SilencePager::default();
+            assert_eq!(pager.judge(&done), PagerAction::Cleared);
+        });
+        let clean_rendered = clean_handle.render();
+        let expected_zero = format!("{} 0", crate::subscribe_reconcile::RECONCILE_MISSING_GAUGE);
+        assert!(
+            clean_rendered.lines().any(|l| l == expected_zero),
+            "clean Quote 73 lane must report 0 missing in subscribe_reconcile: {clean_rendered}"
+        );
     }
 }

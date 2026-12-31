@@ -1183,6 +1183,11 @@ pub struct SealWriterRunner {
     /// ([`seal_flush_due`]), at most [`SEAL_REPLAY_MAX_STEPS_PER_CYCLE`] - 1.
     /// Taken by the next cycle that leaves the ring empty.
     replay_steps_owed: usize,
+    /// Per-cycle wall-clock budget for owed replay catch-up steps (production
+    /// default strictly [`SEAL_REPLAY_CATCH_UP_BUDGET`] = 100 ms; overridable
+    /// in unit tests so TSan/ASan/slow-CI runs test the catch-up math
+    /// deterministically).
+    replay_catch_up_budget: std::time::Duration,
 }
 
 /// Most replay steps one writer cycle takes: its own, plus the nine that a
@@ -1194,6 +1199,17 @@ const SEAL_REPLAY_MAX_STEPS_PER_CYCLE: usize = 10;
 const SEAL_REPLAY_CATCH_UP_BUDGET_MS: u64 = 100;
 const SEAL_REPLAY_CATCH_UP_BUDGET: std::time::Duration =
     std::time::Duration::from_millis(SEAL_REPLAY_CATCH_UP_BUDGET_MS);
+
+/// Outcome of [`SealWriterRunner::try_run_non_blocking_cycle_with_replay`].
+pub(crate) enum FastCycleOutcome {
+    /// The entire paced cycle + replay step completed purely in memory with
+    /// zero disk I/O, network I/O, or blocking mutex acquisition.
+    Done(CycleOutcome, ReplayOutcome),
+    /// Blocking work may be required; carries any seals already drained into
+    /// the ring before a concurrent burst exceeded the non-blocking bound so
+    /// the caller can fold them into the `block_in_place` cycle outcome.
+    NeedsBlocking(CycleOutcome),
+}
 
 /// Seals waiting in the ring at which the live cycle flushes at once,
 /// whatever the time since its last flush. A quarter of
@@ -1265,6 +1281,7 @@ impl SealWriterRunner {
             last_live_flush: None,
             drain_scratch: Vec::new(),
             replay_steps_owed: 0,
+            replay_catch_up_budget: SEAL_REPLAY_CATCH_UP_BUDGET,
             spill,
         })
     }
@@ -1322,6 +1339,7 @@ impl SealWriterRunner {
             last_live_flush: None,
             drain_scratch: Vec::new(),
             replay_steps_owed: 0,
+            replay_catch_up_budget: SEAL_REPLAY_CATCH_UP_BUDGET,
             spill,
         }
     }
@@ -1571,7 +1589,7 @@ impl SealWriterRunner {
             let mut go_on = replay.may_continue();
             while go_on
                 && owed > 0
-                && started.elapsed() < SEAL_REPLAY_CATCH_UP_BUDGET
+                && started.elapsed() < self.replay_catch_up_budget
                 && self.queued_seals() < SEAL_FLUSH_MIN_SEALS
             {
                 let step = self.replay.step(
@@ -1594,6 +1612,107 @@ impl SealWriterRunner {
         replay.files_rewound += files_rewound;
         (cycle, replay)
     }
+
+    /// Attempts to run one paced cycle + replay step strictly in memory,
+    /// without disk I/O, network I/O, or blocking mutex acquisition, so idle
+    /// and paced-hold 10 Hz ticks skip `tokio::task::block_in_place`.
+    ///
+    /// Conservative: returns [`FastCycleOutcome::NeedsBlocking`] if ANY
+    /// condition could touch disk, network, or a contended spill/DLQ lock.
+    pub(crate) fn try_run_non_blocking_cycle_with_replay(
+        &mut self,
+        now_unix_secs: i64,
+    ) -> FastCycleOutcome {
+        if self.pipeline.has_pending_sync() {
+            return FastCycleOutcome::NeedsBlocking(CycleOutcome::default());
+        }
+        let probe = crate::seal_writer_task::ReplayProbe::current();
+        let ring_len = self.pipeline.ring_len();
+        let queued = self.receiver.len();
+
+        // Case 1: completely idle (ring empty and channel empty right now).
+        // Any seal pushed concurrently nanoseconds later belongs to the next
+        // 100 ms tick (identical to `try_recv` seeing `Empty` nanoseconds
+        // before `try_send`), so neither flush nor escalation can happen.
+        if ring_len == 0 && queued == 0 {
+            if self.replay.step_may_block(probe, true, now_unix_secs) {
+                return FastCycleOutcome::NeedsBlocking(CycleOutcome::default());
+            }
+            let cycle = CycleOutcome::default();
+            let replay = self.finish_non_blocking_replay(probe, &cycle, true, now_unix_secs);
+            return FastCycleOutcome::Done(cycle, replay);
+        }
+
+        // Case 2: paced live hold — time-based flush is NOT due, and draining
+        // queued seals stays strictly below both `SEAL_FLUSH_MIN_SEALS` (no
+        // burst flush) and `ring_capacity` (no eviction to disk).
+        let due_if_unchanged = seal_flush_due(ring_len, self.last_live_flush, now_unix_secs);
+        let max_non_blocking = SEAL_FLUSH_MIN_SEALS
+            .min(self.pipeline.ring_capacity())
+            .saturating_sub(1);
+        if due_if_unchanged || max_non_blocking == 0 {
+            return FastCycleOutcome::NeedsBlocking(CycleOutcome::default());
+        }
+        if self.replay.step_may_block(probe, false, now_unix_secs) {
+            return FastCycleOutcome::NeedsBlocking(CycleOutcome::default());
+        }
+
+        let mut outcome = CycleOutcome::default();
+        while self.pipeline.ring_len() < max_non_blocking {
+            match self.receiver.try_recv() {
+                Ok(seal) => {
+                    outcome.submitted_from_mpsc += 1;
+                    // `ring_len < max_non_blocking < ring_capacity`, so the
+                    // ring always buffers in RAM without escalating to disk.
+                    if matches!(
+                        self.pipeline.submit(seal, now_unix_secs),
+                        SubmitOutcome::Buffered
+                    ) {
+                        outcome.mpsc_submit_buffered += 1;
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty)
+                | Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+            }
+        }
+        // If draining filled the ring to `max_non_blocking` while more seals
+        // are still queued, hand off to `block_in_place` immediately so burst
+        // flushes and ring-overflow escalations run off the async worker.
+        if self.pipeline.ring_len() >= max_non_blocking && !self.receiver.is_empty() {
+            return FastCycleOutcome::NeedsBlocking(outcome);
+        }
+        let ring_is_empty = self.pipeline.ring_len() == 0;
+        let replay = self.finish_non_blocking_replay(probe, &outcome, ring_is_empty, now_unix_secs);
+        FastCycleOutcome::Done(outcome, replay)
+    }
+
+    /// Pure in-memory replay tail matching [`Self::run_one_cycle_with_replay`]
+    /// once [`MidSessionReplay::step_may_block`] has proven `step` cannot block.
+    fn finish_non_blocking_replay(
+        &mut self,
+        probe: crate::seal_writer_task::ReplayProbe,
+        cycle: &CycleOutcome,
+        ring_is_empty: bool,
+        now_unix_secs: i64,
+    ) -> ReplayOutcome {
+        self.replay.observe(&cycle.drain, now_unix_secs);
+        let files_rewound = self.replay.observe_probe(probe, now_unix_secs);
+        let mut replay = self.replay.step(
+            &mut self.writer,
+            &self.spill,
+            &self.spill_dir,
+            ring_is_empty,
+            now_unix_secs,
+        );
+        if ring_is_empty {
+            let _ = std::mem::take(&mut self.replay_steps_owed);
+        } else if cycle.drain.ring_seals_popped == 0 {
+            self.replay_steps_owed =
+                (self.replay_steps_owed + 1).min(SEAL_REPLAY_MAX_STEPS_PER_CYCLE - 1);
+        }
+        replay.files_rewound += files_rewound;
+        replay
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,6 +1726,16 @@ mod tests {
     use std::path::PathBuf;
     use tickvault_common::feed::Feed;
     use tickvault_trading::candles::{LiveCandleState, TfIndex};
+
+    impl SealWriterRunner {
+        /// Override the per-cycle replay catch-up wall-clock budget in unit tests
+        /// so TSan/ASan/slow-CI runs test catch-up math deterministically without
+        /// changing the 100 ms production default.
+        fn with_replay_catch_up_budget_for_test(mut self, budget: std::time::Duration) -> Self {
+            self.replay_catch_up_budget = budget;
+            self
+        }
+    }
 
     fn temp_pair(name: &str) -> (PathBuf, PathBuf) {
         let mut spill = std::env::temp_dir();
@@ -3483,7 +3612,8 @@ mod tests {
             8_192,
             8_192,
             8_192,
-        );
+        )
+        .with_replay_catch_up_budget_for_test(std::time::Duration::from_secs(60));
         let tx = runner.sender();
         let mut now = jan1_noon_utc();
         let mut next_offset = 0u32;
@@ -3537,6 +3667,231 @@ mod tests {
             in_window > (SECONDS + 1) * STEP,
             "{in_window} seals in {} s: the held cycles' steps were lost",
             SECONDS + 1
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    /// Companion to `test_regression_replay_keeps_its_rate_while_live_seals_are_held`:
+    /// verifies the production default stays strictly 100 ms and a zero catch-up
+    /// budget deterministically caps owed catch-up to 1 replay step per cycle.
+    #[test]
+    fn test_replay_catch_up_budget_zero_caps_catch_up_to_one_step() {
+        const STEP: usize = crate::seal_writer_task::SEAL_REPLAY_SEALS_PER_CYCLE;
+        const SPILLED: u32 = 6_000;
+        assert_eq!(
+            SEAL_REPLAY_CATCH_UP_BUDGET,
+            std::time::Duration::from_millis(100),
+            "production default must stay strictly 100 ms"
+        );
+        let fake = spawn_fake_ilp_server();
+        let config = tickvault_common::config::QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: fake.port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let writer = ShadowCandleWriter::new(&config)
+            .expect("writer builds")
+            .with_keyed_for_test(&PR40C_TABLES_KEYED);
+        let (spill, dlq) = temp_pair("replay-budget-zero");
+        let default_runner = SealWriterRunner::with_writer_for_test(
+            writer,
+            spill.clone(),
+            dlq.clone(),
+            8_192,
+            8_192,
+            8_192,
+        );
+        assert_eq!(
+            default_runner.replay_catch_up_budget, SEAL_REPLAY_CATCH_UP_BUDGET,
+            "runner must default to SEAL_REPLAY_CATCH_UP_BUDGET"
+        );
+        let mut runner =
+            default_runner.with_replay_catch_up_budget_for_test(std::time::Duration::ZERO);
+        let tx = runner.sender();
+        let mut now = jan1_noon_utc();
+        let mut next_offset = 0u32;
+        let mut send = |count: u32| {
+            for _ in 0..count {
+                let bucket = session_bucket(next_offset);
+                next_offset += 1;
+                tx.try_send(mk_seal(13, 0, TfIndex::M1, bucket, 101.5))
+                    .expect("channel has room");
+            }
+        };
+
+        fake.outage
+            .store(true, std::sync::atomic::Ordering::Release);
+        send(SPILLED);
+        let (cycle, _) = runner.run_one_cycle_with_replay(now);
+        assert_eq!(cycle.drain.rescued_to_spill, SPILLED as usize);
+        fake.outage
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        let mut reingested = 0usize;
+        for _ in 0..120 {
+            now += 1;
+            send(1);
+            reingested = runner.run_one_cycle_with_replay(now).1.seals_reingested;
+            if reingested > 0 {
+                break;
+            }
+        }
+        assert_eq!(reingested, STEP, "gate opened with 1 step");
+
+        // Accumulate 9 owed steps during held ticks of this second.
+        for _ in 1..10 {
+            send(1);
+            let (cycle, replay) = runner.run_one_cycle_with_replay(now);
+            assert_eq!(cycle.drain.ring_seals_popped, 0, "held");
+            assert_eq!(replay.seals_reingested, 0, "live first");
+        }
+        assert_eq!(runner.replay_steps_owed, 9);
+
+        // Next second flushes and replays: with Duration::ZERO catch-up budget,
+        // `started.elapsed() < Duration::ZERO` is always false, capping replay
+        // strictly to the 1 primary step.
+        now += 1;
+        send(1);
+        let (_, replay) = runner.run_one_cycle_with_replay(now);
+        assert_eq!(
+            replay.seals_reingested, STEP,
+            "zero catch-up budget must cap replay to 1 step even with 9 steps owed"
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    #[test]
+    fn test_try_run_non_blocking_cycle_with_replay_handles_idle_paced_and_blocking() {
+        let (spill, dlq) = temp_pair("fast-cycle-non-blocking");
+        let mut runner = SealWriterRunner::for_test(spill.clone(), dlq.clone(), 16, 16, 16);
+        let tx = runner.sender();
+        let now = jan1_noon_utc();
+
+        // Prime probe state once so replay has observed the current probe.
+        let _ = runner.run_one_cycle_with_replay(now);
+
+        // Completely idle + unhealthy replay: provably non-blocking.
+        match runner.try_run_non_blocking_cycle_with_replay(now) {
+            FastCycleOutcome::Done(cycle, replay) => {
+                assert!(cycle.is_idle());
+                assert!(replay.is_idle());
+            }
+            FastCycleOutcome::NeedsBlocking(_) => {
+                panic!("idle unhealthy runner with no pending sync must take non-blocking path");
+            }
+        }
+
+        // Idle runner with replay distrust pending (`step_may_block(probe, true, ..)` == true)
+        // must hand off to block_in_place so the replay step can distrust commits.
+        let current_probe = crate::seal_writer_task::ReplayProbe::current();
+        let changed_probe = crate::seal_writer_task::ReplayProbe {
+            suspect: !current_probe.suspect,
+            suspect_episodes: current_probe.suspect_episodes.wrapping_add(1),
+            ..current_probe
+        };
+        runner.replay.observe_probe(changed_probe, now);
+        assert!(
+            matches!(
+                runner.try_run_non_blocking_cycle_with_replay(now),
+                FastCycleOutcome::NeedsBlocking(_)
+            ),
+            "idle runner with blocking replay step must require block_in_place"
+        );
+        // Clear distrust_pending via a blocking cycle while still idle.
+        let _ = runner.run_one_cycle_with_replay(now);
+
+        // First flush of the second with a seal in channel: flush IS due -> NeedsBlocking.
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, session_bucket(0), 100.0))
+            .expect("send");
+        assert!(
+            matches!(
+                runner.try_run_non_blocking_cycle_with_replay(now),
+                FastCycleOutcome::NeedsBlocking(_)
+            ),
+            "flush-due cycle with queued seal must run via block_in_place"
+        );
+
+        // Run the blocking cycle so `last_live_flush = Some(now)` and sync completes.
+        let _ = runner.run_one_cycle_with_replay(now);
+        assert!(!runner.pipeline.has_pending_sync());
+
+        // Same second, small batch (< ring_capacity - 1 and < SEAL_FLUSH_MIN_SEALS):
+        // paced hold drains channel into ring purely in memory.
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, session_bucket(1), 101.0))
+            .expect("send");
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, session_bucket(2), 102.0))
+            .expect("send");
+        match runner.try_run_non_blocking_cycle_with_replay(now) {
+            FastCycleOutcome::Done(cycle, replay) => {
+                assert_eq!(cycle.submitted_from_mpsc, 2);
+                assert_eq!(cycle.mpsc_submit_buffered, 2);
+                assert_eq!(cycle.drain.ring_seals_popped, 0, "held by pacing");
+                assert!(replay.is_idle());
+                assert_eq!(runner.ring_len(), 2);
+            }
+            FastCycleOutcome::NeedsBlocking(_) => {
+                panic!("paced hold well below ring capacity must take non-blocking path");
+            }
+        }
+
+        // Paced hold with replay distrust pending (`step_may_block(probe, false, ..)` == true)
+        // must hand off to block_in_place even while seals are held below cap.
+        runner.replay.observe_probe(changed_probe, now);
+        assert!(
+            matches!(
+                runner.try_run_non_blocking_cycle_with_replay(now),
+                FastCycleOutcome::NeedsBlocking(_)
+            ),
+            "paced hold with replay distrust pending must require block_in_place"
+        );
+        // Clear distrust_pending during the same second (seals stay held in ring).
+        let _ = runner.run_one_cycle_with_replay(now);
+        assert_eq!(runner.ring_len(), 2);
+
+        // Queue enough seals in the same second to fill the ring to `max_non_blocking` (15)
+        // with one seal still waiting in the channel -> hands off partial outcome to block_in_place.
+        for i in 0..14u32 {
+            tx.try_send(mk_seal(13, 0, TfIndex::M1, session_bucket(10 + i), 105.0))
+                .expect("send burst");
+        }
+        match runner.try_run_non_blocking_cycle_with_replay(now) {
+            FastCycleOutcome::NeedsBlocking(partial) => {
+                assert_eq!(partial.submitted_from_mpsc, 13);
+                assert_eq!(partial.mpsc_submit_buffered, 13);
+                assert_eq!(runner.ring_len(), 15);
+                assert_eq!(runner.queued_seals(), 1);
+            }
+            FastCycleOutcome::Done(_, _) => {
+                panic!("burst reaching max_non_blocking with more queued must require blocking");
+            }
+        }
+
+        // Next second with seals held in ring: flush IS due -> NeedsBlocking.
+        assert!(
+            matches!(
+                runner.try_run_non_blocking_cycle_with_replay(now + 1),
+                FastCycleOutcome::NeedsBlocking(_)
+            ),
+            "next-second flush with seals in ring must require blocking"
+        );
+
+        // Pending spill sync must conservatively require blocking even when idle.
+        let _ = runner.run_one_cycle_with_replay(now + 1);
+        let rec = crate::seal_spill::SerializedSeal::from(&mk_seal(
+            13,
+            0,
+            TfIndex::M1,
+            session_bucket(3),
+            103.0,
+        ));
+        runner.spill.append_seal(&rec, now + 1).expect("spill");
+        assert!(
+            matches!(
+                runner.try_run_non_blocking_cycle_with_replay(now + 1),
+                FastCycleOutcome::NeedsBlocking(_)
+            ),
+            "pending spill sync must force block_in_place"
         );
         cleanup(&spill, &dlq);
     }

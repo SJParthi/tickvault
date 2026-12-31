@@ -1589,7 +1589,7 @@ mod tests {
         assert_eq!(restore_or_start_again(&host.root, &host), Ok(()));
         assert_eq!(*host.calls.borrow(), started);
 
-        // Switched off, stopped, or already started while this waited.
+        // Switched off, stopped, or already started while this waited: exits cleanly (Ok).
         for later in [
             UnitState {
                 unit_file: "disabled".to_string(),
@@ -1600,7 +1600,7 @@ mod tests {
         ] {
             let host = looped();
             host.script(vec![start_limit(), later.clone()]);
-            assert!(restore_or_start_again(&host.root, &host).is_err());
+            assert_eq!(restore_or_start_again(&host.root, &host), Ok(()));
             assert!(host.calls.borrow().is_empty(), "{later:?}");
         }
         // Nothing wrong, or a build that was put back: no extra start.
@@ -1937,7 +1937,7 @@ mod tests {
             if n == 0 { 20_000 } else { 20_001 }
         })
         .expect("start_again_with_clock");
-        assert!(started);
+        assert_eq!(started, auto_restore::StartAgainOutcome::Started);
         assert_eq!(
             roll_host.read(&format!("{BACKUPS}/STARTS")),
             "20001 1",
@@ -2045,5 +2045,129 @@ mod tests {
             host.inner.calls.borrow().is_empty(),
             "auto_restore must not invoke systemctl when deploy restored the app"
         );
+    }
+
+    #[test]
+    fn test_wave58_start_again_releases_lock_during_wait_and_reacquires_for_start() {
+        // When `auto_restore_locked` cannot replace the build and falls through
+        // to `start_again`, `.restore-lock` MUST be dropped before the 300s
+        // `START_WAIT_POLLS` pause loop so manual/CI `--restore-deploy` is
+        // never blocked for 5 minutes, and MUST be re-acquired around the
+        // post-wait re-check and `systemctl start`.
+        struct LockProbingHost {
+            inner: TestBox,
+            pauses_observed: Cell<u32>,
+            lock_held_at_start: Cell<bool>,
+        }
+        impl Host for LockProbingHost {
+            fn show(&self) -> Result<UnitState> {
+                self.inner.show()
+            }
+            fn exe(&self, pid: u32) -> Option<(u64, u64)> {
+                self.inner.exe(pid)
+            }
+            fn uptime_secs(&self) -> Option<u64> {
+                self.inner.uptime_secs()
+            }
+            fn systemctl(&self, args: &[&str]) -> Result<()> {
+                // During `systemctl`, `.restore-lock` MUST be held again.
+                assert!(
+                    try_one_at_a_time(&self.inner.root).is_err(),
+                    "expected .restore-lock to be re-acquired before systemctl {args:?}"
+                );
+                self.lock_held_at_start.set(true);
+                self.inner.systemctl(args)
+            }
+            fn database_up(&self) -> bool {
+                self.inner.database_up()
+            }
+            fn start_database(&self) {
+                self.inner.start_database();
+            }
+            fn pause(&self) {
+                // During every poll of the 300s wait, `.restore-lock` MUST be free.
+                let lock = try_one_at_a_time(&self.inner.root).expect(
+                    "manual/CI --restore-deploy must not be blocked during START_WAIT_POLLS",
+                );
+                assert!(lock.is_some(), "expected real flock on .restore-lock");
+                drop(lock);
+                self.pauses_observed.set(self.pauses_observed.get() + 1);
+            }
+        }
+
+        let inner = TestBox::crash_looped(3_600);
+        // Remove LAST_GOOD so auto_restore_locked fails and falls through to start_again.
+        fs::remove_file(inner.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        let host = LockProbingHost {
+            inner,
+            pauses_observed: Cell::new(0),
+            lock_held_at_start: Cell::new(false),
+        };
+        restore_or_start_again(&host.inner.root, &host)
+            .expect("restore_or_start_again should start the app after unlocked wait");
+        assert_eq!(host.pauses_observed.get(), 60);
+        assert!(host.lock_held_at_start.get());
+        assert_eq!(
+            *host.inner.calls.borrow(),
+            ["reset-failed tickvault", "start --no-block tickvault"]
+        );
+        // Lock is released once `restore_or_start_again` returns.
+        assert!(try_one_at_a_time(&host.inner.root).is_ok());
+    }
+
+    #[test]
+    fn test_wave58_start_again_self_recovery_and_new_deploy_during_wait_return_ok() {
+        // 1. Unit self-recovers (`active/running`) during the 300s wait -> Ok(()), no systemctl.
+        let recovered = TestBox::crash_looped(3_600);
+        fs::remove_file(recovered.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        recovered.script(vec![start_limit(), state("active", "running", 120)]);
+        assert_eq!(restore_or_start_again(&recovered.root, &recovered), Ok(()));
+        assert!(recovered.calls.borrow().is_empty());
+
+        // 2. A fresh deploy starts (touches PREVIOUS so age < INSTALL_SECS) during the wait -> Ok(()), no systemctl.
+        struct NewDeployDuringWait {
+            inner: TestBox,
+            touched: Cell<bool>,
+        }
+        impl Host for NewDeployDuringWait {
+            fn show(&self) -> Result<UnitState> {
+                self.inner.show()
+            }
+            fn exe(&self, pid: u32) -> Option<(u64, u64)> {
+                self.inner.exe(pid)
+            }
+            fn uptime_secs(&self) -> Option<u64> {
+                self.inner.uptime_secs()
+            }
+            fn systemctl(&self, args: &[&str]) -> Result<()> {
+                self.inner.systemctl(args)
+            }
+            fn database_up(&self) -> bool {
+                self.inner.database_up()
+            }
+            fn start_database(&self) {
+                self.inner.start_database();
+            }
+            fn pause(&self) {
+                if !self.touched.get() {
+                    self.touched.set(true);
+                    let prev = self.inner.root.join(BACKUPS).join(PREVIOUS);
+                    fs::write(&prev, b"fresh-deploy").unwrap();
+                }
+            }
+        }
+        let inner = TestBox::crash_looped(3_600);
+        fs::remove_file(inner.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        let host = NewDeployDuringWait {
+            inner,
+            touched: Cell::new(false),
+        };
+        assert_eq!(
+            restore_or_start_again(&host.inner.root, &host),
+            Ok(()),
+            "new deploy started during wait must return Ok(())"
+        );
+        assert!(host.touched.get());
+        assert!(host.inner.calls.borrow().is_empty());
     }
 }

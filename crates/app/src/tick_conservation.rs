@@ -159,6 +159,12 @@ pub const TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST: u32 = 23 * 3_600;
 /// (`23:39`) and winter (`00:04 D+1`) post-MCX checks get bounded rechecks.
 pub const TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST: u32 = 24 * 3_600 + 30 * 60;
 
+/// NSE-only IST recheck cutoff (`16:25` IST = `59_100` s), 5 minutes before
+/// the `16:30` IST scheduled daily stop under Quote 73 (matching the 5-minute
+/// headroom of [`TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST`]).
+pub const TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST: u32 =
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST - 5 * 60;
+
 /// Timeout on one count query.
 pub const TICK_COUNT_QUERY_TIMEOUT_SECS: u64 = 30;
 
@@ -186,6 +192,52 @@ const _: () = assert!(
     TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST
         < tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
 );
+const _: () = assert!(
+    TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST
+        < tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST
+);
+
+/// Effective session-extended IST recheck cutoff for `day`:
+/// - When MCX is enabled: [`TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST`]
+///   (`00:30 D+1` = `88_200` s, 5 min before the `00:35 D+1` EC2 stop).
+/// - When MCX is paused (Quote 73): [`TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST`]
+///   (`16:25` IST = `59_100` s, 5 min before the `16:30` IST EC2 stop),
+///   extended for a Muhurat evening session whose own check starts past
+///   `16:25` IST (bounded at `23:00` IST). Pure, O(1).
+fn recheck_cutoff_secs_for_day_with(
+    calendar: &TradingCalendar,
+    day: NaiveDate,
+    mcx_enabled: bool,
+) -> u32 {
+    if mcx_enabled {
+        return TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST;
+    }
+    let special_end = calendar
+        .own_session_secs(day)
+        .or_else(|| calendar.muhurat_session_secs(day))
+        .map(|(_, end)| {
+            end.saturating_add(TICK_CONSERVATION_POST_MCX_LAG_SECS)
+                .saturating_add(35 * 60)
+                .min(TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST)
+        })
+        .unwrap_or(0);
+    TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST.max(special_end)
+}
+
+/// `true` when another recheck sleeping `spacing_secs` from
+/// `(now_date, now_secs_of_day_ist)` still lands inside `day`'s recheck window
+/// before `cutoff_secs`. Pure, O(1).
+fn recheck_still_in_window(
+    day: NaiveDate,
+    now_date: NaiveDate,
+    now_secs_of_day_ist: u32,
+    spacing_secs: u32,
+    cutoff_secs: u32,
+) -> bool {
+    let (session_day, session_secs) =
+        conservation_session_day_and_secs(now_date, now_secs_of_day_ist);
+    session_day == day && session_secs.saturating_add(spacing_secs) < cutoff_secs
+}
 
 /// Today's check, its later looks included, is still running in this process.
 static COUNT_PENDING: AtomicBool = AtomicBool::new(false);
@@ -805,6 +857,7 @@ async fn run_daily_checks(
             .await;
             recheck_until_answered(
                 questdb,
+                calendar,
                 day,
                 day_nanos,
                 process_start_ist_nanos,
@@ -1049,25 +1102,51 @@ async fn run_one_check(
 /// [`TICK_CONSERVATION_RECHECK_SPACING_SECS`] on the daily task.
 async fn recheck_until_answered(
     questdb: &QuestDbConfig,
+    calendar: &TradingCalendar,
     day: NaiveDate,
     day_ist_nanos: i64,
     process_start_ist_nanos: i64,
     now_utc_nanos: &impl Fn() -> i64,
     mut reason: &'static str,
 ) {
+    let cutoff_secs = recheck_cutoff_secs_for_day_with(
+        calendar,
+        day,
+        tickvault_common::market_hours::mcx_subscription_enabled(),
+    );
+    let spacing_u32 = u32::try_from(TICK_CONSERVATION_RECHECK_SPACING_SECS).unwrap_or(u32::MAX);
     while waits_for_database(reason) {
+        let before_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
+        let fits_before_cutoff = ist_date_of(before_ist).is_some_and(|now_date| {
+            recheck_still_in_window(
+                day,
+                now_date,
+                secs_of_day(before_ist),
+                spacing_u32,
+                cutoff_secs,
+            )
+        });
+        if !fits_before_cutoff {
+            warn!(
+                %day,
+                reason,
+                cutoff_secs,
+                "tick conservation: the database could not be counted before the daily cutoff; \
+                 the day stays unverified"
+            );
+            return;
+        }
         tokio::time::sleep(Duration::from_secs(TICK_CONSERVATION_RECHECK_SPACING_SECS)).await;
         let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
         let still_in_window = ist_date_of(now_ist).is_some_and(|now_date| {
-            let (session_day, session_secs) =
-                conservation_session_day_and_secs(now_date, secs_of_day(now_ist));
-            session_day == day && session_secs < TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST
+            recheck_still_in_window(day, now_date, secs_of_day(now_ist), 0, cutoff_secs)
         });
         if !still_in_window {
             warn!(
                 %day,
                 reason,
-                "tick conservation: the database could not be counted through post-MCX cutoff; \
+                cutoff_secs,
+                "tick conservation: the database could not be counted through the daily cutoff; \
                  the day stays unverified"
             );
             return;
@@ -1740,6 +1819,87 @@ mod tests {
         assert!(recheck_settled_with(true, 2 * 3_600), "after midnight");
         assert!(recheck_settled_with(false, 16 * 3_600));
         assert!(recheck_settled_with(false, 4 * 60));
+    }
+
+    #[test]
+    fn test_wave58_recheck_cutoff_and_window_scale_with_mcx_flag() {
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        let cfg = TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Muhurat".to_owned(),
+                session_start_ist: "18:15".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar builds");
+        let weekday = NaiveDate::from_ymd_opt(2026, 12, 30).expect("weekday");
+        let muhurat = NaiveDate::from_ymd_opt(2026, 11, 8).expect("muhurat sunday");
+
+        assert_eq!(
+            TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST,
+            16 * 3_600 + 25 * 60
+        );
+
+        // Regular weekday with MCX paused (Quote 73 -> 16:30 IST EC2 stop):
+        let nse_cutoff = recheck_cutoff_secs_for_day_with(&cal, weekday, false);
+        assert_eq!(nse_cutoff, TICK_CONSERVATION_RECHECK_UNTIL_NSE_SECS_IST);
+        let spacing = u32::try_from(TICK_CONSERVATION_RECHECK_SPACING_SECS).expect("spacing");
+        // At 16:14 IST, next 10m recheck lands at 16:24 < 16:25 -> allowed.
+        assert!(recheck_still_in_window(
+            weekday,
+            weekday,
+            16 * 3_600 + 14 * 60,
+            spacing,
+            nse_cutoff
+        ));
+        // At 16:18 IST, next 10m recheck would land at 16:28 >= 16:25 -> stops & warns BEFORE 16:30 EC2 stop!
+        assert!(!recheck_still_in_window(
+            weekday,
+            weekday,
+            16 * 3_600 + 18 * 60,
+            spacing,
+            nse_cutoff
+        ));
+
+        // Muhurat evening under Quote 73 (18:15..19:15 -> check at 19:20) keeps bounded rechecks.
+        let muhurat_cutoff = recheck_cutoff_secs_for_day_with(&cal, muhurat, false);
+        assert_eq!(muhurat_cutoff, 19 * 3_600 + 55 * 60);
+        assert!(recheck_still_in_window(
+            muhurat,
+            muhurat,
+            19 * 3_600 + 24 * 60,
+            spacing,
+            muhurat_cutoff
+        ));
+
+        // MCX enabled -> 00:30 D+1 cutoff (88_200 s), covering cross-midnight winter checks.
+        let mcx_cutoff = recheck_cutoff_secs_for_day_with(&cal, weekday, true);
+        assert_eq!(mcx_cutoff, TICK_CONSERVATION_RECHECK_UNTIL_SESSION_SECS_IST);
+        let next_day = weekday.succ_opt().expect("next");
+        assert!(recheck_still_in_window(
+            weekday,
+            next_day,
+            15 * 60,
+            spacing,
+            mcx_cutoff
+        ));
+        assert!(!recheck_still_in_window(
+            weekday,
+            next_day,
+            21 * 60,
+            spacing,
+            mcx_cutoff
+        ));
     }
 
     #[test]

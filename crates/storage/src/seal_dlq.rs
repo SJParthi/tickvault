@@ -480,6 +480,19 @@ impl SealDlqWriter {
         unsynced.days.iter().any(Option::is_some) || unsynced.dir || unsynced.parent
     }
 
+    /// Non-blocking check for whether [`Self::sync_written`] has any pending
+    /// day-file or directory sync (or whether the lock is contended). Returns
+    /// `true` conservatively on contention so the seal writer loop never skips
+    /// `block_in_place` when a sync could block. O(1).
+    pub(crate) fn has_pending_sync(&self) -> bool {
+        match self.unsynced.try_lock() {
+            Ok(pending) => {
+                pending.days.iter().any(Option::is_some) || pending.dir || pending.parent
+            }
+            Err(_) => true,
+        }
+    }
+
     /// Syncs every DLQ day file written since the last call, and the DLQ
     /// directory entry when a day file (or the directory) was created.
     ///
@@ -2205,6 +2218,25 @@ mod tests {
         let blob_res = bounded.read_all(now).expect("bounded read_all succeeds");
         assert!(blob_res.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_pending_sync_conservative_on_lock_contention() {
+        let dir = temp_dlq_dir("pending-sync-lock");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        assert!(
+            !writer.has_pending_sync(),
+            "clean uncontended DLQ writer has no pending sync"
+        );
+        {
+            let _guard = writer.unsynced.lock().expect("lock unsynced");
+            assert!(
+                writer.has_pending_sync(),
+                "contended unsynced mutex must conservatively report pending sync"
+            );
+        }
+        assert!(!writer.has_pending_sync());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

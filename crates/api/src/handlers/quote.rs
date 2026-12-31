@@ -157,7 +157,7 @@ pub async fn get_quote(
     );
 
     if let Some(body) = state.quote_cache().get(cache_key) {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "quote").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Quote);
         if body == QUOTE_MISS_CACHED_BODY {
             return not_found();
         }
@@ -177,7 +177,7 @@ pub async fn get_quote(
     .ok();
     if let Some(body) = state.quote_cache().get(cache_key) {
         drop(flight);
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "quote").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Quote);
         if body == QUOTE_MISS_CACHED_BODY {
             return not_found();
         }

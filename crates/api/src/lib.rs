@@ -46,6 +46,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 #![allow(clippy::doc_overindented_list_items)]
 
+pub(crate) mod api_metrics;
 pub mod feed_state;
 pub mod feed_state_persist;
 pub mod handlers;
@@ -171,7 +172,7 @@ pub fn build_router_with_auth(
     // crates/app/tests/auth_failed_alarm_wiring_guard.rs), so the series is
     // DENSE from API-server start (a 0-delta /metrics event per 60s scrape)
     // and the alarm sees every 401, including the first.
-    metrics::counter!("tv_api_auth_failed_total").increment(0);
+    api_metrics::counter!("tv_api_auth_failed_total").increment(0);
     public_guard::register_rate_limit_counters();
 
     let cors = build_cors_layer(allowed_origins);

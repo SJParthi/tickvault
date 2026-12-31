@@ -591,9 +591,8 @@ fn plan_read(
 /// Security ids of the union of both lists, ascending (all `NSE_EQ`). O(n log n).
 fn union_ids(fno: Option<&FnoUnderlyings>, membership: Option<&Memberships>) -> Vec<u64> {
     let mut ids: Vec<u64> = fno
-        .map(|f| f.sorted_ids())
-        .unwrap_or_default()
         .into_iter()
+        .flat_map(|f| f.sorted_ids().iter().copied())
         .chain(
             membership
                 .into_iter()
@@ -763,7 +762,7 @@ async fn build_universe(inputs: FnoStocksInputs<'_>) -> MoversUniverse {
                 .map(|f| f.sorted_ids());
             let auction = plan
                 .auction_window
-                .zip(eligible.as_deref())
+                .zip(eligible)
                 .map(|((lower, upper), ids)| (ids, lower, upper));
             let sql =
                 fno_stocks::build_equity_stocks_sql(&ids, start, window_end, bound + 1, auction);
@@ -1250,7 +1249,7 @@ mod oracle {
             fno_stocks::window_start(now_ist),
             now_ist + chrono::Duration::seconds(fno_stocks::FNO_STOCKS_FUTURE_SKEW_SECS),
         ));
-        let rows = match query(&list.sorted_ids()) {
+        let rows = match query(list.sorted_ids()) {
             Ok(rows) => rows,
             Err(QueryFailure::Unreachable) => {
                 return FnoStocksResponse::empty(
@@ -1380,7 +1379,7 @@ mod oracle {
         if names.is_empty() {
             return finish_empty(if open { "no_data" } else { "closed" });
         }
-        let list = FnoUnderlyings { names };
+        let list = FnoUnderlyings::from_names(names);
         let prices = compute_for_list(now_ist, market_open, read_at_ist, &list, fno, query);
         finish(prices, filter, membership, fno)
     }
@@ -1575,13 +1574,13 @@ mod tests {
 
     #[test]
     fn auction_sql_and_reader_keep_only_real_dated_fno_prices_inside_each_window() {
-        let fno = FnoUnderlyings {
-            names: [
+        let fno = FnoUnderlyings::from_names(
+            [
                 ((2, EXCHANGE_SEGMENT_NSE_EQ), "STOCK002".into()),
                 ((4, EXCHANGE_SEGMENT_NSE_EQ), "STOCK004".into()),
             ]
             .into(),
-        };
+        );
         for (date, now, live, cutoff, old_fno_stamp, non_fno_stamp, outside, expected_window) in [
             (
                 "2026-11-25",
@@ -1634,7 +1633,7 @@ mod tests {
                 start,
                 end,
                 1001,
-                Some((&fno.sorted_ids(), lower, upper)),
+                Some((fno.sorted_ids(), lower, upper)),
             );
             assert!(
                 sql.contains("OR security_id IN (2,4)") && sql.contains("security_id IN (1,2,3,4)"),
@@ -2033,9 +2032,9 @@ mod tests {
             m.mtf.as_ref().unwrap().leverage_by_security_id.len(),
             10_102
         );
-        let fno = FnoUnderlyings {
-            names: [((2_000, EXCHANGE_SEGMENT_NSE_EQ), "FNO-ONLY".into())].into(),
-        };
+        let fno = FnoUnderlyings::from_names(
+            [((2_000, EXCHANGE_SEGMENT_NSE_EQ), "FNO-ONLY".into())].into(),
+        );
         let prices = union_ids(Some(&fno), Some(&m))
             .into_iter()
             .map(|security_id| TickRow {
@@ -3628,12 +3627,12 @@ mod select_equivalence {
         }
     }
     fn fno_list(mask: u32, kind: u8) -> FnoUnderlyings {
-        FnoUnderlyings {
-            names: (1..=24u64)
+        FnoUnderlyings::from_names(
+            (1..=24u64)
                 .filter(|id| mask & (1 << id) != 0)
                 .map(|id| ((id, EXCHANGE_SEGMENT_NSE_EQ), name_for(id, kind)))
                 .collect(),
-        }
+        )
     }
     fn memberships(
         mask: u32,

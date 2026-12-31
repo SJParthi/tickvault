@@ -690,7 +690,7 @@ pub async fn require_bearer_auth(
                 // Feeds tv-<env>-api-auth-failed via metrics log group delta
                 // extraction (auth-failed-alarm.tf). Lockstep ratchet:
                 // crates/app/tests/auth_failed_alarm_wiring_guard.rs.
-                metrics::counter!("tv_api_auth_failed_total").increment(1);
+                crate::api_metrics::counter!("tv_api_auth_failed_total").increment(1);
                 // W2#7 (2026-07-10): a WELL-FORMED but mismatched bearer may be
                 // the operator's freshly rotated token arriving before the
                 // periodic SSM re-read — hint the reload loop, hard-floored at
@@ -724,7 +724,7 @@ pub async fn require_bearer_auth(
         }
         Some(_) => {
             // 401-burst counter — see the invalid-token arm comment.
-            metrics::counter!("tv_api_auth_failed_total").increment(1);
+            crate::api_metrics::counter!("tv_api_auth_failed_total").increment(1);
             if let Some(suppressed) = config
                 .auth_fail_log_throttles
                 .malformed_header
@@ -742,7 +742,7 @@ pub async fn require_bearer_auth(
         }
         None => {
             // 401-burst counter — see the invalid-token arm comment.
-            metrics::counter!("tv_api_auth_failed_total").increment(1);
+            crate::api_metrics::counter!("tv_api_auth_failed_total").increment(1);
             if let Some(suppressed) = config
                 .auth_fail_log_throttles
                 .missing_header
@@ -761,109 +761,85 @@ pub async fn require_bearer_auth(
     }
 }
 
-/// Cap logged URI paths at 128 UTF-8 bytes (allocation-free when within cap)
-/// so unauthenticated long-path floods cannot amplify CloudWatch log ingestion
-/// or saturate the non-blocking app_log buffer.
-fn truncate_log_path(raw_path: &str) -> std::borrow::Cow<'_, str> {
-    if raw_path.len() <= 128 {
-        std::borrow::Cow::Borrowed(raw_path)
+/// Maximum raw UTF-8 byte length preserved in logged URI paths.
+const MAX_LOG_PATH_BYTES: usize = 128;
+/// Ellipsis appended when a logged URI path exceeds [`MAX_LOG_PATH_BYTES`].
+const LOG_PATH_ELLIPSIS: &[u8; 3] = b"...";
+/// Maximum stack buffer size for [`TruncatedLogPath`] (`128 + 3 = 131` bytes).
+const MAX_TRUNCATED_LOG_PATH_BYTES: usize = MAX_LOG_PATH_BYTES + LOG_PATH_ELLIPSIS.len();
+
+/// Stack-allocated UTF-8 URI path capped at 128 bytes plus optional `"..."`.
+/// Eliminates per-request heap `String` allocation across `next.run(request).await`
+/// in [`request_tracing`] (including debug-only `401`/`404`/`429`/`503` responses)
+/// and on auth-failure warnings in [`require_bearer_auth`].
+#[derive(Clone, Copy)]
+struct TruncatedLogPath {
+    buf: [u8; MAX_TRUNCATED_LOG_PATH_BYTES],
+    len: u8,
+}
+
+impl TruncatedLogPath {
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("")
+    }
+}
+
+impl std::ops::Deref for TruncatedLogPath {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for TruncatedLogPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for TruncatedLogPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq<&str> for TruncatedLogPath {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// Cap logged URI paths at 128 UTF-8 bytes in a fixed stack buffer (zero heap
+/// allocations on EVERY HTTP request) so unauthenticated long-path floods
+/// cannot amplify CloudWatch log ingestion, allocate heap per probe, or
+/// saturate the non-blocking app_log buffer.
+fn truncate_log_path(raw_path: &str) -> TruncatedLogPath {
+    let mut buf = [0u8; MAX_TRUNCATED_LOG_PATH_BYTES];
+    let bytes = raw_path.as_bytes();
+    let len = if bytes.len() <= MAX_LOG_PATH_BYTES {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
     } else {
-        let mut end = 128;
+        let mut end = MAX_LOG_PATH_BYTES;
         while !raw_path.is_char_boundary(end) {
             end -= 1;
         }
-        std::borrow::Cow::Owned(format!("{}...", &raw_path[..end]))
+        buf[..end].copy_from_slice(&bytes[..end]);
+        buf[end..end + LOG_PATH_ELLIPSIS.len()].copy_from_slice(LOG_PATH_ELLIPSIS);
+        end + LOG_PATH_ELLIPSIS.len()
+    };
+    TruncatedLogPath {
+        buf,
+        len: len as u8,
     }
 }
 
 // ---------------------------------------------------------------------------
 // Request Tracing Middleware (L5)
 // ---------------------------------------------------------------------------
-
-/// Maps an HTTP method to a STATIC label. Total function — an
-/// attacker-controlled method can only ever produce one of ten fixed
-/// `&'static str` values.
-///
-/// # Why this exists: unbounded, remotely-driven metric cardinality
-///
-/// This label was `method.to_string()`. `http::Method` accepts ANY RFC-7230
-/// token as an extension method, so `curl -X ANYTHINGATALL` minted a brand-new
-/// label set — and `metrics_exporter_prometheus` is configured with no
-/// `idle_timeout` (`observability.rs`), so its registry NEVER evicts. Each
-/// distinct method permanently allocated a histogram plus its full bucket
-/// vector, at request rate.
-///
-/// Three things made it reachable rather than theoretical:
-/// `request_tracing` is the OUTERMOST `.layer()` in `build_router_with_auth`,
-/// so it records BEFORE `require_bearer_auth` rejects — unauthenticated;
-/// it sits OUTSIDE `public_rate_limit`, which is a `route_layer` scoped to
-/// two routes — unthrottled; and the API is publicly funnelled on 3001.
-///
-/// The failure shape is worse than memory: every new series enlarges the
-/// `/metrics` scrape body, and a scrape that times out takes EVERY live-lane
-/// alarm blind while the feed still looks healthy. Cardinality abuse of the
-/// observability layer to blind the observability layer.
-///
-/// NORMALISATION, not eviction, and not a cap. An `idle_timeout` would
-/// silently drop legitimate low-traffic series — hiding real data to bound
-/// fake data. A cap would start refusing real methods once poisoned. Folding
-/// to a fixed set means the attack produces exactly one extra series
-/// (`other`) forever. This mirrors `public_guard::endpoint_label`, which
-/// already got this right for paths.
-fn method_label(method: &axum::http::Method) -> &'static str {
-    match *method {
-        axum::http::Method::GET => "GET",
-        axum::http::Method::POST => "POST",
-        axum::http::Method::PUT => "PUT",
-        axum::http::Method::DELETE => "DELETE",
-        axum::http::Method::HEAD => "HEAD",
-        axum::http::Method::OPTIONS => "OPTIONS",
-        axum::http::Method::PATCH => "PATCH",
-        axum::http::Method::TRACE => "TRACE",
-        axum::http::Method::CONNECT => "CONNECT",
-        _ => "other",
-    }
-}
-
-/// Maps a status code to a STATIC label.
-///
-/// Status is inherently bounded (a `u16`), so unlike the method it was never a
-/// cardinality risk — but `status.to_string()` still allocated a `String` on
-/// EVERY request, on a path whose own doc claimed it did not allocate.
-///
-/// The codes this API actually returns are enumerated exactly; anything else
-/// folds to its class. That is a deliberate, stated trade: an unusual code
-/// keeps its class rather than its exact value, which is strictly more useful
-/// than the allocation it replaces and cannot surprise a dashboard reading the
-/// enumerated set.
-fn status_label(status: u16) -> &'static str {
-    match status {
-        200 => "200",
-        201 => "201",
-        202 => "202",
-        204 => "204",
-        304 => "304",
-        400 => "400",
-        401 => "401",
-        403 => "403",
-        404 => "404",
-        405 => "405",
-        408 => "408",
-        409 => "409",
-        413 => "413",
-        429 => "429",
-        500 => "500",
-        502 => "502",
-        503 => "503",
-        504 => "504",
-        100..=199 => "1xx",
-        203 | 205..=299 => "2xx",
-        300..=303 | 305..=399 => "3xx",
-        402 | 404..=428 | 430..=499 => "4xx",
-        501 | 505..=599 => "5xx",
-        _ => "other",
-    }
-}
 
 /// True for rejection/probe/shed statuses whose per-request completion logs are
 /// downgraded to `debug` so scanner/401/429/503 storms cannot flood info logs.
@@ -884,18 +860,19 @@ fn round_duration_ms(duration_ms: f64) -> f64 {
 /// for Prometheus/Grafana dashboards.
 ///
 /// # Performance
-/// O(1) per request — one `Instant::now()` + one histogram observe.
+/// O(1) per request — one `Instant::now()`, one zero-alloc stack path capture
+/// ([`TruncatedLogPath`]), and one pre-resolved `OnceLock` histogram observe
+/// (zero global registry hash lookups in production).
 ///
-/// Both histogram labels are `&'static str` (see [`method_label`] and
-/// [`status_label`]), so the label set is bounded by construction and the
-/// emit allocates nothing. The `path` below IS still allocated, but it goes
-/// only to the structured log, never to a metric label — logs are
-/// rotated and size-bounded; a metric registry is not.
+/// Both histogram labels are `&'static str` indexed via
+/// [`crate::api_metrics::method_index`] and [`crate::api_metrics::status_index`],
+/// so the label set is bounded by construction and emits allocate nothing.
 // WIRING-EXEMPT: axum middleware — passed as a VALUE to `from_fn(request_tracing)` at crates/api/src/lib.rs:314, never called with parens, so the guard's call-site pattern cannot see it. Verified wired, not dormant.
 pub async fn request_tracing(request: Request, next: Next) -> Response {
     let start = std::time::Instant::now();
-    let method = method_label(request.method());
-    let path = truncate_log_path(request.uri().path()).into_owned();
+    let method_idx = crate::api_metrics::method_index(request.method());
+    let method = crate::api_metrics::METHOD_LABELS[method_idx];
+    let path = truncate_log_path(request.uri().path());
 
     let mut response = next.run(request).await;
     if !response
@@ -928,13 +905,10 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     let status = response.status().as_u16();
+    let status_idx = crate::api_metrics::status_index(status);
 
     // Emit histogram for Grafana dashboards (P99 latency, throughput, etc.)
-    metrics::histogram!("tv_api_request_duration_ms",
-        "method" => method,
-        "status" => status_label(status),
-    )
-    .record(duration_ms);
+    crate::api_metrics::record_request_duration_ms(method_idx, status_idx, duration_ms);
 
     let duration_ms_rounded = round_duration_ms(duration_ms);
     // Structured log for audit trail — includes all 5W fields.
@@ -962,6 +936,16 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+fn method_label(method: &axum::http::Method) -> &'static str {
+    crate::api_metrics::METHOD_LABELS[crate::api_metrics::method_index(method)]
+}
+
+#[cfg(test)]
+fn status_label(status: u16) -> &'static str {
+    crate::api_metrics::STATUS_LABELS[crate::api_metrics::status_index(status)]
+}
 
 #[cfg(test)]
 mod tests {
@@ -2831,8 +2815,14 @@ mod metric_label_cardinality_tests {
         assert!((super::round_duration_ms(12.3456) - 12.35).abs() < 1e-9);
         assert!((super::round_duration_ms(0.004) - 0.0).abs() < 1e-9);
 
-        // Cover `truncate_log_path` <= 128B fast path, > 128B ASCII, and multi-byte UTF-8 boundary.
-        assert_eq!(super::truncate_log_path("/health"), "/health");
+        // Cover `truncate_log_path` <= 128B fast path, > 128B ASCII, multi-byte UTF-8 boundary,
+        // and stack-allocated `TruncatedLogPath` traits (`Copy`, `Display`, `Debug`, `Deref`).
+        let short = super::truncate_log_path("/health");
+        let short_copy = short;
+        assert_eq!(short, "/health");
+        assert_eq!(format!("{short_copy}"), "/health");
+        assert_eq!(format!("{short_copy:?}"), "\"/health\"");
+        assert!(std::mem::size_of_val(&short) <= 136);
         let long_ascii = format!("/{}", "a".repeat(160));
         let trunc_ascii = super::truncate_log_path(&long_ascii);
         assert!(trunc_ascii.ends_with("...") && trunc_ascii.len() == 131);

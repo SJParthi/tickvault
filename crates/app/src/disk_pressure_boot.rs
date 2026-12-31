@@ -59,6 +59,24 @@ use tickvault_storage::disk_pressure::{
 const PROJECTION_STOP_CEILING_SECS_IST: u32 = crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST as u32;
 const _: () = assert!(crate::drain_hold::DRAIN_HOLD_CEILING_SECS_IST <= u32::MAX as u64);
 
+/// Scheduled daily EC2 stop deadline (IST seconds since trading-day midnight)
+/// for the disk-fill projection horizon: `00:35 D+1` IST (`88_500` s) when MCX
+/// is enabled, or `16:30` IST (`59_400` s) when MCX is paused (Quote 73).
+/// Pure, O(1).
+#[inline]
+const fn projection_daily_stop_secs_ist_for(mcx_enabled: bool) -> u32 {
+    if mcx_enabled {
+        tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+    } else {
+        tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST
+    }
+}
+
+#[inline]
+fn projection_daily_stop_secs_ist() -> u32 {
+    projection_daily_stop_secs_ist_for(tickvault_common::market_hours::mcx_subscription_enabled())
+}
+
 /// Minutes before a Muhurat session's published start that its pressure
 /// gate opens: the same quarter hour the regular 08:45 gate leaves before
 /// the 09:00 capture window (PR DP review L1).
@@ -507,18 +525,19 @@ async fn run_disk_pressure_loop(
         }
         let used = probe.used_pct.unwrap_or(0);
         let session_day = pressure_session_day(&calendar, now_unix);
-        // PR AA step 4 (Quote 51; Quote 71 stop 00:35 D+1 IST = 88_500 s): the
-        // disk-health watcher's projection. A fresh figure shorter than the
-        // hours left until the box stops (00:35 D+1 IST on a session day, else
-        // the drain hold's 07:30 cap) plus one hour reads "short". Stale,
-        // unknown or not filling is never short.
+        // PR AA step 4 (Quote 51; Quote 71 stop 00:35 D+1 IST = 88_500 s;
+        // Quote 73 NSE-only stop 16:30 IST = 59_400 s): the disk-health
+        // watcher's projection. A fresh figure shorter than the hours left
+        // until the box stops (MCX-flag-aware on a session day, else the drain
+        // hold's 07:30 cap) plus one hour reads "short". Stale, unknown or not
+        // filling is never short.
         let projection_short = cfg.pressure_projected_fill_enabled
             && projected_short(
                 published_hours_left(now_unix),
                 hours_to_stop(
                     now_unix,
                     session_day.today_gate,
-                    tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+                    projection_daily_stop_secs_ist(),
                     PROJECTION_STOP_CEILING_SECS_IST,
                 ),
             );
@@ -3857,5 +3876,57 @@ mod probe_health_wiring_tests {
         ));
         #[cfg(unix)]
         let _ = rustix::fs::rmdir(&tmp);
+    }
+
+    #[test]
+    fn test_wave58_projection_daily_stop_scales_with_mcx_flag() {
+        use crate::disk_pressure_boot::projection_daily_stop_secs_ist_for;
+        use tickvault_common::constants::{
+            IST_UTC_OFFSET_SECONDS, SCHEDULED_DAILY_STOP_NSE_SECS_IST,
+            SCHEDULED_DAILY_STOP_SESSION_SECS_IST,
+        };
+        use tickvault_storage::disk_pressure::{hours_to_stop, projected_short};
+
+        assert_eq!(
+            projection_daily_stop_secs_ist_for(false),
+            SCHEDULED_DAILY_STOP_NSE_SECS_IST
+        );
+        assert_eq!(
+            projection_daily_stop_secs_ist_for(true),
+            SCHEDULED_DAILY_STOP_SESSION_SECS_IST
+        );
+
+        // At 12:00 IST on a regular NSE session day (today_gate ends at 15:45 IST):
+        // - Under Quote 73 (MCX off -> 16:30 IST stop), only 4.5h remain, so a
+        //   6.0h fill projection is NOT short (avoids +8h 5m false InSessionProjected trigger).
+        // - Under MCX on (00:35 D+1 stop), 12.58h remain, so 6.0h IS short.
+        let midday_ist = chrono::NaiveDate::from_ymd_opt(2026, 12, 30)
+            .expect("date")
+            .and_hms_opt(12, 0, 0)
+            .expect("time")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS);
+        let nse_gate = Some((8 * 3_600 + 45 * 60, 15 * 3_600 + 45 * 60));
+
+        let nse_hours = hours_to_stop(
+            midday_ist,
+            nse_gate,
+            projection_daily_stop_secs_ist_for(false),
+            PROJECTION_STOP_CEILING_SECS_IST,
+        );
+        let mcx_hours = hours_to_stop(
+            midday_ist,
+            nse_gate,
+            projection_daily_stop_secs_ist_for(true),
+            PROJECTION_STOP_CEILING_SECS_IST,
+        );
+        assert!((nse_hours - 4.5).abs() < 1e-6, "nse_hours={nse_hours}");
+        assert!(
+            (mcx_hours - (12.0 + 35.0 / 60.0)).abs() < 1e-6,
+            "mcx_hours={mcx_hours}"
+        );
+        assert!(!projected_short(Some(6.0), nse_hours));
+        assert!(projected_short(Some(6.0), mcx_hours));
     }
 }

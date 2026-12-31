@@ -173,6 +173,8 @@ impl TickConservationLedger {
     /// (spilled, failed rescue, or handed to the WAL replay). O(1).
     pub fn note_rows_not_landed(&self, rows: u64) {
         self.not_landed.fetch_add(rows, Ordering::Relaxed);
+        #[cfg(test)]
+        TEST_THREAD_NOT_LANDED.with(|c| c.set(c.get().saturating_add(rows)));
     }
 
     /// Rows counted by [`TickConservationLedger::note_rows_not_landed`] over
@@ -181,6 +183,22 @@ impl TickConservationLedger {
     pub fn rows_not_landed(&self) -> u64 {
         self.not_landed.load(Ordering::Relaxed)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_THREAD_NOT_LANDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` and returns its result together with the exact count passed to
+/// [`TickConservationLedger::note_rows_not_landed`] on the current thread
+/// during `f` (isolated from concurrent test threads).
+#[cfg(test)]
+pub(crate) fn with_thread_not_landed_count<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    let before = TEST_THREAD_NOT_LANDED.with(std::cell::Cell::get);
+    let out = f();
+    let after = TEST_THREAD_NOT_LANDED.with(std::cell::Cell::get);
+    (out, after.saturating_sub(before))
 }
 
 /// The ledger the production Dhan tick writer reports to.
@@ -311,5 +329,19 @@ mod tests {
             l.accepted_rows_on(TickConservationLedger::ist_day_of(i64::MAX)),
             1
         );
+    }
+
+    #[test]
+    fn test_with_thread_not_landed_count_isolates_current_thread() {
+        let l = TickConservationLedger::new();
+        let (out, delta) = with_thread_not_landed_count(|| {
+            l.note_rows_not_landed(3);
+            l.note_rows_not_landed(4);
+            42_u64
+        });
+        assert_eq!(out, 42);
+        assert_eq!(delta, 7);
+        let (_, zero_delta) = with_thread_not_landed_count(|| {});
+        assert_eq!(zero_delta, 0);
     }
 }

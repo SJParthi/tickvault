@@ -245,9 +245,6 @@ impl CopyDecisionLog {
     /// has no decisions, which the reader reports.
     #[must_use]
     pub fn start(dir: PathBuf, commit: &str) -> Self {
-        metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "kept").increment(0);
-        metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "dropped").increment(0);
-        metrics::counter!(COPY_DECISIONS_HOLE_COUNTER).increment(0);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Block>(QUEUE_BLOCKS);
         let (spent_tx, spent_rx) = std::sync::mpsc::sync_channel::<Vec<u64>>(QUEUE_BLOCKS + 1);
         for _ in 0..=QUEUE_BLOCKS {
@@ -256,6 +253,9 @@ impl CopyDecisionLog {
         }
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let mut files = DecisionFiles::new(dir, commit);
+        files.counter_kept.increment(0);
+        files.counter_dropped.increment(0);
+        files.counter_hole.increment(0);
         let progress = Arc::new(DecisionProgress::default());
         let shared = Arc::clone(&progress);
         let spawned = std::thread::Builder::new()
@@ -578,6 +578,12 @@ struct DecisionFiles {
     /// word or inside a written hole).
     taken_words: u64,
     settled_words: u64,
+    /// Pre-resolved counter handles (resolved once per writer instance; zero
+    /// registry lookups per batch while preserving `with_local_recorder`
+    /// isolation in tests).
+    counter_dropped: metrics::Counter,
+    counter_kept: metrics::Counter,
+    counter_hole: metrics::Counter,
 }
 
 impl DecisionFiles {
@@ -597,6 +603,9 @@ impl DecisionFiles {
             failures: 0,
             taken_words: 0,
             settled_words: 0,
+            counter_dropped: metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "dropped"),
+            counter_kept: metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "kept"),
+            counter_hole: metrics::counter!(COPY_DECISIONS_HOLE_COUNTER),
         }
     }
 
@@ -699,7 +708,7 @@ impl DecisionFiles {
             .saturating_add(words.len() as u64)
             .saturating_add(hole.map_or(0, |h| h.words));
         if let Some(h) = hole {
-            metrics::counter!(COPY_DECISIONS_HOLE_COUNTER).increment(h.words);
+            self.counter_hole.increment(h.words);
             widen(&mut self.hole, h.low_seq, h.words);
             widen(&mut self.hole, h.high_seq, 0);
         }
@@ -759,9 +768,8 @@ impl DecisionFiles {
                     self.hole = None;
                 }
                 let dropped = block.iter().filter(|w| **w & DROPPED_BIT != 0).count();
-                metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "dropped")
-                    .increment(dropped as u64);
-                metrics::counter!(COPY_DECISIONS_COUNTER, "copy" => "kept")
+                self.counter_dropped.increment(dropped as u64);
+                self.counter_kept
                     .increment(block.len().saturating_sub(dropped) as u64);
             }
             Err(err) => {
@@ -770,7 +778,7 @@ impl DecisionFiles {
                 for w in block {
                     widen(&mut self.hole, *w & !DROPPED_BIT, 1);
                 }
-                metrics::counter!(COPY_DECISIONS_HOLE_COUNTER).increment(block.len() as u64);
+                self.counter_hole.increment(block.len() as u64);
                 self.note_failure(&err);
             }
         }

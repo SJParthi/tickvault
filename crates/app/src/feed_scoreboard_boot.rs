@@ -435,13 +435,36 @@ const MICROS_PER_SEC: i64 = 1_000_000;
 pub const SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS: u32 =
     tickvault_common::constants::SCHEDULED_DAILY_STOP_SESSION_SECS_IST - 15 * 60; // 87_600
 
-/// `true` when an accepted trigger fires at/after the `00:20 D+1` IST warn
-/// threshold (15 minutes before the `00:35 D+1` scheduled daily stop). Pure.
-#[must_use]
-pub fn scoreboard_trigger_after_auto_stop(effective_trigger_secs_of_day_ist: u32) -> bool {
+/// Latest trigger that still fires BEFORE the prod box's NSE-only `16:30` IST
+/// auto-stop under Quote 73, with 15-minute flush headroom (`16:15` IST =
+/// `58_500` s).
+pub const SCOREBOARD_TRIGGER_AUTO_STOP_WARN_NSE_SECS: u32 =
+    tickvault_common::constants::SCHEDULED_DAILY_STOP_NSE_SECS_IST - 15 * 60; // 58_500
+
+#[inline]
+fn scoreboard_trigger_after_auto_stop_for(
+    effective_trigger_secs_of_day_ist: u32,
+    mcx_enabled: bool,
+) -> bool {
+    let warn_secs = if mcx_enabled {
+        SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS
+    } else {
+        SCOREBOARD_TRIGGER_AUTO_STOP_WARN_NSE_SECS
+    };
     tickvault_common::session_window::session_secs_since_trading_day_midnight(
         effective_trigger_secs_of_day_ist,
-    ) >= SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS
+    ) >= warn_secs
+}
+
+/// `true` when an accepted trigger fires at/after the daily auto-stop warn
+/// threshold (15 minutes before the scheduled daily stop: `00:20 D+1` IST when
+/// MCX is enabled, or `16:15` IST under Quote 73 NSE-only stop). Pure.
+#[must_use]
+pub fn scoreboard_trigger_after_auto_stop(effective_trigger_secs_of_day_ist: u32) -> bool {
+    scoreboard_trigger_after_auto_stop_for(
+        effective_trigger_secs_of_day_ist,
+        tickvault_common::market_hours::mcx_subscription_enabled(),
+    )
 }
 
 fn day_bounds_nanos(target_ist_day: u64) -> (i64, i64) {
@@ -7384,6 +7407,40 @@ mod tests {
         assert!(scoreboard_trigger_after_auto_stop(20 * 60), "00:20:00 D+1");
         assert!(scoreboard_trigger_after_auto_stop(87_600), "87_600 session");
         assert_eq!(SCOREBOARD_TRIGGER_AUTO_STOP_WARN_SECS, 87_600);
+    }
+
+    #[test]
+    fn test_wave58_scoreboard_trigger_auto_stop_threshold_scales_with_mcx_flag() {
+        assert_eq!(SCOREBOARD_TRIGGER_AUTO_STOP_WARN_NSE_SECS, 58_500);
+        // MCX paused (Quote 73, 16:30 IST stop -> 16:15 IST warn threshold):
+        assert!(
+            !scoreboard_trigger_after_auto_stop_for(57_000, false),
+            "15:50 default"
+        );
+        assert!(
+            !scoreboard_trigger_after_auto_stop_for(16 * 3_600 + 14 * 60 + 59, false),
+            "16:14:59"
+        );
+        assert!(
+            scoreboard_trigger_after_auto_stop_for(16 * 3_600 + 15 * 60, false),
+            "16:15:00 warns before 16:30 IST stop"
+        );
+        assert!(
+            scoreboard_trigger_after_auto_stop_for(23 * 3_600 + 55 * 60, false),
+            "23:55 past 16:30 stop"
+        );
+
+        // MCX enabled (00:35 D+1 stop -> 00:20 D+1 warn threshold):
+        assert!(!scoreboard_trigger_after_auto_stop_for(
+            16 * 3_600 + 15 * 60,
+            true
+        ));
+        assert!(!scoreboard_trigger_after_auto_stop_for(
+            23 * 3_600 + 55 * 60,
+            true
+        ));
+        assert!(!scoreboard_trigger_after_auto_stop_for(19 * 60 + 59, true));
+        assert!(scoreboard_trigger_after_auto_stop_for(20 * 60, true));
     }
 
     #[test]

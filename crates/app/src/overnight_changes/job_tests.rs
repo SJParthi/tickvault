@@ -650,6 +650,64 @@ async fn test_fetch_prices_puts_both_answers_together_and_reports_a_dead_databas
     );
 }
 
+#[tokio::test]
+async fn test_wave58_try_prices_skips_cleanly_when_nse_equities_paused() {
+    let d = split_day("quote73_paused");
+    let cfg = OvernightCheckConfig {
+        price_check: true,
+        ..OvernightCheckConfig::default()
+    };
+    let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+        market_open_time: "09:15:00".to_owned(),
+        market_close_time: "15:30:00".to_owned(),
+        order_cutoff_time: "15:29:00".to_owned(),
+        data_collection_start: "09:00:00".to_owned(),
+        data_collection_end: "16:00:00".to_owned(),
+        timezone: "Asia/Kolkata".to_owned(),
+        max_orders_per_second: 10,
+        nse_holidays: Vec::new(),
+        muhurat_trading_dates: Vec::new(),
+        nse_mock_trading_dates: Vec::new(),
+    })
+    .expect("calendar builds");
+    let mut day = Day::new(today(), &cfg);
+    assert_eq!(day.prices, Prices::Pending);
+
+    // Dead QuestDB URL proves zero HTTP requests are attempted when NSE_EQ is paused.
+    try_prices_with_nse_eq_enabled(
+        &mut day,
+        &d.0,
+        "http://127.0.0.1:1/exec",
+        &cal,
+        at(9, 17),
+        false,
+    )
+    .await;
+    assert_eq!(day.prices, Prices::Off);
+    assert_eq!(day.price_tries, 0);
+
+    // Subsequent polls stay no-ops with zero retries.
+    try_prices_with_nse_eq_enabled(
+        &mut day,
+        &d.0,
+        "http://127.0.0.1:1/exec",
+        &cal,
+        at(9, 20),
+        false,
+    )
+    .await;
+    assert_eq!(day.prices, Prices::Off);
+    assert_eq!(day.price_tries, 0);
+
+    // Contract comparison still succeeds normally while price_check records SideState::Off.
+    let g = super::super::default_gate();
+    day.look(&d.0, &weekday, &cfg, g, at(9, 17));
+    let bytes = std::fs::read(d.0.join(overnight_record_file_name("2026-12-24"))).expect("record");
+    let rec = parse_overnight_record(&bytes, "2026-12-24").expect("parses");
+    assert_eq!(rec.price_check, SideState::Off);
+    assert_eq!(kinds(&rec, "SAIL"), [ChangeKind::SplitLike]);
+}
+
 proptest! {
     /// The verdict follows the two limits exactly at any price, and a scale
     /// change of all three prices together never changes it.

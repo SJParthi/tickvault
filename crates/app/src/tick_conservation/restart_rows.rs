@@ -142,6 +142,23 @@ fn receipt_waiting(dir: &Path, day: NaiveDate) -> bool {
     })
 }
 
+/// Bounded lookup SQL for a daily receipt row of `day` in `table`.
+/// Both `tick_conservation_audit` and `cas_session_audit` store `ts` as IST
+/// wall-clock nanos at check time (on `day`, `day+1` for winter post-MCX, or
+/// up to a few days later on the first boot after a weekend/holiday outage),
+/// never before `day` starts. Bounding `ts` prunes all historical partitions
+/// before `day` while covering multi-day weekend/holiday catch-up receipts.
+fn day_row_missing_sql(table: AuditSpillTable, day: NaiveDate) -> String {
+    format!(
+        "select count() from {} \
+         where ts >= '{day}T00:00:00.000000Z' \
+         and ts < dateadd('d', 14, '{day}T00:00:00.000000Z') \
+         and trading_date_ist = '{day}T00:00:00.000000Z' and feed = '{}'",
+        table.table_name(),
+        Feed::Dhan.as_str()
+    )
+}
+
 /// Whether the daily receipt table `table` has no row for `day`. A row that
 /// waits on disk is not missing. `None` when the database did not answer.
 pub(crate) async fn day_row_missing(
@@ -153,12 +170,7 @@ pub(crate) async fn day_row_missing(
     if off_worker(|| receipt_waiting(&waiting, day)) {
         return Some(false);
     }
-    let sql = format!(
-        "select count() from {} \
-         where trading_date_ist = '{day}T00:00:00.000000Z' and feed = '{}'",
-        table.table_name(),
-        Feed::Dhan.as_str()
-    );
+    let sql = day_row_missing_sql(table, day);
     read_count(&sql, questdb).await.map(|rows| rows == 0)
 }
 
@@ -409,5 +421,33 @@ mod tests {
         // Other tests in this binary may drive sockets, so only the shape is
         // fixed here: never a zero or negative stamp.
         assert!(first_main_feed_message_ms().is_none_or(|ms| ms > 0));
+    }
+
+    #[test]
+    fn test_wave58_day_row_missing_sql_prunes_ts_partitions() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 31).expect("day");
+        for (table, name) in [
+            (
+                AuditSpillTable::TickConservationAudit,
+                "tick_conservation_audit",
+            ),
+            (AuditSpillTable::CasSessionAudit, "cas_session_audit"),
+        ] {
+            let sql = day_row_missing_sql(table, day);
+            assert!(sql.contains(&format!("from {name}")), "{sql}");
+            assert!(
+                sql.contains("ts >= '2026-12-31T00:00:00.000000Z'"),
+                "missing lower ts partition bound: {sql}"
+            );
+            assert!(
+                sql.contains("ts < dateadd('d', 14, '2026-12-31T00:00:00.000000Z')"),
+                "missing upper ts partition bound: {sql}"
+            );
+            assert!(
+                sql.contains("trading_date_ist = '2026-12-31T00:00:00.000000Z'"),
+                "missing trading_date_ist filter: {sql}"
+            );
+            assert!(sql.contains("feed = 'dhan'"), "{sql}");
+        }
     }
 }

@@ -993,3 +993,115 @@ fn test_cas_total_non_cas_rows_and_encode_counted_split_isolate_cas_from_tick_co
     assert_eq!(non_cas, 0);
     assert_eq!(cas, 1);
 }
+
+#[test]
+fn test_aux_total_tracks_refused_and_cleared_aux_rows() {
+    let good_aux =
+        AuxPacketRow::from_header(AuxPacketKind::MarketStatus, 13, 0, 1, 101).expect("aux");
+    let mut bad_aux = good_aux;
+    bad_aux.ts_ist_nanos = -1;
+    bad_aux.capture_seq = 102;
+
+    let mut b = StagedBatch::new();
+    assert_eq!(b.aux_total(), 0);
+    b.push_extra(ExtraRow::Aux(good_aux), 0);
+    b.push_extra(ExtraRow::Aux(bad_aux), 0);
+    assert_eq!(b.aux_total(), 2);
+
+    // Refused aux row decrements aux_total and does NOT increment ledger not_landed.
+    let mut out = TickRowBuffer::new(TickIlpEncoder::Own);
+    let (encoded, not_landed) =
+        crate::tick_conservation_ledger::with_thread_not_landed_count(|| {
+            b.encode_into(Feed::Dhan, &mut out)
+        });
+    assert_eq!(encoded, 1);
+    assert_eq!(
+        not_landed, 0,
+        "refused feed_aux_packets must not inflate ledger"
+    );
+    assert_eq!(b.aux_total(), 1, "only non-refused aux rows remain counted");
+
+    b.clear_rows();
+    assert_eq!(b.aux_total(), 0);
+    b.push_extra(ExtraRow::Aux(good_aux), 0);
+    assert_eq!(b.aux_total(), 1);
+    b.clear();
+    assert_eq!(b.aux_total(), 0);
+}
+
+#[test]
+fn test_encode_counted_by_class_isolates_aux_from_not_landed_rows() {
+    let good_aux =
+        AuxPacketRow::from_header(AuxPacketKind::MarketStatus, 13, 0, 1, 201).expect("aux");
+    let mut bad_aux = good_aux;
+    bad_aux.ts_ist_nanos = -1;
+    bad_aux.capture_seq = 202;
+
+    let good_tick = row(203);
+    let mut bad_tick = row(204);
+    bad_tick.ts_ist_nanos = -1;
+
+    let good_quote = row(205);
+    let mut bad_quote = row(206);
+    bad_quote.ts_ist_nanos = -1;
+
+    let stock = crate::cas_persistence::CasStockRow::from_wire(
+        1333,
+        1,
+        1_795_447_800_000_000_000,
+        207,
+        817.80,
+        10,
+        20,
+        -10,
+        817.60,
+        false,
+        [tickvault_common::tick_types::MarketDepthLevel::default(); 5],
+    )
+    .expect("stock");
+
+    let mut b = StagedBatch::new();
+    b.push_extra(ExtraRow::Aux(good_aux), 0);
+    b.push_extra(ExtraRow::Aux(bad_aux), 0);
+    b.push_extra(ExtraRow::Tick(good_tick), 0);
+    b.push_extra(ExtraRow::Tick(bad_tick), 0);
+    b.push_extra(
+        ExtraRow::Quote {
+            row: good_quote,
+            exchange_ts: None,
+        },
+        0,
+    );
+    b.push_extra(
+        ExtraRow::Quote {
+            row: bad_quote,
+            exchange_ts: None,
+        },
+        0,
+    );
+    b.push_extra(ExtraRow::CasStock(stock), 0);
+
+    let mut out = TickRowBuffer::new(TickIlpEncoder::Own);
+    let (counts, not_landed) =
+        crate::tick_conservation_ledger::with_thread_not_landed_count(|| {
+            b.encode_counted_by_class(Feed::Dhan, &mut out)
+        });
+    assert_eq!(counts.tick_quote, 2, "1 good tick + 1 good quote");
+    assert_eq!(counts.aux, 1, "1 good aux");
+    assert_eq!(counts.cas, 1, "1 good cas");
+    assert_eq!(
+        not_landed, 2,
+        "only bad tick + bad quote increment ledger not_landed; bad aux must not"
+    );
+
+    // Aux-only encode failure leaves ledger not_landed strictly at 0.
+    let mut aux_only = StagedBatch::new();
+    aux_only.push_extra(ExtraRow::Aux(bad_aux), 0);
+    out.clear();
+    let (aux_counts, aux_not_landed) =
+        crate::tick_conservation_ledger::with_thread_not_landed_count(|| {
+            aux_only.encode_counted_by_class(Feed::Dhan, &mut out)
+        });
+    assert_eq!(aux_counts, EncodedRowCounts::default());
+    assert_eq!(aux_not_landed, 0);
+}

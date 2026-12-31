@@ -232,9 +232,10 @@ mod tests {
     }
 
     async fn page(port: u16, open: bool, now: &str, chosen: Option<&str>) -> FnoStocksResponse {
-        let list = FnoUnderlyings {
-            names: HashMap::from([((2885, EXCHANGE_SEGMENT_NSE_EQ), "RELIANCE".to_string())]),
-        };
+        let list = FnoUnderlyings::from_names(HashMap::from([(
+            (2885, EXCHANGE_SEGMENT_NSE_EQ),
+            "RELIANCE".to_string(),
+        )]));
         compute_for_list(
             FnoStocksInputs {
                 client: &reqwest::Client::new(),

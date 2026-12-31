@@ -177,8 +177,116 @@ fn register_replay_baseline() {
     crate::candle_save_delay::register_candle_save_delay();
 }
 
+/// Pre-resolved counter handles for the 10 Hz seal writer loop. Resolved once
+/// per loop start (and once per shutdown drain) so active 100 ms cycles
+/// perform zero metric registry lookups while preserving local-recorder test
+/// isolation.
+struct SealLoopCounters {
+    submitted: metrics::Counter,
+    flushed_rows: metrics::Counter,
+    flush_failed: metrics::Counter,
+    rescued_spill: metrics::Counter,
+    rescued_dlq: metrics::Counter,
+    dropped: metrics::Counter,
+    dropped_unlabelled: metrics::Counter,
+    dropped_below_floor: metrics::Counter,
+    replay: [metrics::Counter; SEAL_REPLAY_KINDS.len()],
+}
+
+impl SealLoopCounters {
+    fn new() -> Self {
+        Self {
+            submitted: metrics::counter!("tv_seal_writer_drain_total", "kind" => "submitted"),
+            flushed_rows: metrics::counter!("tv_seal_writer_drain_total", "kind" => "flushed_rows"),
+            flush_failed: metrics::counter!("tv_seal_writer_drain_total", "kind" => "flush_failed"),
+            rescued_spill: metrics::counter!("tv_seal_writer_drain_total", "kind" => "rescued_spill"),
+            rescued_dlq: metrics::counter!("tv_seal_writer_drain_total", "kind" => "rescued_dlq"),
+            dropped: metrics::counter!("tv_seal_writer_drain_total", "kind" => "dropped"),
+            // A SECOND, UNLABELLED counter for the same event -- added 2026-08-28,
+            // and it is not duplication.
+            //
+            // `tv-<env>-seal-writer-dropped` is meant to be the redundant
+            // metric-side pager for this exact loss, so a sealed candle still pages
+            // when the log-filter leg is degraded (the 2026-07-06 class). Its
+            // `metric_name` was `tv_seal_writer_drain_dropped_total` -- a name with
+            // ZERO producers anywhere in the workspace -- while its own description
+            // said it read `tv_seal_writer_drain_total kind=dropped`. The field and
+            // the description disagreed, and the field is the half AWS reads, so the
+            // redundancy it promised never existed and the alarm has been
+            // permanently green since it shipped.
+            //
+            // Pointing the alarm at the labelled counter instead would be WORSE than
+            // leaving it dead: the EMF processor folds label values into one summed
+            // series per host, so `tv_seal_writer_drain_total` in CloudWatch is
+            // submitted + flushed_rows + rescued_spill + rescued_dlq + dropped --
+            // dominated by successes, and a `>= 1` threshold on it would fire on
+            // every healthy cycle. A drop needs its own name to be visible at all.
+            dropped_unlabelled: metrics::counter!("tv_seal_writer_drain_dropped_total"),
+            dropped_below_floor: metrics::counter!(
+                "tv_seal_writer_drain_total",
+                "kind" => "dropped_below_floor"
+            ),
+            replay: SEAL_REPLAY_KINDS
+                .map(|kind| metrics::counter!(SEAL_REPLAY_COUNTER, "kind" => kind)),
+        }
+    }
+
+    /// Per-cycle observability fan-out (2026-07-06 exam-fix): Prometheus
+    /// counters for every non-zero outcome dimension + the AGGREGATOR-DROP-01
+    /// `error!` the `CycleOutcome` contract requires for truly-dropped seals.
+    /// O(1) — pre-resolved counter handles, zero registry lookups, no allocation.
+    fn record_cycle_observability(&self, outcome: &CycleOutcome, dropped_this_cycle: u64) {
+        if outcome.submitted_from_mpsc > 0 {
+            self.submitted.increment(outcome.submitted_from_mpsc as u64);
+        }
+        if outcome.drain.flushed_ok && outcome.drain.ring_seals_popped > 0 {
+            self.flushed_rows
+                .increment(outcome.drain.ring_seals_popped as u64);
+        }
+        if !outcome.drain.flushed_ok && outcome.drain.ring_seals_popped > 0 {
+            self.flush_failed.increment(1);
+        }
+        let spilled = (outcome.mpsc_submit_spilled + outcome.drain.rescued_to_spill) as u64;
+        if spilled > 0 {
+            self.rescued_spill.increment(spilled);
+        }
+        let dlq = (outcome.mpsc_submit_dlq + outcome.drain.rescued_to_dlq) as u64;
+        if dlq > 0 {
+            self.rescued_dlq.increment(dlq);
+        }
+        if dropped_this_cycle > 0 {
+            self.dropped.increment(dropped_this_cycle);
+            self.dropped_unlabelled.increment(dropped_this_cycle);
+            // Deep audit DA-14: a drop has two causes and the page must say
+            // which. `dropped_below_floor` is a subset of the drop count: seals
+            // the chain refused because free space was below the seal floor, with
+            // no write attempted. The rest are seals the spill AND the DLQ both
+            // failed to write. Before, every drop was reported as "ring+spill+DLQ
+            // all failed", which sent the operator looking for a broken disk when
+            // the disk was merely full.
+            let dropped_below_floor = outcome.seals_dropped_below_floor() as u64;
+            let dropped_tiers_failed = dropped_this_cycle.saturating_sub(dropped_below_floor);
+            if dropped_below_floor > 0 {
+                self.dropped_below_floor.increment(dropped_below_floor);
+            }
+            // Silent data loss for a sealed candle is the ONLY thing this code
+            // path can mean, so it MUST fire AGGREGATOR-DROP-01.
+            error!(
+                code = ErrorCode::AggregatorDrop01.code_str(),
+                dropped = dropped_this_cycle,
+                dropped_below_floor,
+                dropped_tiers_failed,
+                "sealed candles DROPPED: dropped_below_floor were refused because free disk \
+                 space is below the seal floor (nothing was written; free space on the data \
+                 volume), dropped_tiers_failed were lost after the spill and the DLQ both \
+                 failed to write — see AGGREGATOR-DROP-01 runbook"
+            );
+        }
+    }
+}
+
 /// Emit one replay step's counters. Silent when the step did nothing.
-fn record_replay_observability(replay: &ReplayOutcome) {
+fn record_replay_observability(counters: &SealLoopCounters, replay: &ReplayOutcome) {
     if replay.is_idle() {
         return;
     }
@@ -191,88 +299,12 @@ fn record_replay_observability(replay: &ReplayOutcome) {
         replay.files_parked,
         replay.files_rewound,
     ];
-    for (kind, value) in SEAL_REPLAY_KINDS.into_iter().zip(values) {
+    for (counter, value) in counters.replay.iter().zip(values) {
         if value > 0 {
-            metrics::counter!(SEAL_REPLAY_COUNTER, "kind" => kind).increment(value as u64);
+            counter.increment(value as u64);
         }
     }
     let _ = report_unrecovered_seals(UnrecoveredStage::Replay, replay.records_skipped);
-}
-
-/// Per-cycle observability fan-out (2026-07-06 exam-fix): Prometheus
-/// counters for every non-zero outcome dimension + the AGGREGATOR-DROP-01
-/// `error!` the `CycleOutcome` contract requires for truly-dropped seals.
-/// Cold path — static counter labels only, no allocation.
-fn record_cycle_observability(outcome: &CycleOutcome, dropped_this_cycle: u64) {
-    if outcome.submitted_from_mpsc > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "submitted")
-            .increment(outcome.submitted_from_mpsc as u64);
-    }
-    if outcome.drain.flushed_ok && outcome.drain.ring_seals_popped > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "flushed_rows")
-            .increment(outcome.drain.ring_seals_popped as u64);
-    }
-    if !outcome.drain.flushed_ok && outcome.drain.ring_seals_popped > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "flush_failed").increment(1);
-    }
-    let spilled = (outcome.mpsc_submit_spilled + outcome.drain.rescued_to_spill) as u64;
-    if spilled > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "rescued_spill")
-            .increment(spilled);
-    }
-    let dlq = (outcome.mpsc_submit_dlq + outcome.drain.rescued_to_dlq) as u64;
-    if dlq > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "rescued_dlq").increment(dlq);
-    }
-    if dropped_this_cycle > 0 {
-        metrics::counter!("tv_seal_writer_drain_total", "kind" => "dropped")
-            .increment(dropped_this_cycle);
-        // A SECOND, UNLABELLED counter for the same event -- added 2026-08-28,
-        // and it is not duplication.
-        //
-        // `tv-<env>-seal-writer-dropped` is meant to be the redundant
-        // metric-side pager for this exact loss, so a sealed candle still pages
-        // when the log-filter leg is degraded (the 2026-07-06 class). Its
-        // `metric_name` was `tv_seal_writer_drain_dropped_total` -- a name with
-        // ZERO producers anywhere in the workspace -- while its own description
-        // said it read `tv_seal_writer_drain_total kind=dropped`. The field and
-        // the description disagreed, and the field is the half AWS reads, so the
-        // redundancy it promised never existed and the alarm has been
-        // permanently green since it shipped.
-        //
-        // Pointing the alarm at the labelled counter instead would be WORSE than
-        // leaving it dead: the EMF processor folds label values into one summed
-        // series per host, so `tv_seal_writer_drain_total` in CloudWatch is
-        // submitted + flushed_rows + rescued_spill + rescued_dlq + dropped --
-        // dominated by successes, and a `>= 1` threshold on it would fire on
-        // every healthy cycle. A drop needs its own name to be visible at all.
-        metrics::counter!("tv_seal_writer_drain_dropped_total").increment(dropped_this_cycle);
-        // Deep audit DA-14: a drop has two causes and the page must say
-        // which. `dropped_below_floor` is a subset of the drop count: seals
-        // the chain refused because free space was below the seal floor, with
-        // no write attempted. The rest are seals the spill AND the DLQ both
-        // failed to write. Before, every drop was reported as "ring+spill+DLQ
-        // all failed", which sent the operator looking for a broken disk when
-        // the disk was merely full.
-        let dropped_below_floor = outcome.seals_dropped_below_floor() as u64;
-        let dropped_tiers_failed = dropped_this_cycle.saturating_sub(dropped_below_floor);
-        if dropped_below_floor > 0 {
-            metrics::counter!("tv_seal_writer_drain_total", "kind" => "dropped_below_floor")
-                .increment(dropped_below_floor);
-        }
-        // Silent data loss for a sealed candle is the ONLY thing this code
-        // path can mean, so it MUST fire AGGREGATOR-DROP-01.
-        error!(
-            code = ErrorCode::AggregatorDrop01.code_str(),
-            dropped = dropped_this_cycle,
-            dropped_below_floor,
-            dropped_tiers_failed,
-            "sealed candles DROPPED: dropped_below_floor were refused because free disk \
-             space is below the seal floor (nothing was written; free space on the data \
-             volume), dropped_tiers_failed were lost after the spill and the DLQ both \
-             failed to write — see AGGREGATOR-DROP-01 runbook"
-        );
-    }
 }
 
 /// Emits the unconditional once-per-window positive progress report.
@@ -702,6 +734,18 @@ impl UnwrittenSealMark {
         }
     }
 
+    /// Whether [`Self::sample`] would write the marker file for `unwritten` at
+    /// `now_unix_secs` (pure, O(1), no I/O). Matches the exact throttle gates
+    /// in [`Self::sample`].
+    fn would_write(&self, unwritten: usize, now_unix_secs: i64) -> bool {
+        if self.last_written == Some(unwritten) {
+            return false;
+        }
+        now_unix_secs < self.last_write_unix_secs
+            || now_unix_secs.saturating_sub(self.last_write_unix_secs)
+                >= SEAL_UNWRITTEN_MARK_EVERY_SECS
+    }
+
     /// Record this cycle's count. Writes only when the count changed and a
     /// full second has passed since the last write (a clock that stepped
     /// backwards counts as due). Returns `true` when it wrote.
@@ -712,13 +756,7 @@ impl UnwrittenSealMark {
         // An empty writer is remembered even when nothing is written, so the
         // next non-zero record names the latest instant it was seen empty.
         self.note_drained(unwritten, now_unix_secs);
-        if self.last_written == Some(unwritten) {
-            return false;
-        }
-        let due = now_unix_secs < self.last_write_unix_secs
-            || now_unix_secs.saturating_sub(self.last_write_unix_secs)
-                >= SEAL_UNWRITTEN_MARK_EVERY_SECS;
-        if !due {
+        if !self.would_write(unwritten, now_unix_secs) {
             return false;
         }
         self.write_record(unwritten, false, now_unix_secs)
@@ -1175,6 +1213,7 @@ fn final_drain_with(
     // the deadline below is only checked between cycles, so the drain ran
     // past main's join budget and its residue was never counted.
     let mut spill_only = false;
+    let counters = SealLoopCounters::new();
 
     loop {
         let outcome = if spill_only {
@@ -1187,7 +1226,7 @@ fn final_drain_with(
         }
         note_writer_held_seals(final_drain_residue(runner));
         let dropped = progress.absorb(&outcome);
-        record_cycle_observability(&outcome, dropped);
+        counters.record_cycle_observability(&outcome, dropped);
         total.accumulate(&outcome);
         cycles = cycles.saturating_add(1);
         after_cycle(runner, cycles);
@@ -1262,11 +1301,77 @@ fn final_drain_residue(runner: &SealWriterRunner) -> usize {
 /// Also samples [`SealWriterRunner::unwritten_seals`] after the cycle and
 /// hands it to the crash marker, inside the same blocking section, because the
 /// marker write is a file write too (audit PR40a). Returns the sample.
+///
+/// Idle and paced-hold ticks with zero blocking work (no flush due, no pending
+/// spill/DLQ sync, replay step guaranteed non-blocking, and marker won't write)
+/// run directly without `tokio::task::block_in_place` so 10 Hz idle/paced ticks
+/// cause zero Tokio worker-core handoffs on 2-vCPU hosts.
 fn run_cycle_with_replay(
     runner: &mut SealWriterRunner,
     mark: &mut UnwrittenSealMark,
     now_unix_secs: i64,
 ) -> (CycleOutcome, ReplayOutcome, usize) {
+    let mut blocking_calls = 0usize;
+    run_cycle_with_replay_counted(runner, mark, now_unix_secs, &mut blocking_calls)
+}
+
+/// Inner implementation of [`run_cycle_with_replay`] that counts how many
+/// times the blocking (`block_in_place`) section was entered (observability for
+/// unit tests without introducing a test attribute above the ratchet boundary).
+fn run_cycle_with_replay_counted(
+    runner: &mut SealWriterRunner,
+    mark: &mut UnwrittenSealMark,
+    now_unix_secs: i64,
+    blocking_calls: &mut usize,
+) -> (CycleOutcome, ReplayOutcome, usize) {
+    let is_multi_thread = tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread;
+
+    let current_unwritten = runner.unwritten_seals();
+    if !mark.would_write(current_unwritten, now_unix_secs) {
+        match runner.try_run_non_blocking_cycle_with_replay(now_unix_secs) {
+            crate::seal_writer_runner::FastCycleOutcome::Done(outcome, replay) => {
+                let unwritten = runner.unwritten_seals();
+                if mark.would_write(unwritten, now_unix_secs) {
+                    *blocking_calls = blocking_calls.saturating_add(1);
+                    if is_multi_thread {
+                        tokio::task::block_in_place(|| {
+                            mark.sample(unwritten, now_unix_secs);
+                        });
+                    } else {
+                        mark.sample(unwritten, now_unix_secs);
+                    }
+                } else {
+                    mark.sample(unwritten, now_unix_secs);
+                }
+                note_writer_held_seals(final_drain_residue(runner));
+                return (outcome, replay, unwritten);
+            }
+            crate::seal_writer_runner::FastCycleOutcome::NeedsBlocking(partial) => {
+                *blocking_calls = blocking_calls.saturating_add(1);
+                let mut finish = || {
+                    let (mut outcome, replay) = runner.run_one_cycle_with_replay(now_unix_secs);
+                    outcome.submitted_from_mpsc = outcome
+                        .submitted_from_mpsc
+                        .saturating_add(partial.submitted_from_mpsc);
+                    outcome.mpsc_submit_buffered = outcome
+                        .mpsc_submit_buffered
+                        .saturating_add(partial.mpsc_submit_buffered);
+                    let unwritten = runner.unwritten_seals();
+                    mark.sample(unwritten, now_unix_secs);
+                    note_writer_held_seals(final_drain_residue(runner));
+                    (outcome, replay, unwritten)
+                };
+                return if is_multi_thread {
+                    tokio::task::block_in_place(finish)
+                } else {
+                    finish()
+                };
+            }
+        }
+    }
+
+    *blocking_calls = blocking_calls.saturating_add(1);
     let mut work = || {
         let (outcome, replay) = runner.run_one_cycle_with_replay(now_unix_secs);
         let unwritten = runner.unwritten_seals();
@@ -1274,9 +1379,7 @@ fn run_cycle_with_replay(
         note_writer_held_seals(final_drain_residue(runner));
         (outcome, replay, unwritten)
     };
-    if tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread
-    {
+    if is_multi_thread {
         tokio::task::block_in_place(work)
     } else {
         work()
@@ -1421,6 +1524,7 @@ pub async fn run_seal_writer_loop(
     }
 
     register_replay_baseline();
+    let counters = SealLoopCounters::new();
 
     let mut ticker = tokio::time::interval(interval);
     // If the runtime stalls and we miss multiple ticks (e.g. tokio
@@ -1512,8 +1616,8 @@ pub async fn run_seal_writer_loop(
                 let saved = saved_minute.note(now, saved_minute::saved_in_cycle(&outcome));
                 saved_gauge.set(saved as f64);
                 let dropped = progress.absorb(&outcome);
-                record_cycle_observability(&outcome, dropped);
-                record_replay_observability(&replay);
+                counters.record_cycle_observability(&outcome, dropped);
+                record_replay_observability(&counters, &replay);
                 if !outcome.is_idle() {
                     debug!(
                         submitted_from_mpsc = outcome.submitted_from_mpsc,
@@ -2931,6 +3035,274 @@ mod tests {
             2,
             "both final-drain exits record the count before draining"
         );
+    }
+
+    #[test]
+    fn test_seal_loop_counters_pre_resolves_once_and_emits_all_cycle_and_replay_series() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Rec {
+            registrations: AtomicU64,
+            counts: Arc<Mutex<HashMap<(String, Option<String>), u64>>>,
+        }
+        struct Handle {
+            counts: Arc<Mutex<HashMap<(String, Option<String>), u64>>>,
+            key: (String, Option<String>),
+        }
+        impl metrics::CounterFn for Handle {
+            fn increment(&self, value: u64) {
+                let mut m = self
+                    .counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *m.entry(self.key.clone()).or_insert(0) += value;
+            }
+            fn absolute(&self, value: u64) {
+                let mut m = self
+                    .counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                m.insert(self.key.clone(), value);
+            }
+        }
+        impl metrics::Recorder for Rec {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                self.registrations.fetch_add(1, Ordering::Relaxed);
+                let kind = key
+                    .labels()
+                    .find(|l| l.key() == "kind")
+                    .map(|l| l.value().to_owned());
+                metrics::Counter::from_arc(Arc::new(Handle {
+                    counts: Arc::clone(&self.counts),
+                    key: (key.name().to_owned(), kind),
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let rec = Rec::default();
+        let counters = metrics::with_local_recorder(&rec, SealLoopCounters::new);
+        let init_regs = rec.registrations.load(Ordering::Relaxed);
+        assert_eq!(
+            init_regs,
+            8 + SEAL_REPLAY_KINDS.len() as u64,
+            "all 8 cycle handles + 7 replay handles must resolve once upfront"
+        );
+
+        let good = CycleOutcome {
+            submitted_from_mpsc: 5,
+            mpsc_submit_buffered: 5,
+            drain: crate::seal_writer_task::DrainOutcome {
+                ring_seals_popped: 5,
+                flushed_ok: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bad = CycleOutcome {
+            submitted_from_mpsc: 4,
+            mpsc_submit_spilled: 1,
+            mpsc_submit_dlq: 2,
+            mpsc_submit_dropped: 1,
+            mpsc_submit_dropped_below_floor: 1,
+            drain: crate::seal_writer_task::DrainOutcome {
+                ring_seals_popped: 3,
+                flushed_ok: false,
+                rescued_to_spill: 2,
+                rescued_to_dlq: 1,
+                rescued_dropped: 2,
+                rescued_dropped_below_floor: 1,
+            },
+            ..Default::default()
+        };
+        let replay = ReplayOutcome {
+            files_staged: 1,
+            seals_reingested: 10,
+            records_skipped: 2,
+            files_archived: 3,
+            flush_failed: true,
+            files_parked: 4,
+            files_rewound: 5,
+        };
+
+        metrics::with_local_recorder(&rec, || {
+            counters.record_cycle_observability(&good, 0);
+            counters.record_cycle_observability(&bad, bad.seals_dropped() as u64);
+            record_replay_observability(&counters, &replay);
+            record_replay_observability(&counters, &ReplayOutcome::default());
+        });
+
+        assert_eq!(
+            rec.registrations.load(Ordering::Relaxed),
+            init_regs,
+            "active 100 ms cycles must perform zero metric registry lookups"
+        );
+
+        let snap = rec
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (metric, kind, expected) in [
+            ("tv_seal_writer_drain_total", Some("submitted"), 9u64),
+            ("tv_seal_writer_drain_total", Some("flushed_rows"), 5),
+            ("tv_seal_writer_drain_total", Some("flush_failed"), 1),
+            ("tv_seal_writer_drain_total", Some("rescued_spill"), 3),
+            ("tv_seal_writer_drain_total", Some("rescued_dlq"), 3),
+            ("tv_seal_writer_drain_total", Some("dropped"), 3),
+            ("tv_seal_writer_drain_dropped_total", None, 3),
+            ("tv_seal_writer_drain_total", Some("dropped_below_floor"), 2),
+            (SEAL_REPLAY_COUNTER, Some("files_staged"), 1),
+            (SEAL_REPLAY_COUNTER, Some("reingested"), 10),
+            (SEAL_REPLAY_COUNTER, Some("skipped"), 2),
+            (SEAL_REPLAY_COUNTER, Some("files_archived"), 3),
+            (SEAL_REPLAY_COUNTER, Some("flush_failed"), 1),
+            (SEAL_REPLAY_COUNTER, Some("files_parked"), 4),
+            (SEAL_REPLAY_COUNTER, Some("files_rewound"), 5),
+        ] {
+            assert_eq!(
+                snap.get(&(metric.to_owned(), kind.map(str::to_owned)))
+                    .copied(),
+                Some(expected),
+                "series {metric} kind={kind:?} mismatch: {snap:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_run_cycle_with_replay_skips_block_in_place_when_idle_or_paced() {
+        let (spill, dlq) = temp_pair("skip-block-in-place");
+        let mut runner = SealWriterRunner::for_test(spill.clone(), dlq.clone(), 16, 16, 16);
+        let tx = runner.sender();
+        let mut mark = UnwrittenSealMark::in_dir(&spill);
+        let now = 1_790_000_000i64;
+
+        // First tick writes initial marker (last_written was None) -> blocking.
+        let mut blocking_calls = 0usize;
+        let (cycle, replay, unwritten) =
+            run_cycle_with_replay_counted(&mut runner, &mut mark, now, &mut blocking_calls);
+        assert!(cycle.is_idle() && replay.is_idle() && unwritten == 0);
+        assert_eq!(
+            blocking_calls, 1,
+            "first marker write must use block_in_place"
+        );
+
+        // Subsequent idle ticks with unchanged marker (0) -> ZERO block_in_place calls.
+        blocking_calls = 0;
+        for step in 0..5 {
+            let (c, r, u) = run_cycle_with_replay_counted(
+                &mut runner,
+                &mut mark,
+                now + step,
+                &mut blocking_calls,
+            );
+            assert!(c.is_idle() && r.is_idle() && u == 0);
+        }
+        assert_eq!(
+            blocking_calls, 0,
+            "idle ticks with unchanged marker must never call block_in_place"
+        );
+
+        // Send a seal at `now + 10`: flush IS due (new second) -> must call block_in_place.
+        let t1 = now + 10;
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, 1_716_023_700, 100.0))
+            .expect("send");
+        blocking_calls = 0;
+        let (c, _, _) =
+            run_cycle_with_replay_counted(&mut runner, &mut mark, t1, &mut blocking_calls);
+        assert_eq!(c.submitted_from_mpsc, 1);
+        assert_eq!(c.drain.ring_seals_popped, 1);
+        assert_eq!(
+            blocking_calls, 1,
+            "flush-due cycle with queued seal must call block_in_place"
+        );
+
+        // Same second `t1`, send 2 seals (< ring_capacity - 1): marker was
+        // just written at `now` so wait — unwritten changes 0 -> 2 at `t1` (> 1s
+        // since `now`), so the FIRST paced tick writes the marker once!
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, 1_716_023_760, 101.0))
+            .expect("send");
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, 1_716_023_820, 102.0))
+            .expect("send");
+        blocking_calls = 0;
+        let (c, _, u) =
+            run_cycle_with_replay_counted(&mut runner, &mut mark, t1, &mut blocking_calls);
+        assert_eq!(c.submitted_from_mpsc, 2);
+        assert_eq!(c.drain.ring_seals_popped, 0, "paced hold");
+        assert_eq!(u, 2);
+        assert_eq!(
+            blocking_calls, 1,
+            "marker change past 1s throttle writes inside block_in_place"
+        );
+
+        // Next paced ticks in the SAME second `t1`: marker is throttled within
+        // 1 s AND flush is paced -> ZERO block_in_place calls!
+        tx.try_send(mk_seal(13, 0, TfIndex::M1, 1_716_023_880, 103.0))
+            .expect("send");
+        blocking_calls = 0;
+        let (c, r, u) =
+            run_cycle_with_replay_counted(&mut runner, &mut mark, t1, &mut blocking_calls);
+        assert_eq!(c.submitted_from_mpsc, 1);
+        assert_eq!(c.drain.ring_seals_popped, 0, "still held in same second");
+        assert!(r.is_idle());
+        assert_eq!(u, 3);
+        assert_eq!(
+            blocking_calls, 0,
+            "same-second paced hold with throttled marker must skip block_in_place"
+        );
+
+        // Next second `t1 + 1` with 3 seals in ring -> flush IS due -> block_in_place!
+        blocking_calls = 0;
+        let (c, _, _) =
+            run_cycle_with_replay_counted(&mut runner, &mut mark, t1 + 1, &mut blocking_calls);
+        assert_eq!(c.drain.ring_seals_popped, 3);
+        assert_eq!(
+            blocking_calls, 1,
+            "next-second flush must enter block_in_place"
+        );
+
+        cleanup(&spill, &dlq);
     }
 }
 

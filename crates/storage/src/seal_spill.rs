@@ -1249,6 +1249,24 @@ impl SealSpillWriter {
         }
     }
 
+    /// Non-blocking check for whether [`Self::sync_open_file`] has any pending
+    /// file or directory sync (or whether the state lock is currently held by
+    /// a writer). Returns `true` conservatively on contention so the seal
+    /// writer loop never skips `block_in_place` when a sync or lock wait could
+    /// occur. O(1).
+    pub(crate) fn has_pending_sync(&self) -> bool {
+        if self.data_unsynced.load(Ordering::Relaxed)
+            || self.dir_unsynced.load(Ordering::Relaxed)
+            || self.parent_unsynced.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        match self.state.try_lock() {
+            Ok(state) => state.rotated.is_some() || state.failed_unsynced.is_some(),
+            Err(_) => true,
+        }
+    }
+
     /// Test probe: is anything written or created since the last sync?
     #[cfg(test)]
     // TEST-EXEMPT: test-only probe, exercised by the sync tests
@@ -6714,6 +6732,30 @@ mod pr41c_tests {
         rename_noreplace(&src, &free).expect("move to free path");
         assert!(!src.exists());
         assert_eq!(std::fs::read(&free).expect("moved"), b"new-data");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_pending_sync_conservative_on_lock_contention() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-seal-spill-pending-sync-lock-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        assert!(
+            !writer.has_pending_sync(),
+            "clean uncontended spill writer has no pending sync"
+        );
+        {
+            let _guard = writer.state.lock().expect("lock state");
+            assert!(
+                writer.has_pending_sync(),
+                "contended state mutex must conservatively report pending sync"
+            );
+        }
+        assert!(!writer.has_pending_sync());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

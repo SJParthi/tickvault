@@ -78,6 +78,11 @@ pub struct BoardDataResponse {
     pub db: BoardDb,
 }
 
+/// Bounded wait time (seconds) to acquire [`SharedAppState::board_refresh`]
+/// before returning a cached fallback or `503 Service Unavailable`, preventing
+/// unbounded FIFO waiter queues under slow QuestDB.
+const BOARD_REFRESH_LOCK_TIMEOUT_SECS: u64 = 3;
+
 /// `GET /api/board/data` — the Live Board snapshot. Best-effort everywhere:
 /// every failing source degrades to `null`/empty, the endpoint always
 /// answers 200 with whatever is truthfully known.
@@ -97,15 +102,26 @@ pub async fn board_data(State(state): State<SharedAppState>) -> axum::response::
     use axum::response::IntoResponse;
 
     if let Some(body) = state.board_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "board").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Board);
         return crate::response_cache::cached_json_response(body, "hit");
     }
 
-    // Single flight: one pass at a time per SharedAppState; a request that
-    // waited here finds the body the pass before it stored.
-    let _flight = state.board_refresh().lock().await;
+    // Single flight: one pass at a time per SharedAppState, bounded so slow
+    // QuestDB never builds an unbounded FIFO waiter queue.
+    let Ok(_flight) = tokio::time::timeout(
+        std::time::Duration::from_secs(BOARD_REFRESH_LOCK_TIMEOUT_SECS),
+        state.board_refresh().lock(),
+    )
+    .await
+    else {
+        if let Some(body) = state.board_cache().get() {
+            crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Board);
+            return crate::response_cache::cached_json_response(body, "hit");
+        }
+        return crate::response_cache::single_flight_busy_response();
+    };
     if let Some(body) = state.board_cache().get() {
-        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "board").increment(1);
+        crate::api_metrics::inc_cache_hit(crate::api_metrics::CacheHitEndpoint::Board);
         return crate::response_cache::cached_json_response(body, "hit");
     }
 
@@ -641,5 +657,42 @@ mod tests {
         .await
         .expect("distinct SharedAppState must not block on another instance's board_refresh");
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave58_board_data_lock_timeout_returns_503_and_cached_fallback() {
+        let state = test_state();
+        let _held = state.board_refresh().lock().await;
+
+        // 1. Lock held past BOARD_REFRESH_LOCK_TIMEOUT_SECS with empty cache -> 503.
+        let busy = board_data(State(state.clone())).await;
+        assert_eq!(busy.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        // 2. Cache populated while waiter is parked -> timeout serves warm cached fallback.
+        let mut waiting = Box::pin(board_data(State(state.clone())));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err(),
+            "waiter should park on held board_refresh lock"
+        );
+        state
+            .board_cache()
+            .put(r#"{"cached_fallback":true}"#.to_string());
+        let fallback = waiting.await;
+        assert_eq!(fallback.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            fallback
+                .headers()
+                .get(crate::response_cache::CACHE_MARKER_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
     }
 }
