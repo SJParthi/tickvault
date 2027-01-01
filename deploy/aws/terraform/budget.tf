@@ -276,7 +276,9 @@ resource "aws_budgets_budget" "tv_monthly" {
   #   Supersedes both the $54 standing line (Quote 66) and the $66 December-only
   #   allowance (Quote 67). Matches hard_stop_guard.rs STANDING_BUDGET_KILL_USD
   #   and DECEMBER_2026_KILL_USD (both 80.0); pinned by budget_ceiling_lockstep_guard.
-  limit_amount      = "80"
+  # 2027-01-01 (operator Quote 73, daily-universe §0): $80 -> $27, GST included, the
+  #   January flip that quote orders. hard_stop_guard.rs clamps January to $27 already.
+  limit_amount      = "27"
   limit_unit        = "USD"
   time_unit         = "MONTHLY"
   time_period_start = "2026-05-01_00:00"
